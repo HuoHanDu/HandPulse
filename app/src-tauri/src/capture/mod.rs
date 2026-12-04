@@ -282,6 +282,14 @@ impl CaptureHandle {
     }
 
     /// 退出前：让 aggregator 关闭当前桶，再让 writer drain 并退出。
+    /// 更新安装前调用：让采集组件退出，便于安装器替换 helper.exe。
+    /// helper 退出后连接线程继续重试，更新失败会自动恢复。
+    pub fn prepare_update(&self) {
+        if let Some(client) = self.client.lock().as_ref() {
+            client.shutdown_helper();
+        }
+    }
+
     pub fn shutdown(&self) {
         if let Some(client) = self.client.lock().take() {
             client.shutdown();

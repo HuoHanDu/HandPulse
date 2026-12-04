@@ -92,6 +92,7 @@ pub fn run() {
             commands::capture::get_gamepad_state,
             commands::capture::reset_gamepad_counts,
             commands::capture::reset_session,
+            commands::capture::prepare_update,
             commands::history::get_summary,
             commands::history::get_key_stats,
             commands::history::get_app_stats,

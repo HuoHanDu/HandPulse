@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { check, type Update } from '@tauri-apps/plugin-updater';
+import { invoke } from '@tauri-apps/api/core';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { isTauri } from '../ipc/client';
 import { useApp } from '../app/store';
@@ -77,6 +78,15 @@ export function UpdateCenter() {
     setPhase('downloading');
     setPercent(0);
     try {
+      // 安装器要替换 handpulse-capture-helper.exe，先让采集组件优雅退出；
+      // 更新失败时 CaptureClient 会自动重连并重新拉起采集组件。
+      if (isTauri) {
+        try {
+          await invoke('prepare_update');
+        } catch {
+          // 采集组件本来就没运行：忽略
+        }
+      }
       let total = 0;
       let received = 0;
       await current.downloadAndInstall((event) => {

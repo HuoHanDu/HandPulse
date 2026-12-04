@@ -24,3 +24,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Tauri sidecar 产物（npm run build:helper 生成）
+src-tauri/binaries/

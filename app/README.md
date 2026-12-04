@@ -46,11 +46,15 @@ Windows 桌面常驻应用「手脉」的 Tauri 2 工程。界面沿用已定稿
 
 ```powershell
 cd 'D:\Code\壳隐\HandPulse\app'
-npm run tauri build
+npm run build:release
 # 产物（workspace 的 target 在 app/target）：
 # target/release/bundle/nsis/HandPulse_<version>_x64-setup.exe
-# target/release/bundle/msi/HandPulse_<version>_x64_en-US.msi
 ```
+
+- 安装包会带上采集组件 sidecar（`handpulse-capture-helper.exe`），安装后两者同目录；
+- NSIS 采用 perMachine（安装/升级需要管理员权限），卸载会清理采集计划任务与启动项；
+- 单独构建采集组件：`npm run build:helper`（侧车文件在 `src-tauri/binaries/`）；
+- MSI 暂不发布（任务清理待补齐）。
 
 ## 开发
 
@@ -92,6 +96,7 @@ cargo build --release -p handpulse -p handpulse-capture-helper
 
 ```powershell
 npm run build                               # tsc + vite build
+npm run build:helper                        # release 采集组件 sidecar（打安装包前需要）
 cargo test --workspace                      # 主程序 + crates/ 下各采集 crate
 cargo clippy --workspace --all-targets -- -D warnings
 ```

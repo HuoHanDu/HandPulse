@@ -52,11 +52,13 @@ jobs:
             手脉 HandPulse Windows 安装包。
 
             - NSIS 安装版：HandPulse_*_x64-setup.exe
-            - MSI 安装版：HandPulse_*_x64_en-US.msi
+            - 安装/升级需要管理员权限（采集组件以管理员计划任务运行，主程序普通权限）
+            - 首次在设置页开启「开机自启」会请求一次管理员权限注册采集任务
+            - MSI 暂不发布（计划任务清理待补齐）
 
             安装包尚未做 Windows 代码签名，首次运行可能触发 SmartScreen 提示。
           releaseDraft: true
           prerelease: false
-          args: --config src-tauri/tauri.updater.conf.json
+          args: --config src-tauri/tauri.release.conf.json
           uploadUpdaterJson: true
           updaterJsonPreferNsis: true

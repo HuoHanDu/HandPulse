@@ -165,6 +165,21 @@ impl CaptureClient {
         })
     }
 
+    /// 更新前让 helper 优雅退出（释放 exe 文件锁），但不停连接线程：
+    /// 安装失败时它会自动重连并重新触发计划任务。
+    pub fn shutdown_helper(&self) {
+        if !self.connected() {
+            return;
+        }
+        let _ = self
+            .inner
+            .request(|request_id| ClientMessage::Shutdown(Shutdown { request_id }));
+        let deadline = Instant::now() + SHUTDOWN_FLUSH_WAIT;
+        while self.connected() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// 退出：请求 helper flush 并关闭，等它断开后停线程。
     pub fn shutdown(&self) {
         if self.connected() {

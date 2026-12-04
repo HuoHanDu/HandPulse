@@ -85,6 +85,12 @@ pub fn reset_session(state: State<'_, CaptureHandle>) -> Result<(), String> {
     state.reset_session()
 }
 
+/// 安装更新前让采集组件退出（播放器/安装器才能替换 helper.exe）。
+#[tauri::command]
+pub fn prepare_update(state: State<'_, CaptureHandle>) {
+    state.prepare_update();
+}
+
 /// 仅 diagnostic：helper 模式下返回的是主程序自身的钩子状态（helper 的钩子在另一进程），
 /// 前端当前没有使用该命令。
 #[tauri::command]

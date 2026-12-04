@@ -63,15 +63,10 @@ npm run dev
 
 ```powershell
 cd app
-npm run build
-npm run tauri build
+npm run build:release
 
-# app/target/release/bundle/nsis/
-# app/target/release/bundle/msi/
-
-# 采集组件（Phase 4/5：与主程序放同一目录，计划任务以管理员启动）
-cargo build --release -p handpulse-capture-helper
-# app/target/release/handpulse-capture-helper.exe
+# app/target/release/bundle/nsis/HandPulse_<version>_x64-setup.exe
+# 安装包内含采集组件 handpulse-capture-helper.exe（管理员计划任务启动）
 ```
 
 Rust 检查（workspace 根在 `app/`，主程序与采集核心一起跑）：

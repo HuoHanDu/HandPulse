@@ -304,5 +304,61 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Run
 7. 主程序「退出」后 helper 在 1~2s 内退出；再次启动主程序能重新连上；
 8. 关闭自启：任务与 HKCU Run 都被删除；旧 `HandPulse-Autostart` 不存在。
 
-Phase 5 待办：sidecar 打包（`bundle.externalBin`）、安装器注册/清理任务与启动项、
-首启 UAC 引导、MSI/NSIS 一致性、更新流程。
+## 16. Phase 5：打包、安装与更新
+
+### 16.1 sidecar 打包
+
+- 采集组件通过 Tauri `bundle.externalBin` 作为 sidecar 随安装包分发；
+- 构建脚本 `scripts/build-helper-sidecar.mjs`（`npm run build:helper`）负责：
+  1. `cargo build --release -p handpulse-capture-helper`；
+  2. 复制为 `src-tauri/binaries/handpulse-capture-helper-<target-triple>.exe`；
+- 安装后 sidecar 落在安装目录，文件名去掉 triple（`handpulse-capture-helper.exe`），
+  正好是主程序 `autostart::helper_exe()` 期望的兄弟路径；
+- 注意：`externalBin` 会在 `tauri build` 时校验文件存在。为了避免 `cargo test` / `cargo check`
+  也要求 sidecar，**打包配置拆到 `src-tauri/tauri.release.conf.json`**（base 配置不带
+  externalBin）；发布构建必须用 `npm run build:release`（等价于
+  `tauri build --config src-tauri/tauri.release.conf.json`）。
+
+### 16.2 安装器（NSIS，Phase 5 只发 NSIS）
+
+- `installMode: "perMachine"`：安装/升级需要管理员权限，落到 Program Files；
+  这也满足“安装目录不能被普通用户替换”的安全要求；
+- `bundle.windows.nsis.installerHooks = "installer-hooks.nsh"`：
+  - PREINSTALL：`taskkill` 主程序与 helper（避免文件占用）、删除旧 helper.exe
+    （sidecar 无版本资源，NSIS 可能跳过覆盖）、清理旧任务 `HandPulse-Autostart`；
+  - PREUNINSTALL：结束两个进程，删除 `HandPulse-Capture` 与旧任务；
+  - POSTUNINSTALL：删除 HKCU Run 的 `HandPulse` 值，并兜底再删一次任务；
+- 安装时**不创建**采集任务：保持“开机自启默认关闭”，第一次在设置页开启时由
+  `helper --configure-autostart` 注册（一次 UAC）。这与文档 §8.5 的方案 B 一致；
+- MSI：暂不发布。Tauri WiX 没有等价的安装钩子配置，卸载清理任务需要自定义
+  CustomAction，留到后续补齐。
+
+### 16.3 升级
+
+- 升级 = 安装新版本：PREINSTALL 结束两个进程、删旧 sidecar、清理旧任务（保留
+  `HandPulse-Capture` 任务与 HKCU Run，用户的自启选择不会丢）；
+- 0.9.25 及更早是 currentUser 安装，与本版本的 perMachine 安装目录不同；
+  从旧版本升级建议先卸载旧版再安装（避免出现两份安装记录）。
+
+### 16.4 应用内更新
+
+1. 前端 `UpdateCenter` 在 `downloadAndInstall` 前调用后端 `prepare_update`；
+2. `prepare_update` → `CaptureClient::shutdown_helper()` 让采集组件 flush 并退出，
+   释放 `handpulse-capture-helper.exe` 文件锁；
+3. Tauri updater 运行 NSIS 安装包（perMachine → 更新时弹一次 UAC），
+   安装钩子再兜底结束进程并替换文件；
+4. 更新失败（签名/网络）：主程序仍在运行，`CaptureClient` 每 10s 重试并触发计划任务，
+   采集自动恢复。
+
+### 16.5 安装/升级/卸载手动验收
+
+1. `npm run build:release`，产物 `app/target/release/bundle/nsis/HandPulse_*_x64-setup.exe`；
+2. 全新安装：UAC 一次 → 安装目录下同时有 `handpulse.exe` 与
+   `handpulse-capture-helper.exe`；
+3. 启动主程序（普通权限）→ 设置页开启自启（一次 UAC）→ 注销重登，两个进程自启；
+4. 覆盖安装同版本/新版本：安装前两个进程被结束，安装后 helper 是最新文件
+   （对比大小/哈希），自启设置保持不变；
+5. 应用内更新：检查更新 → 更新过程弹一次 UAC → 更新后采集自动恢复；
+6. 卸载：`HandPulse-Capture`、`HandPulse-Autostart`、HKCU Run `HandPulse`
+   都应被清理；Program Files 目录删除。
+
