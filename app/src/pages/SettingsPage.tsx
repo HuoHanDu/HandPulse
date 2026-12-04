@@ -200,7 +200,7 @@ export function SettingsPage({ active }: Props) {
             <div className="pref-row">
               <div className="pref-label">
                 <div className="pref-name">开机自启</div>
-                <div className="pref-hint">登录 Windows 后自动启动，并在系统托盘静默运行。需要管理员权限。</div>
+                <div className="pref-hint">登录 Windows 后自动启动并在托盘静默运行；首次开启会请求一次管理员权限，用于注册采集组件的登录任务。</div>
               </div>
               <div className="pref-ctl">
                 <Switch id="swAuto" label="开机自启" checked={autostart} disabled={!isTauri || autostartBusy} onChange={toggleAutostart} />

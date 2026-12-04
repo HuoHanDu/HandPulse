@@ -6,13 +6,16 @@
 //! handpulse-capture-helper [--helper] [--simulate]
 //!                          [--pipe <name>] [--client-timeout <secs>] [--hello-timeout <secs>]
 //! handpulse-capture-helper --echo-test [--duration <secs>] [--quiet] [--pipe <name>]
+//! handpulse-capture-helper --configure-autostart | --remove-autostart
 //! ```
 //!
-//! Phase 2 不注册管理员清单、不创建计划任务；`--configure-autostart` 留到 Phase 4/5。
+//! helper 带 `requireAdministrator` 清单：普通模式需要管理员权限；两个 autostart 模式
+//! 会弹一次 UAC 注册/删除 `HandPulse-Capture` 计划任务（主程序自己始终 asInvoker）。
 
 use std::process::ExitCode;
 use std::time::Duration;
 
+use handpulse_capture_helper::autostart;
 use handpulse_capture_helper::capture::CaptureMode;
 use handpulse_capture_helper::{
     EchoOptions, HelperError, HelperOptions, run_echo_client, run_helper,
@@ -31,6 +34,19 @@ fn main() -> ExitCode {
 fn run() -> Result<ExitCode, String> {
     let config = parse_args(std::env::args().skip(1))?;
     match config.mode {
+        Mode::ConfigureAutostart => {
+            autostart::configure().map_err(|e| e.to_string())?;
+            println!(
+                "[handpulse-capture] 已注册计划任务 {}（登录时以管理员权限启动）",
+                autostart::CAPTURE_TASK
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Mode::RemoveAutostart => {
+            autostart::remove().map_err(|e| e.to_string())?;
+            println!("[handpulse-capture] 已删除采集组件计划任务");
+            Ok(ExitCode::SUCCESS)
+        }
         Mode::Echo => {
             let options = EchoOptions {
                 pipe_name: config.pipe.clone(),
@@ -60,6 +76,8 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Mode::Helper => {
+            // 旧版「整程序以管理员启动」任务已被新架构取代，helper 有管理员权限时顺手清掉。
+            autostart::cleanup_legacy_task();
             if !config.simulate && !acquire_single_instance() {
                 eprintln!("[handpulse-capture] 已有采集组件在运行，本次退出");
                 return Ok(ExitCode::SUCCESS);
@@ -112,6 +130,8 @@ fn exit_code_for(err: &HelperError) -> u8 {
 enum Mode {
     Helper,
     Echo,
+    ConfigureAutostart,
+    RemoveAutostart,
 }
 
 struct Config {
@@ -145,6 +165,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Config, String> {
         match arg.as_str() {
             "--helper" => config.mode = Mode::Helper,
             "--echo-test" => config.mode = Mode::Echo,
+            "--configure-autostart" => config.mode = Mode::ConfigureAutostart,
+            "--remove-autostart" => config.mode = Mode::RemoveAutostart,
             "--simulate" => config.simulate = true,
             "--quiet" => config.quiet = true,
             "--pipe" => config.pipe = Some(next_value(&mut args, "--pipe")?),
@@ -184,11 +206,14 @@ fn print_help() {
            handpulse-capture-helper [--helper] [--simulate] [--pipe <name>] \\\n\
                                     [--client-timeout <secs>] [--hello-timeout <secs>]\n\
            handpulse-capture-helper --echo-test [--duration <secs>] [--quiet] [--pipe <name>]\n\
+           handpulse-capture-helper --configure-autostart | --remove-autostart\n\
          \n\
          说明：\n\
            --helper          采集组件模式（默认），等主程序通过命名管道连接\n\
            --simulate        用脚本事件代替真实键鼠（测试/演示）\n\
            --echo-test       作为测试客户端连接 helper，打印帧统计\n\
+           --configure-autostart  注册 HandPulse-Capture 计划任务（一次 UAC）\n\
+           --remove-autostart     删除计划任务（一次 UAC）\n\
            --pipe            覆盖管道名（默认 handpulse-capture-v1-<会话 id>）",
         env!("CARGO_PKG_VERSION")
     );

@@ -61,21 +61,32 @@ npm run dev        # 浏览器预览 http://localhost:1420/#/keyboard
 npm run tauri dev  # 原生窗口（首次 cargo 编译 1–2 分钟）
 ```
 
-## 采集模式（Phase 3 A/B）
+## 采集模式与权限（Phase 4）
 
-默认仍是主程序本地采集，行为与 0.9.25 一致。要验证独立的采集组件（helper）：
+- **release**：主程序 asInvoker（普通权限），采集由独立的 `handpulse-capture-helper.exe`
+  （requireAdministrator）完成；两个 exe 必须放在同一目录。
+- **debug**：默认走主程序本地采集（方便调 UI，不用提权）；设
+  `$env:HANDPULSE_CAPTURE_MODE = "helper"` 可切到 helper 做 A/B 对比。
+  debug 的 helper 不带管理员清单（否则 `cargo test` 无法启动），需要时由主程序的
+  `runas`/计划任务提权。
+
+注册采集组件的登录任务（一次 UAC；设置页「开机自启」也会自动做）：
 
 ```powershell
-# 终端 A：启动采集组件（普通权限，Phase 4 才加管理员清单）
 cargo build -p handpulse-capture-helper
-.\target\debug\handpulse-capture-helper.exe --helper
-
-# 终端 B：主程序切到 helper 模式
-$env:HANDPULSE_CAPTURE_MODE = "helper"
-npm run tauri dev
+.\target\debug\handpulse-capture-helper.exe --configure-autostart
+# 删除：--remove-autostart
 ```
 
-管道协议与消息见 `docs/08-capture-pipe-protocol.md`。
+释放版两个可执行文件：
+
+```powershell
+cargo build --release -p handpulse -p handpulse-capture-helper
+# target/release/handpulse.exe
+# target/release/handpulse-capture-helper.exe
+```
+
+管道协议、任务配置与手动验收清单见 `docs/08-capture-pipe-protocol.md`。
 
 ## 构建检查
 

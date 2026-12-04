@@ -1,3 +1,4 @@
+mod autostart;
 mod capture;
 mod capture_client;
 mod commands;

@@ -306,6 +306,10 @@ impl Inner {
 
 fn run(inner: Arc<Inner>) {
     let mut backoff = RECONNECT_MIN;
+    // 断开时定期尝试触发计划任务（helper 未启动/崩溃的恢复）；任务不存在时静默失败。
+    let mut last_launch = Instant::now()
+        .checked_sub(Duration::from_secs(10))
+        .unwrap_or_else(Instant::now);
     while !inner.stop.load(Ordering::Relaxed) {
         match connect(&inner.endpoint, CONNECT_TIMEOUT) {
             Ok(connection) => {
@@ -321,6 +325,10 @@ fn run(inner: Arc<Inner>) {
                 inner.mark_disconnected();
                 if inner.stop.load(Ordering::Relaxed) {
                     break;
+                }
+                if last_launch.elapsed() >= Duration::from_secs(10) {
+                    let _ = crate::autostart::run_capture_task();
+                    last_launch = Instant::now();
                 }
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(RECONNECT_MAX);

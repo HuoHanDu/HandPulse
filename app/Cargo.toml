@@ -3,8 +3,8 @@
 # 现状（Phase 2 完成）：
 # - 主程序仍是单进程、仍按 release 管理员清单运行，采集路径未变；
 # - `handpulse-capture-core` 是主程序依赖的采集核心；
-# - `handpulse-capture-helper` 是独立的采集组件可执行文件（Phase 2 只验证管道与
-#   端到端流程，主程序尚未接入；Phase 4 才会给它加管理员清单并替代主程序采集）。
+# - `handpulse-capture-helper` 是独立的采集组件可执行文件（Phase 4 起是唯一采集进程，
+#   release 带管理员清单、由计划任务启动；主程序 asInvoker）。
 [workspace]
 resolver = "3"
 members = [

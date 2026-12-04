@@ -5,6 +5,7 @@
 //!
 //! 进程约束见 `Cargo.toml` 注释与 `docs/07-capture-helper-refactor-plan.md`。
 
+pub mod autostart;
 pub mod capture;
 pub mod echo_client;
 pub mod outbound;

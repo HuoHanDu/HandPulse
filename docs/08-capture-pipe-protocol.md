@@ -157,17 +157,24 @@ helper                                   main
 handpulse-capture-helper [--helper] [--simulate] [--pipe <name>]
                          [--client-timeout <secs>] [--hello-timeout <secs>]
 handpulse-capture-helper --echo-test [--duration <secs>] [--quiet] [--pipe <name>]
+handpulse-capture-helper --configure-autostart | --remove-autostart
 ```
 
 - `--simulate`：脚本事件代替真实键鼠（端到端测试/手动演示，不写库、不联网）；
-- `--echo-test`：测试客户端，连上 helper 打印帧统计（Phase 3 会被 `CaptureClient` 取代）。
+- `--echo-test`：测试客户端，连上 helper 打印帧统计（Phase 3 会被 `CaptureClient` 取代）；
+- `--configure-autostart`：注册 `HandPulse-Capture` 计划任务并清理旧任务（一次 UAC）；
+- `--remove-autostart`：删除采集组件任务与旧任务（一次 UAC）。
 
 退出码：`0` 正常；`1` 其他错误；`2` 已有实例在运行；`3` 等客户端 / 等 Hello 超时。
 
+权限：**release 的 helper 带 `requireAdministrator` 清单**（直接双击也会提权）；debug 构建
+不带清单（否则 `cargo test` 的 bin 测试进程会因 os error 740 起不来），开发时的提权由
+主程序的 `runas` / 计划任务完成。
+
 ## 11. Phase 3 客户端行为（主程序侧）
 
-- 开关：环境变量 `HANDPULSE_CAPTURE_MODE=helper` 走 helper；默认（不设或其它值）仍走本地采集，
-  行为与 0.9.25 完全一致，用于 A/B 对比数据。
+- 开关：**release 只有 helper 一条路径**；debug 默认 `local`，`HANDPULSE_CAPTURE_MODE=helper`
+  可切到 helper，用于 A/B 对比（release 里 local 代码不参与编译）。
 - 连接：`CaptureClient` 后台线程连接，失败按 250ms → 2s 退避重连；连上后先发
   `ClientHello`、`SetBucketSeconds`（取主程序设置）、`RequestSnapshot`。
 - 缓存：Stats / SessionSummary / SessionSnapshot / CurrentBucket / GamepadState 写入主程序
@@ -238,3 +245,64 @@ Phase 4 验证。
 
 Phase 4 待办：helper 加 `requireAdministrator` 清单、主程序 `asInvoker`、计划任务启动、
 删除本地采集路径、真实窗口/全屏游戏采集验证。
+
+## 15. Phase 4：权限拆分与启动方式
+
+### 15.1 权限
+
+| 进程 | 清单 | 启动方式 | 说明 |
+|---|---|---|---|
+| `handpulse.exe` | asInvoker（无管理员清单） | HKCU Run、手动双击 | UI / 数据库 / 更新，不再提权 |
+| `handpulse-capture-helper.exe` | release：`requireAdministrator`；debug：无清单 | 计划任务 / `runas` | 只做采集与管道，不联网、不写库 |
+
+主程序 `build.rs` 不再给 release 加管理员清单；helper `build.rs` 用
+`/MANIFEST:EMBED` + `/MANIFESTUAC:level='requireAdministrator'` 嵌入（只对 release）。
+
+> 为什么不用 `/MANIFESTINPUT`：link.exe 自动生成的片段里已有
+> `requestedExecutionLevel level="asInvoker"`，两份清单合并会报
+> `c1010001: Values of attribute "level" not equal`。
+
+### 15.2 启动项
+
+```text
+HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+  名称：HandPulse
+  值：  "<install>\handpulse.exe" --autostart        （普通权限）
+
+计划任务：HandPulse-Capture
+  触发器：当前用户登录
+  运行级别：HighestAvailable（管理员）
+  动作：  "<install>\handpulse-capture-helper.exe" --helper
+  其他：  多实例 IgnoreNew、无执行时限（PT0S）、失败 1 分钟后重试 3 次
+```
+
+- 首次开启（设置页开关或手动）会调用 `handpulse-capture-helper.exe --configure-autostart`，
+  弹**一次** UAC 注册任务；之后登录自启不再弹 UAC；
+- 注册时删除旧任务 `HandPulse-Autostart`（旧版“整程序管理员启动”）；helper 每次以管理员
+  启动时也会顺手清理一次；
+- 主程序启动时执行 `schtasks /Run /TN HandPulse-Capture` 唤醒采集组件；`CaptureClient`
+  连接失败时每 10s 重试触发一次（helper 崩溃/任务未启动的恢复路径）；
+- 关闭自启：删 HKCU Run + 调 helper `--remove-autostart`（一次 UAC）删任务。
+
+### 15.3 退出与异常（Phase 4 行为）
+
+- 主程序关闭到托盘：两个进程都继续；
+- 主程序退出：IPC `Shutdown` → helper 关桶、flush、退出；
+- 主程序崩溃：helper 检测断开，flush 后退出；
+- helper 崩溃/未启动：主程序 UI 显示“采集组件未连接（自动重试中）”，并按 10s 间隔触发计划任务；
+- 两边启动顺序任意：helper 先起则等 ClientHello（30s 超时退出），主程序先起则重试连接。
+
+### 15.4 手动验证清单（Phase 4）
+
+1. `cargo build --release -p handpulse -p handpulse-capture-helper`，两个 exe 放同一目录；
+2. 任务管理器确认 `handpulse.exe` 是普通权限、`handpulse-capture-helper.exe` 是管理员；
+3. 设置页开启「开机自启」→ 一次 UAC → `schtasks /Query /TN HandPulse-Capture` 存在，
+   HKCU Run 存在；注销重登：两个进程自启且不弹 UAC；
+4. 管理员窗口（如管理员 PowerShell）里输入，计数正常（UIPI 不再拦截）；
+5. 全屏游戏（LoL）里键鼠计数正常；
+6. 关掉 helper（任务管理器结束进程），主程序应显示未连接并在 10s 内尝试拉起；
+7. 主程序「退出」后 helper 在 1~2s 内退出；再次启动主程序能重新连上；
+8. 关闭自启：任务与 HKCU Run 都被删除；旧 `HandPulse-Autostart` 不存在。
+
+Phase 5 待办：sidecar 打包（`bundle.externalBin`）、安装器注册/清理任务与启动项、
+首启 UAC 引导、MSI/NSIS 一致性、更新流程。

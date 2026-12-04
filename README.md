@@ -68,6 +68,10 @@ npm run tauri build
 
 # app/target/release/bundle/nsis/
 # app/target/release/bundle/msi/
+
+# 采集组件（Phase 4/5：与主程序放同一目录，计划任务以管理员启动）
+cargo build --release -p handpulse-capture-helper
+# app/target/release/handpulse-capture-helper.exe
 ```
 
 Rust 检查（workspace 根在 `app/`，主程序与采集核心一起跑）：

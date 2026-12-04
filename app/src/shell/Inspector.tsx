@@ -299,8 +299,8 @@ export function Inspector() {
             <div style={{ paddingTop: 8 }}>
               <p className="insp-p" style={{ padding: '0 0 6px' }}>
                 {capture?.uipiSuspected
-                  ? '前台应用以管理员权限运行，Windows UIPI 会阻止 HandPulse 接收它的输入。请以管理员身份重启 HandPulse。'
-                  : '如果全屏游戏里键鼠不计数，可以尝试以管理员身份重启 HandPulse。'}
+                  ? '前台应用以管理员权限运行，Windows UIPI 会阻止采集组件接收它的输入。请让采集组件以管理员权限运行。'
+                  : '如果全屏游戏里键鼠不计数，可以尝试以管理员权限启动采集组件。'}
               </p>
               <button
                 className="tbtn"
@@ -310,7 +310,7 @@ export function Inspector() {
                     dispatch({ type: 'toast', message: '管理员重启失败：' + String(err) });
                   });
                 }}
-              >以管理员身份重启</button>
+              >修复采集权限</button>
             </div>
           ) : null}
           {isTauri ? (

@@ -89,14 +89,15 @@ pub fn reset_session(state: State<'_, CaptureHandle>) -> Result<(), String> {
 /// 前端当前没有使用该命令。
 #[tauri::command]
 pub fn get_hook_status() -> (bool, bool) {
-    #[cfg(windows)]
+    // 只有调试构建的 local 采集模式才在本进程装钩子；release 由 helper 持有。
+    #[cfg(all(windows, debug_assertions))]
     {
         (
             crate::capture::keyboard_hook::active(),
             crate::capture::mouse_hook::active(),
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, debug_assertions)))]
     {
         (false, false)
     }
