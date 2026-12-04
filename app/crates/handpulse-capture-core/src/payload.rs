@@ -247,7 +247,7 @@ impl Device {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PersistBucket {
     pub ts: i64,
     pub granularity: u32,

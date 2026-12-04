@@ -1,0 +1,24 @@
+[package]
+name = "handpulse-capture-ipc"
+version = "0.9.25"
+edition = "2024"
+description = "HandPulse 采集组件命名管道传输层（overlapped I/O、ACL、超时、拆帧）"
+
+# 只做「字节流 ↔ Frame」与本机命名管道生命周期，不含任何业务语义；
+# helper（Phase 2）与主程序 CaptureClient（Phase 3）共用。
+
+[dependencies]
+handpulse-capture-protocol = { path = "../handpulse-capture-protocol" }
+thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Threading",
+] }

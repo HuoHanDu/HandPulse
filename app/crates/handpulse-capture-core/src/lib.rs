@@ -32,7 +32,7 @@ pub mod windows_raw;
 pub use event::{MouseBtn, RawEvent, now_ms};
 pub use payload::{
     AppUsage, CurrentBucket, Device, GAP_BIN_COUNT, KEY_COUNT, KbPayload, MousePayload, PadPayload,
-    PersistBucket, px_to_cm,
+    PersistBucket, decode, encode, px_to_cm,
 };
 pub use runtime::start;
 pub use sink::{BucketSink, LiveSink};

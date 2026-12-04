@@ -1,13 +1,18 @@
 # HandPulse workspace 根。
 #
-# Phase 1 只做代码结构拆分：主程序仍是单进程、仍按 release 管理员清单运行，
-# 采集核心 `handpulse-capture-core` 只是被主程序依赖的普通 crate。
-# 后续 Phase 2/4 新增的 `handpulse-capture-helper` 也会作为成员放到 `crates/`。
+# 现状（Phase 2 完成）：
+# - 主程序仍是单进程、仍按 release 管理员清单运行，采集路径未变；
+# - `handpulse-capture-core` 是主程序依赖的采集核心；
+# - `handpulse-capture-helper` 是独立的采集组件可执行文件（Phase 2 只验证管道与
+#   端到端流程，主程序尚未接入；Phase 4 才会给它加管理员清单并替代主程序采集）。
 [workspace]
 resolver = "3"
 members = [
   "src-tauri",
   "crates/handpulse-capture-core",
+  "crates/handpulse-capture-protocol",
+  "crates/handpulse-capture-ipc",
+  "crates/handpulse-capture-helper",
 ]
 
 # 原 src-tauri/Cargo.toml 里的 release profile 必须放在 workspace 根：

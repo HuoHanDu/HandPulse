@@ -1,0 +1,218 @@
+//! `handpulse-capture-helper` 可执行入口。
+//!
+//! 用法：
+//!
+//! ```text
+//! handpulse-capture-helper [--helper] [--simulate]
+//!                          [--pipe <name>] [--client-timeout <secs>] [--hello-timeout <secs>]
+//! handpulse-capture-helper --echo-test [--duration <secs>] [--quiet] [--pipe <name>]
+//! ```
+//!
+//! Phase 2 不注册管理员清单、不创建计划任务；`--configure-autostart` 留到 Phase 4/5。
+
+use std::process::ExitCode;
+use std::time::Duration;
+
+use handpulse_capture_helper::capture::CaptureMode;
+use handpulse_capture_helper::{
+    EchoOptions, HelperError, HelperOptions, run_echo_client, run_helper,
+};
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("[handpulse-capture] {message}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run() -> Result<ExitCode, String> {
+    let config = parse_args(std::env::args().skip(1))?;
+    match config.mode {
+        Mode::Echo => {
+            let options = EchoOptions {
+                pipe_name: config.pipe.clone(),
+                connect_timeout: config.client_timeout,
+                duration: config.echo_duration,
+                heartbeat_interval: Duration::from_secs(2),
+                quiet: config.quiet,
+            };
+            let summary = run_echo_client(&options).map_err(|e| e.to_string())?;
+            println!(
+                "[echo] helper v{} elevated={}，共收到 {} 帧、{} 个数据桶、{} 个 ack",
+                summary.helper_version,
+                summary.helper_elevated,
+                summary.frames.values().sum::<u64>(),
+                summary.buckets.len(),
+                summary.acks
+            );
+            for (kind, count) in &summary.frames {
+                println!("[echo]   {kind}: {count}");
+            }
+            for bucket in &summary.buckets {
+                println!(
+                    "[echo]   Bucket {} actions={} ts={}",
+                    bucket.device, bucket.actions, bucket.ts
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Mode::Helper => {
+            if !config.simulate && !acquire_single_instance() {
+                eprintln!("[handpulse-capture] 已有采集组件在运行，本次退出");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut options = HelperOptions {
+                pipe_name: config.pipe.clone(),
+                client_timeout: config.client_timeout,
+                hello_timeout: config.hello_timeout,
+                ..HelperOptions::default()
+            };
+            if config.simulate {
+                options.capture = CaptureMode::simulated_demo();
+            }
+            eprintln!(
+                "[handpulse-capture] 等待主程序连接（模拟采集={}，无客户端 {}s 后退出）",
+                config.simulate,
+                config.client_timeout.as_secs()
+            );
+            match run_helper(&options) {
+                Ok(outcome) => {
+                    eprintln!(
+                        "[handpulse-capture] 已退出：reason={:?} client_pid={} frames_sent={} buckets_dropped={} live_dropped={}",
+                        outcome.reason,
+                        outcome.client_pid,
+                        outcome.frames_sent,
+                        outcome.buckets_dropped,
+                        outcome.live_frames_dropped
+                    );
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(err) => {
+                    let code = exit_code_for(&err);
+                    eprintln!("[handpulse-capture] {err}");
+                    Ok(ExitCode::from(code))
+                }
+            }
+        }
+    }
+}
+
+fn exit_code_for(err: &HelperError) -> u8 {
+    match err {
+        HelperError::AlreadyRunning => 2,
+        HelperError::ClientTimeout | HelperError::HelloTimeout => 3,
+        _ => 1,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Helper,
+    Echo,
+}
+
+struct Config {
+    mode: Mode,
+    pipe: Option<String>,
+    client_timeout: Duration,
+    hello_timeout: Duration,
+    echo_duration: Duration,
+    quiet: bool,
+    simulate: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Helper,
+            pipe: None,
+            client_timeout: Duration::from_secs(30),
+            hello_timeout: Duration::from_secs(3),
+            echo_duration: Duration::from_secs(5),
+            quiet: false,
+            simulate: false,
+        }
+    }
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Config, String> {
+    let mut config = Config::default();
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--helper" => config.mode = Mode::Helper,
+            "--echo-test" => config.mode = Mode::Echo,
+            "--simulate" => config.simulate = true,
+            "--quiet" => config.quiet = true,
+            "--pipe" => config.pipe = Some(next_value(&mut args, "--pipe")?),
+            "--client-timeout" => {
+                config.client_timeout = seconds(&next_value(&mut args, "--client-timeout")?)?
+            }
+            "--hello-timeout" => {
+                config.hello_timeout = seconds(&next_value(&mut args, "--hello-timeout")?)?
+            }
+            "--duration" => config.echo_duration = seconds(&next_value(&mut args, "--duration")?)?,
+            "-h" | "--help" => {
+                print_help();
+                std::process::exit(0);
+            }
+            other => return Err(format!("未知参数：{other}（用 --help 查看用法）")),
+        }
+    }
+    Ok(config)
+}
+
+fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    args.next().ok_or_else(|| format!("{flag} 缺少取值"))
+}
+
+fn seconds(value: &str) -> Result<Duration, String> {
+    let seconds: u64 = value
+        .parse()
+        .map_err(|_| format!("需要秒数，实际是：{value}"))?;
+    Ok(Duration::from_secs(seconds.max(1)))
+}
+
+fn print_help() {
+    println!(
+        "handpulse-capture-helper {}\n\
+         \n\
+         用法：\n\
+           handpulse-capture-helper [--helper] [--simulate] [--pipe <name>] \\\n\
+                                    [--client-timeout <secs>] [--hello-timeout <secs>]\n\
+           handpulse-capture-helper --echo-test [--duration <secs>] [--quiet] [--pipe <name>]\n\
+         \n\
+         说明：\n\
+           --helper          采集组件模式（默认），等主程序通过命名管道连接\n\
+           --simulate        用脚本事件代替真实键鼠（测试/演示）\n\
+           --echo-test       作为测试客户端连接 helper，打印帧统计\n\
+           --pipe            覆盖管道名（默认 handpulse-capture-v1-<会话 id>）",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+/// 单实例：同名命名互斥量；进程存活期间持有（不 CloseHandle）。
+#[cfg(windows)]
+fn acquire_single_instance() -> bool {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::core::{HSTRING, PCWSTR};
+
+    let session = handpulse_capture_ipc::current_session_id().unwrap_or(0);
+    let name = HSTRING::from(format!(r"Local\HandPulse-Capture-Helper-{session}"));
+    match unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) } {
+        Ok(_handle) => {
+            let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            !already
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(windows))]
+fn acquire_single_instance() -> bool {
+    true
+}

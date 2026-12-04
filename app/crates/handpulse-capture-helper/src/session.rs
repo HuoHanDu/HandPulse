@@ -1,0 +1,364 @@
+//! helper 生命周期：等客户端 → 握手 → 启动采集 → 控制循环 → 收尾。
+//!
+//! 时序与错误码见 `docs/08-capture-pipe-protocol.md`；与主程序 Phase 3 的对接点
+//! 只依赖 `handpulse-capture-protocol` 的消息定义。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Sender;
+use handpulse_capture_core::{BucketSink, LiveSink, Shared};
+use handpulse_capture_ipc::{FrameReader, IpcError, PipeServer, default_endpoint};
+use handpulse_capture_protocol::Frame;
+use handpulse_capture_protocol::{
+    Ack, ClientMessage, HelperError as WireError, HelperHello, HelperMessage, PROTOCOL_VERSION,
+    check_protocol, error_codes,
+};
+
+use crate::capture::CaptureMode;
+use crate::outbound::Outbound;
+use crate::sink::{PipeBucketSink, PipeLiveSink};
+use crate::{
+    DEFAULT_BUCKET_SECONDS, DEFAULT_CLIENT_TIMEOUT, DEFAULT_HEARTBEAT_TIMEOUT,
+    DEFAULT_HELLO_TIMEOUT, DEFAULT_WRITE_TIMEOUT, HelperError,
+};
+
+#[derive(Clone, Debug)]
+pub struct HelperOptions {
+    /// 默认 `\\.\pipe\handpulse-capture-v1-{WTS session}`；测试/多实例时覆盖。
+    pub pipe_name: Option<String>,
+    pub client_timeout: Duration,
+    pub hello_timeout: Duration,
+    pub heartbeat_timeout: Duration,
+    pub write_timeout: Duration,
+    pub bucket_seconds: u32,
+    pub capture: CaptureMode,
+}
+
+impl Default for HelperOptions {
+    fn default() -> Self {
+        Self {
+            pipe_name: None,
+            client_timeout: DEFAULT_CLIENT_TIMEOUT,
+            hello_timeout: DEFAULT_HELLO_TIMEOUT,
+            heartbeat_timeout: DEFAULT_HEARTBEAT_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            bucket_seconds: DEFAULT_BUCKET_SECONDS,
+            capture: CaptureMode::Real,
+        }
+    }
+}
+
+pub fn default_helper_options() -> HelperOptions {
+    HelperOptions::default()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownReason {
+    /// 主程序发了 Shutdown 并收到 ack。
+    Requested,
+    /// 管道被对端关闭。
+    ClientDisconnected,
+    /// 5 秒没有收到任何客户端消息（含心跳）。
+    HeartbeatTimeout,
+}
+
+#[derive(Clone, Debug)]
+pub struct HelperOutcome {
+    pub reason: ShutdownReason,
+    pub client_pid: u32,
+    pub frames_sent: u64,
+    /// 队列满/断开导致丢弃的数据桶数（core 的 `Shared::dropped`）。
+    pub buckets_dropped: u64,
+    /// 出站队列满时丢弃的实时帧数（实时数据可丢，只做诊断）。
+    pub live_frames_dropped: u64,
+}
+
+pub fn run_helper(options: &HelperOptions) -> Result<HelperOutcome, HelperError> {
+    let endpoint = match &options.pipe_name {
+        Some(name) => name.clone(),
+        None => default_endpoint()?,
+    };
+    let server = PipeServer::create(&endpoint).map_err(map_server_error)?;
+    let connection = server
+        .accept(options.client_timeout)
+        .map_err(|err| match err {
+            IpcError::ClientTimeout => HelperError::ClientTimeout,
+            other => HelperError::Ipc(other),
+        })?;
+    let client_pid = connection.client_pid();
+    let (mut reader, writer) = connection.split()?;
+    let outbound = Outbound::spawn(writer, options.write_timeout);
+
+    // 1) 先打招呼，主程序据此判断 helper 版本/协议/是否提权。
+    outbound.send(HelperMessage::Hello(HelperHello {
+        protocol: PROTOCOL_VERSION,
+        helper_version: env!("CARGO_PKG_VERSION").to_string(),
+        helper_pid: std::process::id(),
+        elevated: is_elevated(),
+    }))?;
+
+    // 2) 等 ClientHello（3 秒），并校验协议版本。
+    let hello_frame = match reader.read_frame(options.hello_timeout) {
+        Ok(frame) => frame,
+        Err(IpcError::ReadTimeout) => {
+            reject(
+                &outbound,
+                error_codes::HELLO_TIMEOUT,
+                "3 秒内没有收到 ClientHello",
+            );
+            outbound.shutdown();
+            return Err(HelperError::HelloTimeout);
+        }
+        Err(err) => {
+            outbound.shutdown();
+            return Err(HelperError::Ipc(err));
+        }
+    };
+    let client = match ClientMessage::decode(hello_frame) {
+        Ok(ClientMessage::Hello(hello)) => hello,
+        Ok(_) => {
+            reject(
+                &outbound,
+                error_codes::UNEXPECTED_FIRST_FRAME,
+                "首帧必须是 ClientHello",
+            );
+            outbound.shutdown();
+            return Err(HelperError::UnexpectedFirstFrame);
+        }
+        Err(err) => {
+            reject(
+                &outbound,
+                error_codes::UNEXPECTED_FIRST_FRAME,
+                &format!("首帧解析失败：{err}"),
+            );
+            outbound.shutdown();
+            return Err(HelperError::Protocol(err));
+        }
+    };
+    if let Err(err) = check_protocol(client.protocol) {
+        reject(&outbound, error_codes::PROTOCOL_MISMATCH, &err.to_string());
+        outbound.shutdown();
+        return Err(HelperError::Protocol(err));
+    }
+
+    // 3) 协议对齐后才启动采集：helper 先启动、主程序后连上时不会白采。
+    let shared = Shared::new(options.bucket_seconds);
+    let live_sink = Arc::new(PipeLiveSink::new(outbound.sender()));
+    shared.set_live_sink(Some(live_sink.clone() as Arc<dyn LiveSink>));
+    let bucket_sink: Arc<dyn BucketSink> = Arc::new(PipeBucketSink::new(outbound.sender()));
+    let capture = match crate::capture::start(shared.clone(), Some(bucket_sink), &options.capture) {
+        Ok(guard) => guard,
+        Err(err) => {
+            reject(
+                &outbound,
+                error_codes::CAPTURE_START_FAILED,
+                &err.to_string(),
+            );
+            outbound.shutdown();
+            return Err(err);
+        }
+    };
+
+    // 4) 等 aggregator 完成第一次 flush（约 100ms）再推状态，避免首包 running=false。
+    let ready_deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < ready_deadline {
+        if shared.snapshot.lock().stats.running || shared.error.lock().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // 客户端可能刚握手就断开；初始状态发不出去不算错误，控制循环会立即发现断开。
+    let _ = send_state(&outbound, &shared);
+    let ticker = StatsTicker::spawn(outbound.sender(), shared.clone())?;
+
+    // 5) 控制循环；无论成功失败都要走统一收尾。
+    let control = control_loop(&mut reader, &outbound, &shared, options);
+
+    // 6) 收尾：停订阅 → 让 aggregator flush 当前桶 → 写线程排空 → 退出。
+    shared.set_live_sink(None);
+    shared.shutdown_request.store(true, Ordering::Relaxed);
+    wait_for_flag(&shared.shutdown_ack, Duration::from_millis(800));
+    ticker.stop();
+    capture.stop();
+    let frames_sent = outbound.shutdown();
+    let buckets_dropped = shared.dropped.load(Ordering::Relaxed);
+    let live_frames_dropped = live_sink.dropped();
+
+    match control {
+        Ok(reason) => Ok(HelperOutcome {
+            reason,
+            client_pid,
+            frames_sent,
+            buckets_dropped,
+            live_frames_dropped,
+        }),
+        // 控制帧写不出去 = 对端已断开，按正常断开收尾。
+        Err(HelperError::ClientGone) => Ok(HelperOutcome {
+            reason: ShutdownReason::ClientDisconnected,
+            client_pid,
+            frames_sent,
+            buckets_dropped,
+            live_frames_dropped,
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+fn control_loop(
+    reader: &mut FrameReader,
+    outbound: &Outbound,
+    shared: &Arc<Shared>,
+    options: &HelperOptions,
+) -> Result<ShutdownReason, HelperError> {
+    loop {
+        let frame = match reader.read_frame(options.heartbeat_timeout) {
+            Ok(frame) => frame,
+            Err(IpcError::ReadTimeout) => return Ok(ShutdownReason::HeartbeatTimeout),
+            Err(IpcError::Disconnected) => return Ok(ShutdownReason::ClientDisconnected),
+            Err(other) => return Err(HelperError::Ipc(other)),
+        };
+        let message = ClientMessage::decode(frame)?;
+        match message {
+            ClientMessage::Ping => outbound.send(HelperMessage::Pong)?,
+            // 重复 Hello：已经握过手，忽略即可。
+            ClientMessage::Hello(_) => {}
+            ClientMessage::SetPaused(message) => {
+                shared.paused.store(message.paused, Ordering::Relaxed);
+                send_state(outbound, shared)?;
+                outbound.send(HelperMessage::Ack(Ack::ok(message.request_id)))?;
+            }
+            ClientMessage::SetForegroundEnabled(message) => {
+                #[cfg(windows)]
+                handpulse_capture_core::foreground::set_enabled(message.enabled);
+                outbound.send(HelperMessage::Ack(Ack::ok(message.request_id)))?;
+            }
+            ClientMessage::SetBucketSeconds(message) => {
+                if message.seconds == 0 || message.seconds > 86_400 {
+                    outbound.send(HelperMessage::Ack(Ack::failed(
+                        message.request_id,
+                        "bucket_seconds 必须落在 1..=86400",
+                    )))?;
+                } else {
+                    shared
+                        .bucket_seconds
+                        .store(message.seconds, Ordering::Relaxed);
+                    send_state(outbound, shared)?;
+                    outbound.send(HelperMessage::Ack(Ack::ok(message.request_id)))?;
+                }
+            }
+            ClientMessage::ResetSession(message) => {
+                shared.reset_ack.store(false, Ordering::Relaxed);
+                shared.reset_request.store(true, Ordering::Relaxed);
+                let done = wait_for_flag(&shared.reset_ack, Duration::from_millis(1500));
+                send_state(outbound, shared)?;
+                if done {
+                    outbound.send(HelperMessage::Ack(Ack::ok(message.request_id)))?;
+                } else {
+                    outbound.send(HelperMessage::Ack(Ack::failed(
+                        message.request_id,
+                        "重置会话超时",
+                    )))?;
+                }
+            }
+            ClientMessage::RequestSnapshot(message) => {
+                send_state(outbound, shared)?;
+                outbound.send(HelperMessage::Ack(Ack::ok(message.request_id)))?;
+            }
+            ClientMessage::Shutdown(message) => {
+                outbound.send(HelperMessage::Ack(Ack::ok(message.request_id)))?;
+                return Ok(ShutdownReason::Requested);
+            }
+        }
+    }
+}
+
+fn send_state(outbound: &Outbound, shared: &Shared) -> Result<(), HelperError> {
+    let (session, stats) = {
+        let snapshot = shared.snapshot.lock();
+        (snapshot.session.clone(), snapshot.stats.clone())
+    };
+    outbound.send(HelperMessage::Snapshot(session))?;
+    outbound.send(HelperMessage::Stats(stats))?;
+    Ok(())
+}
+
+fn reject(outbound: &Outbound, code: &str, message: &str) {
+    let _ = outbound.send(HelperMessage::Error(WireError {
+        code: code.to_string(),
+        message: message.to_string(),
+    }));
+}
+
+fn map_server_error(err: IpcError) -> HelperError {
+    match err {
+        IpcError::AlreadyRunning => HelperError::AlreadyRunning,
+        other => HelperError::Ipc(other),
+    }
+}
+
+fn is_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        handpulse_capture_core::windows_raw::elevation_status().1
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn wait_for_flag(flag: &AtomicBool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if flag.load(Ordering::Relaxed) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    flag.load(Ordering::Relaxed)
+}
+
+/// 每秒推一次 CaptureStats，主程序的 `get_capture_stats` 不需要轮询 helper。
+struct StatsTicker {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl StatsTicker {
+    fn spawn(tx: Sender<Frame>, shared: Arc<Shared>) -> Result<Self, HelperError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("hp-helper-stats".into())
+            .spawn(move || {
+                let mut last = Instant::now();
+                while !thread_stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if last.elapsed() < Duration::from_secs(1) {
+                        continue;
+                    }
+                    last = Instant::now();
+                    let stats = shared.snapshot.lock().stats.clone();
+                    if let Ok(frame) = HelperMessage::Stats(stats).encode() {
+                        // 队列满就跳过这一拍，统计不是关键数据。
+                        let _ = tx.try_send(frame);
+                    }
+                }
+            })
+            .map_err(|e| HelperError::Internal(format!("统计线程启动失败：{e}")))?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}

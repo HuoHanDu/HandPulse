@@ -1,0 +1,14 @@
+[package]
+name = "handpulse-capture-protocol"
+version = "0.9.25"
+edition = "2024"
+description = "HandPulse 采集组件命名管道协议：帧格式、消息与编解码（无 OS 依赖）"
+
+# 约束：本 crate 只做纯数据编解码，不做任何 I/O；helper 与主程序（Phase 3）共用同一份
+# 协议定义，避免两端各写一套而漂移。序列化库固定为 postcard 1（见 docs/08-capture-pipe-protocol.md）。
+
+[dependencies]
+handpulse-capture-core = { path = "../handpulse-capture-core" }
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"

@@ -1,0 +1,30 @@
+[package]
+name = "handpulse-capture-helper"
+version = "0.9.25"
+edition = "2024"
+description = "HandPulse 采集组件：Raw Input / 钩子 / 前台识别 / 聚合 + 命名管道（不链接 Tauri）"
+
+[lib]
+name = "handpulse_capture_helper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "handpulse-capture-helper"
+path = "src/main.rs"
+
+# 约束（docs/07 §8.4 / §11）：
+# - 不链接 tauri / wry / reqwest，不打开 SQLite，不执行外部命令；
+# - 管理员清单在 Phase 4 加，Phase 2 先以普通权限跑通管道与端到端测试。
+
+[dependencies]
+handpulse-capture-core = { path = "../handpulse-capture-core" }
+handpulse-capture-protocol = { path = "../handpulse-capture-protocol" }
+handpulse-capture-ipc = { path = "../handpulse-capture-ipc" }
+crossbeam-channel = "0.5"
+thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_System_Threading",
+] }

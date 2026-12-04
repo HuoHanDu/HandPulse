@@ -3,9 +3,9 @@
 //! 字段名与 `app/src/ipc/types.ts` 一一对应（`serde(rename_all = "camelCase")`），
 //! 任何字段改动都会直接影响现有页面，Phase 1 必须保持逐字不变。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveAppUsage {
     pub ms: u64,
@@ -22,7 +22,7 @@ pub struct LiveAppUsage {
 }
 
 /// 实时帧，字段与 `app/src/ipc/types.ts` 的 LiveFrame 一一对应。
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveFrame {
     pub seq: u64,
@@ -47,7 +47,7 @@ pub struct LiveFrame {
     pub current_app: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct TopKey {
     pub label: String,
@@ -55,7 +55,7 @@ pub struct TopKey {
 }
 
 /// 采集状态；`error` 非空表示采集不可用（应用仍可启动）。
-#[derive(Clone, Serialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureStats {
     pub running: bool,
@@ -83,7 +83,7 @@ pub struct CaptureStats {
     pub storage_error: Option<String>,
 }
 
-#[derive(Clone, Serialize, Default)]
+#[derive(Clone, Serialize, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
     pub keys: u64,
@@ -96,7 +96,7 @@ pub struct SessionSummary {
     pub hold_max_a_ms: u64,
 }
 
-#[derive(Clone, Serialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionKey {
     pub key_id: u16,
@@ -107,7 +107,7 @@ pub struct SessionKey {
     pub last_min: u32,
 }
 
-#[derive(Clone, Serialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSnapshot {
     pub keys: Vec<SessionKey>,

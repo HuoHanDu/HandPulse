@@ -88,7 +88,10 @@ app/
 │  ├─ assets/fonts/            # Inter / JetBrains Mono（本地 woff2）
 │  └─ styles/                  # tokens / base / shell / titlebar / 各页面样式
 ├─ crates/
-│  └─ handpulse-capture-core/  # 采集核心（Raw Input / 钩子 / 前台识别 / 聚合，不依赖 Tauri）
+│  ├─ handpulse-capture-core/      # 采集核心（Raw Input / 钩子 / 前台识别 / 聚合，不依赖 Tauri）
+│  ├─ handpulse-capture-protocol/  # 命名管道协议（帧格式 + 消息，无 OS 依赖）
+│  ├─ handpulse-capture-ipc/       # 命名管道传输（ACL / 超时 / overlapped I/O）
+│  └─ handpulse-capture-helper/    # 采集组件可执行文件（Phase 2：管道 + 端到端）
 └─ src-tauri/                  # Tauri 2 壳（窗口 1440×900，最小 1100×720，decorations:false）
 ```
 
