@@ -229,7 +229,7 @@ impl PadPayload {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Device {
     Kb,
@@ -269,7 +269,7 @@ impl PersistBucket {
 }
 
 /// 当前未关闭桶；查询 `today` 时补上它，避免和 DB 重复。
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CurrentBucket {
     pub ts: i64,
     pub granularity: u32,

@@ -259,10 +259,10 @@ pub fn set_settings(
     let settings = db
         .set_settings(bucket_seconds, retention_days)
         .map_err(|e| e.to_string())?;
-    state
-        .shared
-        .bucket_seconds
-        .store(bucket_seconds, std::sync::atomic::Ordering::Relaxed);
+    // 设置页改桶粒度：本地模式写原子量，helper 模式还会同步给采集组件。
+    if let Err(err) = state.set_bucket_seconds(bucket_seconds) {
+        eprintln!("[handpulse] 同步桶粒度到采集组件失败: {err}");
+    }
     if old.map(|s| s.retention_days) != Some(retention_days) {
         state.request_purge();
     }
@@ -273,25 +273,27 @@ pub fn set_settings(
 pub fn clear_all_data(state: State<'_, CaptureHandle>) -> Result<(), String> {
     // 前端已要求输入 DELETE；这里再确认一次数据库可用
     let _ = get_db(&state)?;
-    // 先让 aggregator 关闭当前桶并重置，避免清空后又被当前桶写回
-    state
-        .shared
-        .reset_ack
-        .store(false, std::sync::atomic::Ordering::Relaxed);
-    state
-        .shared
-        .reset_request
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
-    while std::time::Instant::now() < deadline {
-        if state
+    // 先让采集端关闭当前桶并重置，避免清空后又被当前桶写回。
+    // helper 模式下 reset_session 会等 helper 的 ack；local 模式沿用原来的 ack 轮询。
+    if !state.is_helper_mode() {
+        state
             .shared
             .reset_ack
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            break;
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    state.reset_session()?;
+    if !state.is_helper_mode() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+        while std::time::Instant::now() < deadline {
+            if state
+                .shared
+                .reset_ack
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     state.clear_storage()
 }

@@ -30,6 +30,11 @@ pub enum Kind {
     Shutdown = 14,
     Ping = 15,
     Pong = 16,
+    // Phase 3 追加（只追加、不改号）
+    GamepadState = 17,
+    CurrentBucket = 18,
+    SessionSummary = 19,
+    ResetGamepadCounts = 20,
 }
 
 impl std::fmt::Display for Kind {
@@ -61,6 +66,10 @@ impl Kind {
             14 => Self::Shutdown,
             15 => Self::Ping,
             16 => Self::Pong,
+            17 => Self::GamepadState,
+            18 => Self::CurrentBucket,
+            19 => Self::SessionSummary,
+            20 => Self::ResetGamepadCounts,
             _ => return None,
         })
     }
@@ -84,6 +93,10 @@ impl Kind {
             Self::Shutdown => "Shutdown",
             Self::Ping => "Ping",
             Self::Pong => "Pong",
+            Self::GamepadState => "GamepadState",
+            Self::CurrentBucket => "CurrentBucket",
+            Self::SessionSummary => "SessionSummary",
+            Self::ResetGamepadCounts => "ResetGamepadCounts",
         }
     }
 }

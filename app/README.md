@@ -61,11 +61,27 @@ npm run dev        # 浏览器预览 http://localhost:1420/#/keyboard
 npm run tauri dev  # 原生窗口（首次 cargo 编译 1–2 分钟）
 ```
 
+## 采集模式（Phase 3 A/B）
+
+默认仍是主程序本地采集，行为与 0.9.25 一致。要验证独立的采集组件（helper）：
+
+```powershell
+# 终端 A：启动采集组件（普通权限，Phase 4 才加管理员清单）
+cargo build -p handpulse-capture-helper
+.\target\debug\handpulse-capture-helper.exe --helper
+
+# 终端 B：主程序切到 helper 模式
+$env:HANDPULSE_CAPTURE_MODE = "helper"
+npm run tauri dev
+```
+
+管道协议与消息见 `docs/08-capture-pipe-protocol.md`。
+
 ## 构建检查
 
 ```powershell
 npm run build                               # tsc + vite build
-cargo test --workspace                      # 主程序 + crates/handpulse-capture-core
+cargo test --workspace                      # 主程序 + crates/ 下各采集 crate
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 

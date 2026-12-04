@@ -1,0 +1,687 @@
+//! CaptureClient：主程序侧的采集组件客户端（Phase 3）。
+//!
+//! 职责：
+//! - 连接 / 重连命名管道，完成 HelperHello / ClientHello 握手；
+//! - 把 helper 推送的 Stats / Summary / Snapshot / CurrentBucket / GamepadState 写进本地缓存，
+//!   现有命令（`get_capture_stats` 等）继续读 `Shared`，前端零改动；
+//! - LiveFrame 转发给现有 Tauri Channel 订阅者；
+//! - 数据桶按 `(ts, device)` 去重后交给 Writer；
+//! - 控制命令（暂停 / 前台开关 / 重置 / 手柄清零 / 桶粒度）带 Ack 等待。
+//!
+//! Phase 3 默认仍走本地采集；只有 `HANDPULSE_CAPTURE_MODE=helper` 时才启用本模块，
+//! 用于 A/B 验证两条采集路径的数据一致性。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Sender, bounded};
+use parking_lot::Mutex;
+
+use handpulse_capture_core::{BucketSink, Device, GamepadState, Shared};
+use handpulse_capture_ipc::{IpcError, PipeConnection, connect, default_endpoint};
+use handpulse_capture_protocol::{
+    Ack, ClientHello, ClientMessage, Frame, HelperMessage, PROTOCOL_VERSION, RequestSnapshot,
+    ResetGamepadCounts, ResetSession, SetBucketSeconds, SetForegroundEnabled, SetPaused, Shutdown,
+    check_protocol,
+};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// 读超时同时也是心跳检查粒度。
+const READ_POLL: Duration = Duration::from_millis(500);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const RECONNECT_MIN: Duration = Duration::from_millis(250);
+const RECONNECT_MAX: Duration = Duration::from_secs(2);
+const WRITER_QUEUE: usize = 256;
+/// 退出时等 helper flush 当前桶的时间。
+const SHUTDOWN_FLUSH_WAIT: Duration = Duration::from_millis(1500);
+/// 桶去重窗口；按 `(ts, device)`，每次新连接清空。
+const DEDUPE_CAP: usize = 4096;
+
+/// 主程序侧客户端；`CaptureHandle` 在 helper 模式下持有它。
+pub struct CaptureClient {
+    inner: Arc<Inner>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct Inner {
+    shared: Arc<Shared>,
+    /// 数据桶出口；没有数据库时为 None，桶会被计数丢弃，但统计/实时帧仍可用。
+    bucket_sink: Option<Arc<dyn BucketSink>>,
+    endpoint: String,
+    /// 当前连接的写线程入口；断线时置空。
+    outbox: Mutex<Option<Sender<Frame>>>,
+    pending: Mutex<HashMap<u64, Sender<Result<(), String>>>>,
+    next_id: AtomicU64,
+    gamepad: Mutex<GamepadState>,
+    helper_elevated: Mutex<Option<bool>>,
+    connected: AtomicBool,
+    stop: AtomicBool,
+    seen: Mutex<SeenBuckets>,
+}
+
+impl CaptureClient {
+    pub fn new(
+        shared: Arc<Shared>,
+        bucket_sink: Option<Arc<dyn BucketSink>>,
+    ) -> Result<Self, String> {
+        let endpoint = default_endpoint().map_err(|e| format!("计算采集组件管道名失败：{e}"))?;
+        Ok(Self::with_endpoint(shared, bucket_sink, endpoint))
+    }
+
+    /// 测试/多实例用：指定管道名。
+    pub fn with_endpoint(
+        shared: Arc<Shared>,
+        bucket_sink: Option<Arc<dyn BucketSink>>,
+        endpoint: String,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                shared,
+                bucket_sink,
+                endpoint,
+                outbox: Mutex::new(None),
+                pending: Mutex::new(HashMap::new()),
+                next_id: AtomicU64::new(1),
+                gamepad: Mutex::new(GamepadState::default()),
+                helper_elevated: Mutex::new(None),
+                connected: AtomicBool::new(false),
+                stop: AtomicBool::new(false),
+                seen: Mutex::new(SeenBuckets::new()),
+            }),
+            thread: Mutex::new(None),
+        }
+    }
+
+    pub fn start(&self) {
+        let inner = self.inner.clone();
+        let handle = std::thread::Builder::new()
+            .name("hp-capture-client".into())
+            .spawn(move || run(inner))
+            .expect("spawn hp-capture-client");
+        *self.thread.lock() = Some(handle);
+    }
+
+    pub fn connected(&self) -> bool {
+        self.inner.connected.load(Ordering::Relaxed)
+    }
+
+    pub fn helper_elevated(&self) -> Option<bool> {
+        *self.inner.helper_elevated.lock()
+    }
+
+    pub fn gamepad_state(&self) -> GamepadState {
+        self.inner.gamepad.lock().clone()
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<(), String> {
+        self.inner
+            .request(|request_id| ClientMessage::SetPaused(SetPaused { request_id, paused }))
+    }
+
+    pub fn set_foreground_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.inner.request(|request_id| {
+            ClientMessage::SetForegroundEnabled(SetForegroundEnabled {
+                request_id,
+                enabled,
+            })
+        })
+    }
+
+    pub fn reset_session(&self) -> Result<(), String> {
+        self.inner
+            .request(|request_id| ClientMessage::ResetSession(ResetSession { request_id }))?;
+        // 复位后清掉本地缓存，避免 `today` 查询把旧桶再补一次。
+        *self.inner.shared.live_bucket.lock() = None;
+        let mut snapshot = self.inner.shared.snapshot.lock();
+        snapshot.session = Default::default();
+        snapshot.summary = Default::default();
+        Ok(())
+    }
+
+    pub fn reset_gamepad_counts(&self) -> Result<(), String> {
+        self.inner.request(|request_id| {
+            ClientMessage::ResetGamepadCounts(ResetGamepadCounts { request_id })
+        })
+    }
+
+    pub fn set_bucket_seconds(&self, seconds: u32) -> Result<(), String> {
+        self.inner
+            .shared
+            .bucket_seconds
+            .store(seconds, Ordering::Relaxed);
+        if !self.connected() {
+            return Ok(());
+        }
+        self.inner.request(|request_id| {
+            ClientMessage::SetBucketSeconds(SetBucketSeconds {
+                request_id,
+                seconds,
+            })
+        })
+    }
+
+    /// 退出：请求 helper flush 并关闭，等它断开后停线程。
+    pub fn shutdown(&self) {
+        if self.connected() {
+            let _ = self
+                .inner
+                .request(|request_id| ClientMessage::Shutdown(Shutdown { request_id }));
+            let deadline = Instant::now() + SHUTDOWN_FLUSH_WAIT;
+            while self.connected() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        self.inner.stop.store(true, Ordering::Relaxed);
+        self.inner.set_outbox(None);
+        if let Some(handle) = self.thread.lock().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Inner {
+    fn set_outbox(&self, sender: Option<Sender<Frame>>) {
+        *self.outbox.lock() = sender;
+    }
+
+    fn mark_connected(&self) {
+        self.connected.store(true, Ordering::Relaxed);
+        *self.shared.error.lock() = None;
+        self.shared.snapshot.lock().stats.running = true;
+    }
+
+    fn mark_disconnected(&self) {
+        self.connected.store(false, Ordering::Relaxed);
+        self.fail_pending("采集组件已断开");
+        self.set_outbox(None);
+        if self.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        *self.shared.error.lock() = Some("采集组件未连接（自动重试中）".into());
+        let mut snapshot = self.shared.snapshot.lock();
+        snapshot.stats.running = false;
+        snapshot.stats.error = Some("采集组件未连接".into());
+    }
+
+    fn fail_pending(&self, message: &str) {
+        let waiters: Vec<_> = self.pending.lock().drain().map(|(_, tx)| tx).collect();
+        for waiter in waiters {
+            let _ = waiter.send(Err(message.to_string()));
+        }
+    }
+
+    fn resolve_ack(&self, ack: Ack) {
+        if let Some(waiter) = self.pending.lock().remove(&ack.request_id) {
+            let result = if ack.ok {
+                Ok(())
+            } else {
+                Err(ack
+                    .error
+                    .unwrap_or_else(|| "采集组件拒绝了该操作".to_string()))
+            };
+            let _ = waiter.send(result);
+        }
+    }
+
+    fn request(&self, build: impl FnOnce(u64) -> ClientMessage) -> Result<(), String> {
+        let sender = self
+            .outbox
+            .lock()
+            .clone()
+            .ok_or_else(|| "采集组件未连接".to_string())?;
+        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (ack_tx, ack_rx) = bounded(1);
+        self.pending.lock().insert(request_id, ack_tx);
+        let frame = build(request_id)
+            .encode()
+            .map_err(|e| format!("编码控制命令失败：{e}"))?;
+        if sender.send(frame).is_err() {
+            self.pending.lock().remove(&request_id);
+            return Err("采集组件已断开".into());
+        }
+        match ack_rx.recv_timeout(CONTROL_TIMEOUT) {
+            Ok(result) => result,
+            Err(_) => {
+                self.pending.lock().remove(&request_id);
+                Err("采集组件无响应".into())
+            }
+        }
+    }
+
+    fn dispatch(&self, frame: Frame) -> bool {
+        match HelperMessage::decode(frame) {
+            Ok(HelperMessage::Stats(stats)) => {
+                self.shared.snapshot.lock().stats = stats;
+            }
+            Ok(HelperMessage::Snapshot(session)) => {
+                self.shared.snapshot.lock().session = session;
+            }
+            Ok(HelperMessage::Summary(summary)) => {
+                self.shared.snapshot.lock().summary = summary;
+            }
+            Ok(HelperMessage::Live(frame)) => {
+                // 与本地采集一致：发送失败只清订阅，采集继续。
+                let mut slot = self.shared.live.lock();
+                if slot.as_ref().is_some_and(|sink| !sink.send(frame)) {
+                    *slot = None;
+                }
+            }
+            Ok(HelperMessage::CurrentBucket(bucket)) => {
+                *self.shared.live_bucket.lock() = Some(*bucket);
+            }
+            Ok(HelperMessage::Bucket(bucket)) => {
+                // 去重键：同一连接内 (ts, device)；新连接会清空（helper 不重发旧桶）。
+                if self.seen.lock().insert(bucket.ts, bucket.device) {
+                    let delivered = match &self.bucket_sink {
+                        Some(sink) => sink.send(bucket),
+                        None => false,
+                    };
+                    if !delivered {
+                        self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Ok(HelperMessage::Gamepad(gamepad)) => {
+                *self.gamepad.lock() = gamepad;
+            }
+            Ok(HelperMessage::Ack(ack)) => self.resolve_ack(ack),
+            Ok(HelperMessage::Error(error)) => {
+                *self.shared.error.lock() =
+                    Some(format!("采集组件错误（{}）：{}", error.code, error.message));
+            }
+            Ok(HelperMessage::Pong) | Ok(HelperMessage::Hello(_)) => {}
+            Err(error) => {
+                *self.shared.error.lock() = Some(format!("采集协议错误：{error}"));
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn run(inner: Arc<Inner>) {
+    let mut backoff = RECONNECT_MIN;
+    while !inner.stop.load(Ordering::Relaxed) {
+        match connect(&inner.endpoint, CONNECT_TIMEOUT) {
+            Ok(connection) => {
+                backoff = RECONNECT_MIN;
+                session(&inner, connection);
+                if inner.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                // 断开后等待片刻重连（helper 可能正在重启）。
+                std::thread::sleep(RECONNECT_MIN);
+            }
+            Err(_) => {
+                inner.mark_disconnected();
+                if inner.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(RECONNECT_MAX);
+            }
+        }
+    }
+    inner.mark_disconnected();
+}
+
+fn session(inner: &Arc<Inner>, connection: PipeConnection) {
+    let (mut reader, writer) = match connection.split() {
+        Ok(parts) => parts,
+        Err(_) => return,
+    };
+    let (tx, rx) = bounded::<Frame>(WRITER_QUEUE);
+    let writer_thread = std::thread::Builder::new()
+        .name("hp-client-writer".into())
+        .spawn(move || writer_loop(writer, rx))
+        .ok();
+    inner.set_outbox(Some(tx.clone()));
+    inner.seen.lock().clear();
+
+    if !handshake(inner, &mut reader, &tx) {
+        inner.set_outbox(None);
+        if let Some(handle) = writer_thread {
+            let _ = handle.join();
+        }
+        return;
+    }
+
+    let mut last_ping = Instant::now();
+    loop {
+        if inner.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match reader.read_frame(READ_POLL) {
+            Ok(frame) => {
+                if !inner.dispatch(frame) {
+                    break;
+                }
+            }
+            Err(IpcError::ReadTimeout) => {
+                if last_ping.elapsed() >= HEARTBEAT_INTERVAL {
+                    let ok = match ClientMessage::Ping.encode() {
+                        Ok(frame) => tx.send(frame).is_ok(),
+                        Err(_) => false,
+                    };
+                    if !ok {
+                        break;
+                    }
+                    last_ping = Instant::now();
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    inner.set_outbox(None);
+    // 必须先丢掉本地 sender，否则写线程的 recv() 永远等不到断开，join 会挂住。
+    drop(tx);
+    if let Some(handle) = writer_thread {
+        let _ = handle.join();
+    }
+    // 让 connected 立刻变 false：重连循环/退出等待都依赖它。
+    inner.mark_disconnected();
+}
+
+fn handshake(
+    inner: &Arc<Inner>,
+    reader: &mut handpulse_capture_ipc::FrameReader,
+    tx: &Sender<Frame>,
+) -> bool {
+    let frame = match reader.read_frame(CONNECT_TIMEOUT) {
+        Ok(frame) => frame,
+        Err(_) => return false,
+    };
+    let hello = match HelperMessage::decode(frame) {
+        Ok(HelperMessage::Hello(hello)) => hello,
+        _ => return false,
+    };
+    if check_protocol(hello.protocol).is_err() {
+        *inner.shared.error.lock() = Some(format!(
+            "采集组件协议版本不匹配：主程序 v{}，组件 v{}",
+            PROTOCOL_VERSION, hello.protocol
+        ));
+        return false;
+    }
+    *inner.helper_elevated.lock() = Some(hello.elevated);
+
+    let send = |message: ClientMessage| -> bool {
+        match message.encode() {
+            Ok(frame) => tx.send(frame).is_ok(),
+            Err(_) => false,
+        }
+    };
+    let next_id = || inner.next_id.fetch_add(1, Ordering::Relaxed);
+    if !send(ClientMessage::Hello(ClientHello {
+        protocol: PROTOCOL_VERSION,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        client_pid: std::process::id(),
+    })) {
+        return false;
+    }
+    // 先同步桶粒度，再要一份完整快照；两者都用 request_id，但不阻塞握手。
+    let seconds = inner.shared.bucket_seconds.load(Ordering::Relaxed);
+    let _ = send(ClientMessage::SetBucketSeconds(SetBucketSeconds {
+        request_id: next_id(),
+        seconds,
+    }));
+    let _ = send(ClientMessage::RequestSnapshot(RequestSnapshot {
+        request_id: next_id(),
+    }));
+
+    inner.mark_connected();
+    true
+}
+
+fn writer_loop(
+    mut writer: handpulse_capture_ipc::FrameWriter,
+    rx: crossbeam_channel::Receiver<Frame>,
+) {
+    while let Ok(frame) = rx.recv() {
+        if writer.write_frame(&frame, WRITE_TIMEOUT).is_err() {
+            writer.cancel_pending_io();
+            break;
+        }
+    }
+}
+
+#[derive(Default)]
+struct SeenBuckets {
+    order: VecDeque<(i64, Device)>,
+    set: HashSet<(i64, Device)>,
+}
+
+impl SeenBuckets {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// 返回 true 表示第一次见到该桶。
+    fn insert(&mut self, ts: i64, device: Device) -> bool {
+        if !self.set.insert((ts, device)) {
+            return false;
+        }
+        self.order.push_back((ts, device));
+        if self.order.len() > DEDUPE_CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.set.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    use handpulse_capture_core::{KbPayload, LiveFrame, LiveSink, PersistBucket, Shared, decode};
+    use handpulse_capture_helper::capture::CaptureMode;
+    use handpulse_capture_helper::sim::demo_script;
+    use handpulse_capture_helper::{HelperOptions, ShutdownReason, run_helper};
+
+    #[derive(Default)]
+    struct RecordingBuckets(Mutex<Vec<PersistBucket>>);
+
+    impl BucketSink for RecordingBuckets {
+        fn send(&self, bucket: PersistBucket) -> bool {
+            self.0.lock().push(bucket);
+            true
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingLive(Mutex<Vec<LiveFrame>>);
+
+    impl LiveSink for RecordingLive {
+        fn send(&self, frame: LiveFrame) -> bool {
+            self.0.lock().push(frame);
+            true
+        }
+    }
+
+    static NEXT_NAME: AtomicU32 = AtomicU32::new(0);
+
+    fn unique_endpoint(tag: &str) -> String {
+        let id = NEXT_NAME.fetch_add(1, Ordering::Relaxed);
+        format!(
+            r"\\.\pipe\handpulse-client-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            id
+        )
+    }
+
+    fn helper_options(endpoint: &str) -> HelperOptions {
+        HelperOptions {
+            pipe_name: Some(endpoint.to_string()),
+            client_timeout: Duration::from_secs(5),
+            hello_timeout: Duration::from_secs(2),
+            heartbeat_timeout: Duration::from_secs(3),
+            write_timeout: Duration::from_secs(2),
+            bucket_seconds: 60,
+            capture: CaptureMode::Simulated(demo_script()),
+        }
+    }
+
+    fn wait_until(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if check() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        check()
+    }
+
+    struct Harness {
+        shared: Arc<Shared>,
+        buckets: Arc<RecordingBuckets>,
+        live: Arc<RecordingLive>,
+        client: CaptureClient,
+    }
+
+    fn harness(endpoint: &str) -> Harness {
+        let shared = Shared::new(60);
+        let live = Arc::new(RecordingLive::default());
+        shared.set_live_sink(Some(live.clone() as Arc<dyn LiveSink>));
+        let buckets = Arc::new(RecordingBuckets::default());
+        let client = CaptureClient::with_endpoint(
+            shared.clone(),
+            Some(buckets.clone() as Arc<dyn BucketSink>),
+            endpoint.to_string(),
+        );
+        Harness {
+            shared,
+            buckets,
+            live,
+            client,
+        }
+    }
+
+    #[test]
+    fn helper_mode_receives_state_live_and_buckets() {
+        let endpoint = unique_endpoint("flow");
+        let harness = harness(&endpoint);
+        harness.client.start();
+
+        // 客户端先起：先重试等待，helper 起来后应自动连上。
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!harness.client.connected(), "helper 未启动时不应显示已连接");
+
+        let options = helper_options(&endpoint);
+        let helper = std::thread::spawn(move || run_helper(&options));
+
+        assert!(
+            wait_until(Duration::from_secs(5), || harness.client.connected()),
+            "客户端应当连上 helper"
+        );
+        assert!(
+            wait_until(Duration::from_secs(3), || harness
+                .shared
+                .snapshot
+                .lock()
+                .stats
+                .running),
+            "应当收到 running=true 的 CaptureStats"
+        );
+        assert!(
+            wait_until(Duration::from_secs(3), || !harness.live.0.lock().is_empty()),
+            "应当收到 LiveFrame"
+        );
+        assert!(
+            wait_until(Duration::from_secs(3), || !harness
+                .shared
+                .snapshot
+                .lock()
+                .session
+                .keys
+                .is_empty()),
+            "应当收到带按键统计的 SessionSnapshot"
+        );
+        assert!(
+            wait_until(Duration::from_secs(3), || harness
+                .shared
+                .live_bucket
+                .lock()
+                .is_some()),
+            "应当收到 CurrentBucket（today 查询依赖它）"
+        );
+
+        // 控制命令 + ack
+        harness.client.set_paused(true).expect("暂停应当有 ack");
+        assert!(
+            wait_until(Duration::from_secs(3), || harness
+                .shared
+                .snapshot
+                .lock()
+                .stats
+                .paused),
+            "helper 的 Stats 应当反映暂停"
+        );
+        harness.client.set_paused(false).expect("恢复应当有 ack");
+
+        harness
+            .client
+            .set_bucket_seconds(10)
+            .expect("桶粒度应当有 ack");
+        harness
+            .client
+            .reset_gamepad_counts()
+            .expect("手柄清零应当有 ack");
+
+        // 重置会话：先关桶（Bucket 到达）再回 ack
+        harness.client.reset_session().expect("重置应当有 ack");
+        assert!(
+            wait_until(Duration::from_secs(3), || !harness
+                .buckets
+                .0
+                .lock()
+                .is_empty()),
+            "重置前应当 flush 出数据桶"
+        );
+        let buckets = harness.buckets.0.lock().clone();
+        let kb = buckets
+            .iter()
+            .find(|bucket| bucket.device == Device::Kb)
+            .expect("应当有键盘桶");
+        assert!(kb.actions > 0);
+        let payload: KbPayload = decode(&kb.payload).expect("桶 payload 可解码");
+        assert!(payload.k.values().sum::<u32>() > 0);
+        assert!(
+            harness.shared.live_bucket.lock().is_none(),
+            "重置后应清空当前桶缓存"
+        );
+
+        harness.client.shutdown();
+        let outcome = helper
+            .join()
+            .expect("helper 线程")
+            .expect("helper 正常退出");
+        assert_eq!(outcome.reason, ShutdownReason::Requested);
+        assert_eq!(outcome.buckets_dropped, 0);
+    }
+
+    #[test]
+    fn duplicated_buckets_are_dropped() {
+        let mut seen = SeenBuckets::new();
+        assert!(seen.insert(100, Device::Kb));
+        assert!(!seen.insert(100, Device::Kb), "同一 (ts, device) 只写一次");
+        assert!(seen.insert(100, Device::Mouse), "不同设备可以同 ts");
+        assert!(seen.insert(160, Device::Kb), "下一分钟是新桶");
+        seen.clear();
+        assert!(seen.insert(100, Device::Kb), "新连接后重新计数");
+    }
+}

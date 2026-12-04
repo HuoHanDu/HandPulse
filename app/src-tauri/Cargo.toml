@@ -32,6 +32,12 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 rfd = "0.17"
 handpulse-capture-core = { path = "../crates/handpulse-capture-core" }
+handpulse-capture-protocol = { path = "../crates/handpulse-capture-protocol" }
+handpulse-capture-ipc = { path = "../crates/handpulse-capture-ipc" }
+
+[dev-dependencies]
+# 仅测试用：CaptureClient 的集成测试会在进程内起一个 simulated helper。
+handpulse-capture-helper = { path = "../crates/handpulse-capture-helper" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

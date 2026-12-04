@@ -37,7 +37,7 @@ pub use payload::{
 pub use runtime::start;
 pub use sink::{BucketSink, LiveSink};
 pub use snapshot::{
-    CaptureStats, LiveAppUsage, LiveFrame, SessionKey, SessionSnapshot, SessionSummary, Snapshot,
-    TopKey,
+    CaptureStats, GamepadState, LiveAppUsage, LiveFrame, SessionKey, SessionSnapshot,
+    SessionSummary, Snapshot, TopKey,
 };
 pub use state::Shared;

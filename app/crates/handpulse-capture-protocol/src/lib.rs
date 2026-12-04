@@ -24,5 +24,6 @@ pub use frame::{
 };
 pub use messages::{
     Ack, ClientHello, ClientMessage, HelperError, HelperHello, HelperMessage, RequestSnapshot,
-    ResetSession, SetBucketSeconds, SetForegroundEnabled, SetPaused, Shutdown, error_codes,
+    ResetGamepadCounts, ResetSession, SetBucketSeconds, SetForegroundEnabled, SetPaused, Shutdown,
+    error_codes,
 };

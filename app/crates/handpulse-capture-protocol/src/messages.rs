@@ -3,7 +3,10 @@
 //! 消息体统一用 postcard 序列化；`HelperMessage` / `ClientMessage` 负责把类型映射到
 //! 帧头里的 `Kind`，两端都只通过这两个枚举收发，避免出现「kind 与 payload 对不上」。
 
-use handpulse_capture_core::{CaptureStats, LiveFrame, PersistBucket, SessionSnapshot};
+use handpulse_capture_core::{
+    CaptureStats, CurrentBucket, GamepadState, LiveFrame, PersistBucket, SessionSnapshot,
+    SessionSummary,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -113,6 +116,12 @@ pub struct Shutdown {
     pub request_id: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetGamepadCounts {
+    pub request_id: u64,
+}
+
 /// Helper → Main。
 #[derive(Clone, Debug)]
 pub enum HelperMessage {
@@ -124,6 +133,12 @@ pub enum HelperMessage {
     Error(HelperError),
     Ack(Ack),
     Pong,
+    /// Phase 3：手柄实时状态（约 10Hz）。
+    Gamepad(GamepadState),
+    /// Phase 3：当前未关闭桶（约 1Hz），供主程序补 `today` 查询；装箱避免枚举过大。
+    CurrentBucket(Box<CurrentBucket>),
+    /// Phase 3：会话摘要（约 1Hz）。
+    Summary(SessionSummary),
 }
 
 impl HelperMessage {
@@ -137,6 +152,9 @@ impl HelperMessage {
             Self::Error(_) => Kind::Error,
             Self::Ack(_) => Kind::Ack,
             Self::Pong => Kind::Pong,
+            Self::Gamepad(_) => Kind::GamepadState,
+            Self::CurrentBucket(_) => Kind::CurrentBucket,
+            Self::Summary(_) => Kind::SessionSummary,
         }
     }
 
@@ -150,6 +168,9 @@ impl HelperMessage {
             Self::Error(m) => encode_payload(Kind::Error, m),
             Self::Ack(m) => encode_payload(Kind::Ack, m),
             Self::Pong => Frame::new(Kind::Pong, Vec::new()),
+            Self::Gamepad(m) => encode_payload(Kind::GamepadState, m),
+            Self::CurrentBucket(m) => encode_payload(Kind::CurrentBucket, m),
+            Self::Summary(m) => encode_payload(Kind::SessionSummary, m),
         }
     }
 
@@ -172,6 +193,9 @@ impl HelperMessage {
                     })
                 }
             }
+            Kind::GamepadState => Ok(Self::Gamepad(decode_payload(&frame)?)),
+            Kind::CurrentBucket => Ok(Self::CurrentBucket(decode_payload(&frame)?)),
+            Kind::SessionSummary => Ok(Self::Summary(decode_payload(&frame)?)),
             other => Err(ProtocolError::UnexpectedKind(other)),
         }
     }
@@ -188,6 +212,8 @@ pub enum ClientMessage {
     RequestSnapshot(RequestSnapshot),
     Shutdown(Shutdown),
     Ping,
+    /// Phase 3：清零手柄会话计数。
+    ResetGamepadCounts(ResetGamepadCounts),
 }
 
 impl ClientMessage {
@@ -201,6 +227,7 @@ impl ClientMessage {
             Self::RequestSnapshot(_) => Kind::RequestSnapshot,
             Self::Shutdown(_) => Kind::Shutdown,
             Self::Ping => Kind::Ping,
+            Self::ResetGamepadCounts(_) => Kind::ResetGamepadCounts,
         }
     }
 
@@ -214,6 +241,7 @@ impl ClientMessage {
             Self::RequestSnapshot(m) => encode_payload(Kind::RequestSnapshot, m),
             Self::Shutdown(m) => encode_payload(Kind::Shutdown, m),
             Self::Ping => Frame::new(Kind::Ping, Vec::new()),
+            Self::ResetGamepadCounts(m) => encode_payload(Kind::ResetGamepadCounts, m),
         }
     }
 
@@ -236,6 +264,7 @@ impl ClientMessage {
                     })
                 }
             }
+            Kind::ResetGamepadCounts => Ok(Self::ResetGamepadCounts(decode_payload(&frame)?)),
             other => Err(ProtocolError::UnexpectedKind(other)),
         }
     }
@@ -255,8 +284,8 @@ fn decode_payload<T: DeserializeOwned>(frame: &Frame) -> Result<T, ProtocolError
 mod tests {
     use super::*;
     use handpulse_capture_core::{
-        CaptureStats, Device, KbPayload, LiveAppUsage, LiveFrame, PersistBucket, SessionKey,
-        SessionSnapshot, encode,
+        CaptureStats, CurrentBucket, Device, GamepadState, KbPayload, LiveAppUsage, LiveFrame,
+        MousePayload, PersistBucket, SessionKey, SessionSnapshot, SessionSummary, TopKey, encode,
     };
 
     fn stats() -> CaptureStats {
@@ -341,6 +370,49 @@ mod tests {
         PersistBucket::new(1_700_000_000, 60, Device::Kb, 3, blob)
     }
 
+    fn gamepad() -> GamepadState {
+        GamepadState {
+            connected: true,
+            index: 0,
+            buttons: vec![
+                false, true, false, true, false, false, false, false, false, false, false, false,
+                false, false, false, false, false,
+            ],
+            axes: vec![0.0, -0.25, 0.5, 1.0],
+            triggers: vec![0.0, 0.4],
+            counts: vec![0, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        }
+    }
+
+    fn current_bucket() -> CurrentBucket {
+        let mut kb = KbPayload::default();
+        kb.k.insert(17, 2);
+        let mut mouse = MousePayload::default();
+        mouse.cl[0] = 3;
+        CurrentBucket {
+            ts: 1_700_000_040,
+            granularity: 60,
+            kb,
+            mouse,
+        }
+    }
+
+    fn summary() -> SessionSummary {
+        SessionSummary {
+            keys: 10,
+            clicks: 2,
+            wheel: [1, 0],
+            move_px: 12.5,
+            chords: 1,
+            top_keys: vec![TopKey {
+                label: "W".into(),
+                count: 4,
+            }],
+            hold_avg_a_ms: 55,
+            hold_max_a_ms: 120,
+        }
+    }
+
     fn assert_roundtrip(msg: HelperMessage) {
         let frame = msg.encode().unwrap();
         let decoded = HelperMessage::decode(Frame::from_wire(&frame.encode()).unwrap()).unwrap();
@@ -374,6 +446,9 @@ mod tests {
         assert_roundtrip(HelperMessage::Ack(Ack::ok(7)));
         assert_roundtrip(HelperMessage::Ack(Ack::failed(8, "失败")));
         assert_roundtrip(HelperMessage::Pong);
+        assert_roundtrip(HelperMessage::Gamepad(gamepad()));
+        assert_roundtrip(HelperMessage::CurrentBucket(Box::new(current_bucket())));
+        assert_roundtrip(HelperMessage::Summary(summary()));
     }
 
     #[test]
@@ -401,6 +476,9 @@ mod tests {
         }));
         assert_client_roundtrip(ClientMessage::Shutdown(Shutdown { request_id: 6 }));
         assert_client_roundtrip(ClientMessage::Ping);
+        assert_client_roundtrip(ClientMessage::ResetGamepadCounts(ResetGamepadCounts {
+            request_id: 9,
+        }));
     }
 
     #[test]

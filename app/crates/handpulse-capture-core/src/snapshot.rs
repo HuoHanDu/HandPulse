@@ -47,7 +47,7 @@ pub struct LiveFrame {
     pub current_app: Option<String>,
 }
 
-#[derive(Clone, Serialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct TopKey {
     pub label: String,
@@ -83,7 +83,7 @@ pub struct CaptureStats {
     pub storage_error: Option<String>,
 }
 
-#[derive(Clone, Serialize, Default, Debug)]
+#[derive(Clone, Serialize, Deserialize, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
     pub keys: u64,
@@ -126,4 +126,21 @@ pub struct Snapshot {
     pub stats: CaptureStats,
     pub summary: SessionSummary,
     pub session: SessionSnapshot,
+}
+
+/// Xbox / XInput 手柄状态（Phase 3 起由 helper 推给主程序）。
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GamepadState {
+    pub connected: bool,
+    /// XInput user index 0..3
+    pub index: u32,
+    /// 标准 17 键：A/B/X/Y/LB/RB/LT/RT/Back/Start/LS/RS/Up/Down/Left/Right/Home
+    pub buttons: Vec<bool>,
+    /// 左 X、左 Y、右 X、右 Y，归一化 -1..1
+    pub axes: Vec<f32>,
+    /// 左扳机、右扳机，0..1
+    pub triggers: Vec<f32>,
+    /// 本次会话的按下次数，标准 17 键索引
+    pub counts: Vec<u64>,
 }

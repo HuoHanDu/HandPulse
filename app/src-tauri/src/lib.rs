@@ -1,4 +1,5 @@
 mod capture;
+mod capture_client;
 mod commands;
 mod single_instance;
 mod storage;

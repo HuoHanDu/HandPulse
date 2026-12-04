@@ -72,6 +72,9 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
 | 7 | `Error` | `{code, message}` | 握手失败等 |
 | 8 | `Ack` | `{request_id, ok, error}` | 控制命令应答 |
 | 16 | `Pong` | 空 | 心跳应答 |
+| 17 | `GamepadState` | `GamepadState` | 手柄实时状态，约 10Hz（Phase 3） |
+| 18 | `CurrentBucket` | `CurrentBucket` | 当前未关闭桶，约 1Hz；主程序 `today` 查询依赖它（Phase 3） |
+| 19 | `SessionSummary` | `SessionSummary` | 会话摘要，约 1Hz（Phase 3） |
 
 ### 5.2 Main → Helper
 
@@ -85,6 +88,7 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
 | 13 | `SetBucketSeconds` | `{request_id, seconds}` | 桶粒度（1..=86400）；Phase 3 握手后立刻发 |
 | 14 | `Shutdown` | `{request_id}` | 关桶、flush、退出 |
 | 15 | `Ping` | 空 | 心跳，建议 2s |
+| 20 | `ResetGamepadCounts` | `{request_id}` | 清零手柄会话计数（Phase 3） |
 
 控制命令一律带 `request_id`，helper 处理完回 `Ack`；`RequestSnapshot` / `ResetSession`
 的回复顺序是「Snapshot → Stats → Ack」，保证主程序看到的状态与 ack 一致。
@@ -98,9 +102,10 @@ helper                                   main
   ── HelperHello ────────────────────────►
   ◄──────────────────────── ClientHello ── validate protocol
   start capture (Raw Input / hooks / pad)
-  ── SessionSnapshot + CaptureStats ─────►
-  ── LiveFrame … ────────────────────────►
-  ── CaptureStats（1s） ─────────────────►
+  ── SessionSnapshot + CaptureStats + SessionSummary ──►
+  ── LiveFrame …（100ms） ───────────────►
+  ── GamepadState …（10Hz） ─────────────►
+  ── Stats / Summary / Snapshot / CurrentBucket（1s） ─►
   ◄──────────────────── Ping（2s） ───────
   ── Pong ───────────────────────────────►
   ◄──────────────── SetPaused/…/Shutdown ─
@@ -159,7 +164,45 @@ handpulse-capture-helper --echo-test [--duration <secs>] [--quiet] [--pipe <name
 
 退出码：`0` 正常；`1` 其他错误；`2` 已有实例在运行；`3` 等客户端 / 等 Hello 超时。
 
-## 11. 与文档 §6 的差异（已确认的实现决策）
+## 11. Phase 3 客户端行为（主程序侧）
+
+- 开关：环境变量 `HANDPULSE_CAPTURE_MODE=helper` 走 helper；默认（不设或其它值）仍走本地采集，
+  行为与 0.9.25 完全一致，用于 A/B 对比数据。
+- 连接：`CaptureClient` 后台线程连接，失败按 250ms → 2s 退避重连；连上后先发
+  `ClientHello`、`SetBucketSeconds`（取主程序设置）、`RequestSnapshot`。
+- 缓存：Stats / SessionSummary / SessionSnapshot / CurrentBucket / GamepadState 写入主程序
+  `Shared`，现有命令（`get_capture_stats`、`get_session_summary`、`get_current_bucket`、
+  `get_gamepad_state`）直接读缓存，前端协议零改动。
+- 实时帧：`LiveFrame` 转发给现有 Tauri `Channel` 订阅者；发送失败只清订阅。
+- 数据桶：按 `(ts, device)` 去重后交给现有 Writer（`WriteMsg::Bucket`），数据库 schema 不变；
+  连接断开时清空去重集合（helper 不重发旧桶），队列满计入 `Shared::dropped`。
+- 控制命令：`set_paused` / `set_foreground_enabled` / `reset_session` / `reset_gamepad_counts`
+  / `set_bucket_seconds` 都等 Ack（2s 超时），失败时命令返回错误而不是假装成功。
+- 断开：`Shared.error` 置「采集组件未连接（自动重试中）」，`Stats.running=false`，UI 会显示
+  采集不可用；重连成功后自动清掉。
+- 退出：先发 `Shutdown` 并等 Ack，再继续读取最多 1.5s 收 flush 出来的桶，最后停止线程。
+
+### A/B 数据一致性验证步骤
+
+```powershell
+cd app
+cargo build -p handpulse-capture-helper
+
+# 终端 A：本地模式跑一段时间（默认），记录今日/24H 数字或导出 DB
+npm run tauri dev
+
+# 终端 B：helper 模式
+$env:HANDPULSE_CAPTURE_MODE = "helper"
+.	arget\debug\handpulse-capture-helper.exe --helper
+npm run tauri dev   # 另一个终端，环境变量同样设置
+
+# 同一段时间内交替两轮，比较：键盘/鼠标/手柄计数、今天的桶行数、24H 曲线、分享卡导出
+```
+
+注意：helper 目前是普通权限（Phase 4 才加管理员清单）；对管理员窗口/全屏游戏的采集要在
+Phase 4 验证。
+
+## 12. 与文档 §6 的差异（已确认的实现决策）
 
 1. **序列化选 postcard**（§6.2 要求固定一种），不引入 bincode；
 2. **Bucket 传 `PersistBucket` 字节**（含 zstd payload），主程序可以直接复用
@@ -170,24 +213,28 @@ handpulse-capture-helper --echo-test [--duration <secs>] [--quiet] [--pipe <name
 5. **ACL 在 Phase 2 就实施**（§6.1 要求，提前落地成本很低）；PID/路径校验仍留 Phase 6；
 6. 协议 crate 独立于 helper：Phase 3 的 `CaptureClient` 复用同一份消息定义，避免两端漂移。
 
-## 12. 测试覆盖
+## 13. 测试覆盖
 
 | 层 | 用例 |
 |---|---|
 | `handpulse-capture-protocol`（13） | 帧往返、magic/version/kind/长度校验、超长帧先拒绝、分片/粘包、尾随字节、全部消息往返、方向错误、Bucket payload 仍可被 storage 解码 |
 | `handpulse-capture-ipc`（10） | ACL 构造与用户 SID、会话 id、真实管道往返、1 MB 大帧、连接超时、accept 超时、单实例、对端关闭、读超时 |
-| `handpulse-capture-helper`（11） | sink 语义（桶失败/实时帧丢弃仍保订阅）、模拟脚本合法、握手、ResetSession 出桶 + ack、Shutdown flush 当前桶、版本不匹配、Hello 超时、无客户端退出、心跳超时、单实例拒绝 |
+| `handpulse-capture-helper`（12） | sink 语义（桶失败/实时帧丢弃仍保订阅）、模拟脚本合法、握手、ResetSession 出桶 + ack、Shutdown flush 当前桶、版本不匹配、Hello 超时、无客户端退出、心跳超时、断线重连、单实例拒绝 |
+| 主程序 `CaptureClient`（2） | 进程内 simulated helper ↔ 客户端全链路：连接/重连等待、Stats/Snapshot/Summary/CurrentBucket 缓存、LiveFrame 转发、暂停/桶粒度/手柄清零/重置 ack、Bucket 去重后交给 Writer；去重键单测 |
 
 手动双进程验证（`--simulate` + `--echo-test`）已跑通：37 个 LiveFrame、2 个 Bucket
 （Kb actions=4 / Mouse actions=3）、Pong、Shutdown ack，helper 退出码 0。
 
-## 13. Phase 3 接入清单（备忘）
+## 14. Phase 3 完成情况与后续
 
-1. `src-tauri/src/capture_client/{mod,protocol,pipe,snapshot}.rs`：复用本 crate 的
-   `PipeConnection`/`FrameReader`/`FrameWriter` 与消息枚举；
-2. `CaptureClient`：连接、重连（500ms 退避）、缓存 Stats/Snapshot、控制命令 + ack 等待、
-   LiveFrame 转发到现有 Tauri `Channel`；
-3. 握手后立刻发 `SetBucketSeconds`（来自设置），并 `RequestSnapshot`；
-4. 主程序 `Bucket` → 现有 `WriteMsg::Bucket`，按 `(session_id, ts, device)` 去重；
-5. `get_capture_stats` / `get_session_summary` / `get_gamepad_state` 改为读 client 缓存；
-6. 保留主程序本地采集路径的开关（Phase 3 用于 A/B 验证，Phase 4 删除）。
+已完成（`src-tauri/src/capture_client.rs` + `capture/mod.rs` 双模式）：
+
+1. 复用 protocol / ipc crate，不重复实现管道与消息；
+2. 连接、重连、握手、缓存、Ack、LiveFrame 转发、Bucket 去重 → Writer；
+3. 握手后 `SetBucketSeconds` + `RequestSnapshot`；设置页改桶粒度会同步给 helper；
+4. `get_capture_stats` / `get_session_summary` / `get_gamepad_state` / `get_current_bucket`
+   读 client 缓存；`reset_session` / `clear_all_data` 在 helper 模式下走 command + ack；
+5. 本地采集路径保留（默认），Phase 4 删除并降权。
+
+Phase 4 待办：helper 加 `requireAdministrator` 清单、主程序 `asInvoker`、计划任务启动、
+删除本地采集路径、真实窗口/全屏游戏采集验证。

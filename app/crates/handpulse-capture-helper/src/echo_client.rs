@@ -221,6 +221,40 @@ fn observe(
                 ),
             );
         }
+        HelperMessage::Gamepad(pad) => {
+            summary.count(kind);
+            log(
+                options,
+                &format!(
+                    "GamepadState connected={} index={} counts={}",
+                    pad.connected,
+                    pad.index,
+                    pad.counts.len()
+                ),
+            );
+        }
+        HelperMessage::CurrentBucket(bucket) => {
+            summary.count(kind);
+            log(
+                options,
+                &format!(
+                    "CurrentBucket ts={} kb_keys={} mouse_clicks={}",
+                    bucket.ts,
+                    bucket.kb.k.len(),
+                    bucket.mouse.cl.iter().sum::<u64>()
+                ),
+            );
+        }
+        HelperMessage::Summary(summary_msg) => {
+            summary.count(kind);
+            log(
+                options,
+                &format!(
+                    "SessionSummary keys={} clicks={} chords={}",
+                    summary_msg.keys, summary_msg.clicks, summary_msg.chords
+                ),
+            );
+        }
         HelperMessage::Hello(_) | HelperMessage::Pong => {
             summary.count(kind);
         }

@@ -172,7 +172,7 @@ pub fn run_helper(options: &HelperOptions) -> Result<HelperOutcome, HelperError>
     }
     // 客户端可能刚握手就断开；初始状态发不出去不算错误，控制循环会立即发现断开。
     let _ = send_state(&outbound, &shared);
-    let ticker = StatsTicker::spawn(outbound.sender(), shared.clone())?;
+    let ticker = StateTicker::spawn(outbound.sender(), shared.clone())?;
 
     // 5) 控制循环；无论成功失败都要走统一收尾。
     let control = control_loop(&mut reader, &outbound, &shared, options);
@@ -235,6 +235,11 @@ fn control_loop(
                 handpulse_capture_core::foreground::set_enabled(message.enabled);
                 outbound.send(HelperMessage::Ack(Ack::ok(message.request_id)))?;
             }
+            ClientMessage::ResetGamepadCounts(message) => {
+                #[cfg(windows)]
+                handpulse_capture_core::gamepad::reset_counts();
+                outbound.send(HelperMessage::Ack(Ack::ok(message.request_id)))?;
+            }
             ClientMessage::SetBucketSeconds(message) => {
                 if message.seconds == 0 || message.seconds > 86_400 {
                     outbound.send(HelperMessage::Ack(Ack::failed(
@@ -276,12 +281,17 @@ fn control_loop(
 }
 
 fn send_state(outbound: &Outbound, shared: &Shared) -> Result<(), HelperError> {
-    let (session, stats) = {
+    let (session, stats, summary) = {
         let snapshot = shared.snapshot.lock();
-        (snapshot.session.clone(), snapshot.stats.clone())
+        (
+            snapshot.session.clone(),
+            snapshot.stats.clone(),
+            snapshot.summary.clone(),
+        )
     };
     outbound.send(HelperMessage::Snapshot(session))?;
     outbound.send(HelperMessage::Stats(stats))?;
+    outbound.send(HelperMessage::Summary(summary))?;
     Ok(())
 }
 
@@ -321,34 +331,65 @@ fn wait_for_flag(flag: &AtomicBool, timeout: Duration) -> bool {
     flag.load(Ordering::Relaxed)
 }
 
-/// 每秒推一次 CaptureStats，主程序的 `get_capture_stats` 不需要轮询 helper。
-struct StatsTicker {
+/// 状态推送线程：手柄 10Hz；Stats / SessionSummary / SessionSnapshot / CurrentBucket 1Hz。
+///
+/// 主程序的 `get_capture_stats` / `get_session_summary` / `get_current_bucket` 都读这份缓存，
+/// 不需要为每个命令向 helper 发请求。
+struct StateTicker {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
-impl StatsTicker {
+impl StateTicker {
     fn spawn(tx: Sender<Frame>, shared: Arc<Shared>) -> Result<Self, HelperError> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let handle = std::thread::Builder::new()
-            .name("hp-helper-stats".into())
+            .name("hp-helper-state".into())
             .spawn(move || {
-                let mut last = Instant::now();
+                let mut last_state = Instant::now();
                 while !thread_stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(50));
-                    if last.elapsed() < Duration::from_secs(1) {
+                    std::thread::sleep(Duration::from_millis(100));
+
+                    // 手柄实时状态（XInput 轮询很便宜，10Hz 足够 UI 平滑）。
+                    #[cfg(windows)]
+                    let pad = handpulse_capture_core::gamepad::poll();
+                    #[cfg(not(windows))]
+                    let pad = handpulse_capture_core::GamepadState::default();
+                    if let Ok(frame) = HelperMessage::Gamepad(pad).encode() {
+                        let _ = tx.try_send(frame);
+                    }
+
+                    if last_state.elapsed() < Duration::from_secs(1) {
                         continue;
                     }
-                    last = Instant::now();
-                    let stats = shared.snapshot.lock().stats.clone();
-                    if let Ok(frame) = HelperMessage::Stats(stats).encode() {
-                        // 队列满就跳过这一拍，统计不是关键数据。
+                    last_state = Instant::now();
+                    let (stats, summary, session) = {
+                        let snapshot = shared.snapshot.lock();
+                        (
+                            snapshot.stats.clone(),
+                            snapshot.summary.clone(),
+                            snapshot.session.clone(),
+                        )
+                    };
+                    for message in [
+                        HelperMessage::Stats(stats),
+                        HelperMessage::Summary(summary),
+                        HelperMessage::Snapshot(session),
+                    ] {
+                        if let Ok(frame) = message.encode() {
+                            // 队列满就跳过这一拍，状态不是关键数据。
+                            let _ = tx.try_send(frame);
+                        }
+                    }
+                    if let Some(bucket) = shared.live_bucket.lock().clone()
+                        && let Ok(frame) = HelperMessage::CurrentBucket(Box::new(bucket)).encode()
+                    {
                         let _ = tx.try_send(frame);
                     }
                 }
             })
-            .map_err(|e| HelperError::Internal(format!("统计线程启动失败：{e}")))?;
+            .map_err(|e| HelperError::Internal(format!("状态线程启动失败：{e}")))?;
         Ok(Self {
             stop,
             handle: Some(handle),
