@@ -73,6 +73,10 @@ pub fn run() {
             if let Err(err) = build_tray(app) {
                 eprintln!("[handpulse] 创建托盘失败: {err}");
             }
+            let autostart = std::env::args().any(|arg| arg == "--autostart");
+            if !autostart {
+                show_main(app.handle());
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -116,6 +120,8 @@ pub fn run() {
             commands::window::stage_database_import,
             commands::window::is_elevated,
             commands::window::relaunch_as_admin,
+            commands::window::get_autostart_status,
+            commands::window::set_autostart,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

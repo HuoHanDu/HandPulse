@@ -753,6 +753,14 @@ export function openDataDir(): Promise<void> {
   return call('open_data_dir', undefined, () => undefined);
 }
 
+export function getAutostartStatus(): Promise<boolean> {
+  return call('get_autostart_status', undefined, () => false);
+}
+
+export function setAutostart(enabled: boolean): Promise<boolean> {
+  return call('set_autostart', { enabled }, () => enabled);
+}
+
 export function setSettings(bucketSeconds: number, retentionDays: number): Promise<Settings> {
   return call('set_settings', { bucketSeconds, retentionDays }, () => ({
     bucketSeconds,

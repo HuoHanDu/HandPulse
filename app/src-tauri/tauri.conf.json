@@ -23,7 +23,7 @@
         "center": true,
         "theme": "Dark",
         "backgroundColor": "#000000",
-        "visible": true
+        "visible": false
       }
     ],
     "security": {

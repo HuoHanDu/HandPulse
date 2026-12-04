@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useApp } from '../app/store';
 import { useForegroundEnabled, writeForegroundEnabled } from '../app/foregroundSetting';
-import { getSettings, isTauri, openDataDir, setSettings } from '../ipc/client';
+import { getAutostartStatus, getSettings, isTauri, openDataDir, setAutostart, setSettings } from '../ipc/client';
 import { clearPageDataCache, usePageData } from '../state/usePageData';
 import { Switch } from '../ui/Switch';
 import { requestUpdateCheck } from '../update/UpdateCenter';
@@ -22,6 +22,8 @@ export function SettingsPage({ active }: Props) {
   const toast = (message: string) => dispatch({ type: 'toast', message });
   const { data: settings } = usePageData('settings', getSettings);
   const [closeBehavior, setCloseBehavior] = useState<CloseBehavior>(readCloseBehavior);
+  const [autostart, setAutostartState] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
   const foregroundEnabled = useForegroundEnabled();
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -47,6 +49,28 @@ export function SettingsPage({ active }: Props) {
     window.addEventListener(CLOSE_BEHAVIOR_EVENT, sync);
     return () => window.removeEventListener(CLOSE_BEHAVIOR_EVENT, sync);
   }, []);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    let alive = true;
+    getAutostartStatus()
+      .then(v => { if (alive) setAutostartState(v); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
+  const toggleAutostart = () => {
+    if (!isTauri || autostartBusy) return;
+    const next = !autostart;
+    setAutostartBusy(true);
+    setAutostart(next)
+      .then(v => {
+        setAutostartState(v);
+        toast(v ? '已开启开机自启：登录 Windows 后会在托盘静默运行。' : '已关闭开机自启。');
+      })
+      .catch(err => toast('开机自启设置失败：' + String(err)))
+      .finally(() => setAutostartBusy(false));
+  };
 
   const chooseCloseBehavior = (behavior: CloseBehavior) => {
     writeCloseBehavior(behavior);
@@ -175,11 +199,11 @@ export function SettingsPage({ active }: Props) {
             </div>
             <div className="pref-row">
               <div className="pref-label">
-                <div className="pref-name">开机自启 <span className="m4badge">M4</span></div>
-                <div className="pref-hint">M4 再接入系统登录项；当前不生效。</div>
+                <div className="pref-name">开机自启</div>
+                <div className="pref-hint">登录 Windows 后自动启动，并在系统托盘静默运行。需要管理员权限。</div>
               </div>
               <div className="pref-ctl">
-                <Switch id="swAuto" label="开机自启（M4）" checked={false} disabled onChange={() => {}} />
+                <Switch id="swAuto" label="开机自启" checked={autostart} disabled={!isTauri || autostartBusy} onChange={toggleAutostart} />
               </div>
             </div>
           </div>
@@ -315,6 +339,7 @@ export function SettingsPage({ active }: Props) {
     </section>
   );
 }
+
 
 
 
