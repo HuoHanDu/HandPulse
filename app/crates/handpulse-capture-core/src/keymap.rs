@@ -8,9 +8,11 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
-const KEYMAP_JSON: &str = include_str!("../../keymap/qwerty-104.json");
+// keymap 数据仍留在 `app/src-tauri/keymap/`：schema 种子和前端顺序 fixture
+// 都依赖同一份文件，Phase 1 不搬数据，避免影响构建脚本/文档里的既有路径。
+const KEYMAP_JSON: &str = include_str!("../../../src-tauri/keymap/qwerty-104.json");
 #[cfg(test)]
-const FRONTEND_LABELS_JSON: &str = include_str!("../../keymap/frontend-labels.json");
+const FRONTEND_LABELS_JSON: &str = include_str!("../../../src-tauri/keymap/frontend-labels.json");
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]

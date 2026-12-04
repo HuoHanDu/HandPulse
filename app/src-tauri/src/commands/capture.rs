@@ -12,13 +12,13 @@ pub fn subscribe_live(
     channel: Channel<LiveFrame>,
     state: State<'_, CaptureHandle>,
 ) -> Result<(), String> {
-    *state.shared.channel.lock() = Some(channel);
+    crate::capture::subscribe_live_sink(&state.shared, channel);
     Ok(())
 }
 
 #[tauri::command]
 pub fn unsubscribe_live(state: State<'_, CaptureHandle>) -> Result<(), String> {
-    *state.shared.channel.lock() = None;
+    crate::capture::unsubscribe_live_sink(&state.shared);
     Ok(())
 }
 

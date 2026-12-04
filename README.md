@@ -66,16 +66,16 @@ cd app
 npm run build
 npm run tauri build
 
-# app/src-tauri/target/release/bundle/nsis/
-# app/src-tauri/target/release/bundle/msi/
+# app/target/release/bundle/nsis/
+# app/target/release/bundle/msi/
 ```
 
-Rust 检查：
+Rust 检查（workspace 根在 `app/`，主程序与采集核心一起跑）：
 
 ```powershell
-cd app/src-tauri
-cargo test
-cargo clippy --all-targets -- -D warnings
+cd app
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ## 目录

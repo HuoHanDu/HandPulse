@@ -47,9 +47,9 @@ Windows 桌面常驻应用「手脉」的 Tauri 2 工程。界面沿用已定稿
 ```powershell
 cd 'D:\Code\壳隐\HandPulse\app'
 npm run tauri build
-# 产物：
-# src-tauri/target/release/bundle/nsis/HandPulse_<version>_x64-setup.exe
-# src-tauri/target/release/bundle/msi/HandPulse_<version>_x64_en-US.msi
+# 产物（workspace 的 target 在 app/target）：
+# target/release/bundle/nsis/HandPulse_<version>_x64-setup.exe
+# target/release/bundle/msi/HandPulse_<version>_x64_en-US.msi
 ```
 
 ## 开发
@@ -64,8 +64,9 @@ npm run tauri dev  # 原生窗口（首次 cargo 编译 1–2 分钟）
 ## 构建检查
 
 ```powershell
-npm run build                 # tsc + vite build
-cd src-tauri; cargo check     # Rust 壳编译检查
+npm run build                               # tsc + vite build
+cargo test --workspace                      # 主程序 + crates/handpulse-capture-core
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ## 目录结构
@@ -86,6 +87,8 @@ app/
 │  ├─ mock/                    # 原型 mock 数据与 104 键位坐标
 │  ├─ assets/fonts/            # Inter / JetBrains Mono（本地 woff2）
 │  └─ styles/                  # tokens / base / shell / titlebar / 各页面样式
+├─ crates/
+│  └─ handpulse-capture-core/  # 采集核心（Raw Input / 钩子 / 前台识别 / 聚合，不依赖 Tauri）
 └─ src-tauri/                  # Tauri 2 壳（窗口 1440×900，最小 1100×720，decorations:false）
 ```
 

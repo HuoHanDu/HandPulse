@@ -11,6 +11,8 @@ node_modules
 dist
 dist-ssr
 *.local
+# Cargo workspace 共用 target（app/Cargo.toml 为 workspace 根）
+/target/
 
 # Editor directories and files
 .vscode/*

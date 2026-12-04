@@ -31,6 +31,7 @@ anyhow = "1"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 rfd = "0.17"
+handpulse-capture-core = { path = "../crates/handpulse-capture-core" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -47,13 +48,7 @@ windows = { version = "0.62", features = [
 ] }
 
 
-# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
-[profile.release]
-codegen-units = 1
-lto = true
-opt-level = 3
-panic = "abort"
-strip = true
+# release profile 放在 workspace 根（app/Cargo.toml）：member 里的 [profile.*] 会被忽略。
 
 
 

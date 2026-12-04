@@ -2073,7 +2073,7 @@ mod tests {
     #[test]
     fn app_detail_sums_keys_pairs_and_buttons() {
         let (db, p) = temp_db("app_detail");
-        let km = crate::capture::keymap::load();
+        let km = handpulse_capture_core::keymap::load();
         let a = km.id_for(0x1e, false).unwrap();
         let d = km.id_for(0x20, false).unwrap();
         let (lo, hi) = if a < d { (a, d) } else { (d, a) };
@@ -2251,7 +2251,7 @@ mod tests {
     #[test]
     fn patterns_are_unordered_and_read_gap_bins() {
         let (db, p) = temp_db("patterns");
-        let km = crate::capture::keymap::load();
+        let km = handpulse_capture_core::keymap::load();
         let a = km.id_for(0x1e, false).unwrap();
         let d = km.id_for(0x20, false).unwrap();
         let (lo, hi) = if a < d { (a, d) } else { (d, a) };

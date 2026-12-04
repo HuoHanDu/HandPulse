@@ -1274,6 +1274,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "crossbeam-channel",
+ "handpulse-capture-core",
  "parking_lot",
  "rfd",
  "rusqlite",
@@ -1283,6 +1284,21 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-process",
  "tauri-plugin-updater",
+ "thiserror 2.0.21",
+ "windows",
+ "zstd",
+]
+
+[[package]]
+name = "handpulse-capture-core"
+version = "0.9.25"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "crossbeam-channel",
+ "parking_lot",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "windows",
  "zstd",

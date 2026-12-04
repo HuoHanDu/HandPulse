@@ -2,7 +2,7 @@
 //!
 //! 每 100ms 把增量封成 `LiveFrame`（没有事件也发空帧心跳），同时维护：
 //! - 会话累计（CaptureStats / SessionSummary / SessionSnapshot）；
-//! - 当前未关闭桶（本地时区对齐），关闭时交给 Writer 落盘。
+//! - 当前未关闭桶（本地时区对齐），关闭时交给 `BucketSink` 落盘/发送。
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -10,20 +10,22 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use chrono::{Local, Timelike};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError};
 
 #[cfg(windows)]
 use super::foreground;
 use super::keymap::Keymap;
-use super::{
-    CaptureStats, LiveAppUsage, LiveFrame, MouseBtn, RawEvent, SessionKey, SessionSnapshot,
-    SessionSummary, Shared, Snapshot, TopKey, now_ms,
+use super::sink::BucketSink;
+use super::snapshot::{
+    CaptureStats, LiveAppUsage, LiveFrame, SessionKey, SessionSnapshot, SessionSummary, Snapshot,
+    TopKey,
 };
-use crate::storage::payload::{
+use super::state::Shared;
+use super::{MouseBtn, RawEvent, now_ms};
+use crate::payload::{
     AppUsage, CurrentBucket, Device, KbPayload, MousePayload, PadPayload, PersistBucket, encode,
     px_to_cm,
 };
-use crate::storage::writer::WriteMsg;
 
 pub const KEY_COUNT: usize = 104;
 pub const GRID_W: usize = 32;
@@ -272,7 +274,7 @@ impl BucketAcc {
 
 pub struct Aggregator {
     keymap: Arc<Keymap>,
-    writer: Option<Sender<WriteMsg>>,
+    sink: Option<Arc<dyn BucketSink>>,
     granularity: u32,
     pressed: HashMap<u16, Instant>,
     pub counts: [u64; KEY_COUNT],
@@ -373,11 +375,11 @@ fn pair_gap_bin(ms: u64) -> usize {
 }
 
 impl Aggregator {
-    pub fn new(keymap: Arc<Keymap>, writer: Option<Sender<WriteMsg>>, granularity: u32) -> Self {
+    pub fn new(keymap: Arc<Keymap>, sink: Option<Arc<dyn BucketSink>>, granularity: u32) -> Self {
         let now = Instant::now();
         Self {
             keymap,
-            writer,
+            sink,
             granularity,
             pressed: HashMap::new(),
             counts: [0; KEY_COUNT],
@@ -792,9 +794,9 @@ impl Aggregator {
             if let Ok(blob) = encode(&p) {
                 let ts = self.bucket.ts;
                 let gran = self.bucket.granularity;
-                if let Some(tx) = &self.writer {
+                if let Some(sink) = &self.sink {
                     let b = PersistBucket::new(ts, gran, Device::Kb, actions, blob);
-                    if tx.try_send(WriteMsg::Bucket(Box::new(b))).is_err() {
+                    if !sink.send(b) {
                         shared.dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -807,9 +809,9 @@ impl Aggregator {
             if let Ok(blob) = encode(&p) {
                 let ts = self.bucket.ts;
                 let gran = self.bucket.granularity;
-                if let Some(tx) = &self.writer {
+                if let Some(sink) = &self.sink {
                     let b = PersistBucket::new(ts, gran, Device::Mouse, actions, blob);
-                    if tx.try_send(WriteMsg::Bucket(Box::new(b))).is_err() {
+                    if !sink.send(b) {
                         shared.dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -821,9 +823,9 @@ impl Aggregator {
             if let Ok(blob) = encode(&p) {
                 let ts = self.bucket.ts;
                 let gran = self.bucket.granularity;
-                if let Some(tx) = &self.writer {
+                if let Some(sink) = &self.sink {
                     let b = PersistBucket::new(ts, gran, Device::Pad, actions, blob);
-                    if tx.try_send(WriteMsg::Bucket(Box::new(b))).is_err() {
+                    if !sink.send(b) {
                         shared.dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -834,7 +836,7 @@ impl Aggregator {
         *shared.live_bucket.lock() = Some(self.bucket.current());
     }
 
-    /// 把当前增量封帧、更新快照并通过 Channel 发给前端；Channel 失败只清订阅。
+    /// 把当前增量封帧、更新快照并通过 LiveSink 发给主程序；发送失败只清订阅。
     pub fn flush(&mut self, shared: &Shared) {
         let now = Instant::now();
         let paused = shared.paused.load(Ordering::Relaxed);
@@ -958,8 +960,8 @@ impl Aggregator {
         *shared.snapshot.lock() = self.snapshot(shared);
 
         // 只锁一次并复用 guard；发送失败时在同一 guard 里清空订阅，避免 parking_lot 自锁
-        let mut slot = shared.channel.lock();
-        if slot.as_ref().is_some_and(|ch| ch.send(frame).is_err()) {
+        let mut slot = shared.live.lock();
+        if slot.as_ref().is_some_and(|sink| !sink.send(frame)) {
             *slot = None;
         }
         drop(slot);
@@ -1094,10 +1096,10 @@ pub fn run(
     shared: Arc<Shared>,
     keymap: Arc<Keymap>,
     rx: Receiver<RawEvent>,
-    writer: Option<Sender<WriteMsg>>,
+    sink: Option<Arc<dyn BucketSink>>,
 ) {
     let granularity = shared.bucket_seconds.load(Ordering::Relaxed);
-    let mut agg = Aggregator::new(keymap, writer, granularity);
+    let mut agg = Aggregator::new(keymap, sink, granularity);
     loop {
         if shared.shutdown_request.load(Ordering::Relaxed) {
             agg.close_bucket(&shared);
@@ -1160,11 +1162,31 @@ fn cursor_grid() -> Option<(u8, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::keymap;
+    use crate::keymap;
+    use crate::payload::decode;
+    use crate::sink::BucketSink;
+    use parking_lot::Mutex;
 
     fn new_agg() -> (Aggregator, Arc<Keymap>) {
         let km = Arc::new(keymap::load());
         (Aggregator::new(km.clone(), None, 60), km)
+    }
+
+    /// 测试用桶出口：收集 close_bucket 投递的 PersistBucket。
+    #[derive(Default)]
+    struct CollectSink(Mutex<Vec<PersistBucket>>);
+
+    impl CollectSink {
+        fn buckets(&self) -> Vec<PersistBucket> {
+            self.0.lock().clone()
+        }
+    }
+
+    impl BucketSink for CollectSink {
+        fn send(&self, bucket: PersistBucket) -> bool {
+            self.0.lock().push(bucket);
+            true
+        }
     }
 
     fn key_id(km: &Keymap, scan: u16, extended: bool) -> u16 {
@@ -1476,22 +1498,17 @@ mod tests {
             delta: 120,
             at: t0 + Duration::from_millis(150),
         });
-        let (tx, rx) = crossbeam_channel::bounded(16);
-        agg.writer = Some(tx);
+        let sink = Arc::new(CollectSink::default());
+        agg.sink = Some(sink.clone());
         agg.close_bucket(&shared);
-        let mut got = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            if let WriteMsg::Bucket(b) = msg {
-                got.push(b);
-            }
-        }
+        let got = sink.buckets();
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].device, Device::Kb);
         assert_eq!(got[0].actions, 1);
-        let kb: KbPayload = crate::storage::payload::decode(&got[0].payload).unwrap();
+        let kb: KbPayload = decode(&got[0].payload).unwrap();
         assert_eq!(kb.k.get(&id).copied(), Some(1));
         assert_eq!(kb.gap, [0; 5]);
-        let mouse: MousePayload = crate::storage::payload::decode(&got[1].payload).unwrap();
+        let mouse: MousePayload = decode(&got[1].payload).unwrap();
         assert_eq!(mouse.cl[1], 1);
         assert_eq!(mouse.wh[0], 1);
     }

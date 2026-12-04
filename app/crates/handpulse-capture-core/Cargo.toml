@@ -1,0 +1,34 @@
+[package]
+name = "handpulse-capture-core"
+version = "0.9.25"
+edition = "2024"
+description = "HandPulse 采集核心：Raw Input / 低级钩子 / 前台识别 / 手柄 / 聚合（不依赖 Tauri）"
+
+# 本 crate 的约束（见 docs/07-capture-helper-refactor-plan.md §8.4 / §11）：
+# 不链接 tauri / wry / reqwest，不打开 SQLite，不访问文件路径，不执行外部命令。
+# Phase 1 之所以把 zstd/serde_json 放在这里，是因为 aggregator 需要把 payload
+# 编成 PersistBucket；Phase 2 若把编码挪回主程序，这两个依赖应随之移出。
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+zstd = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_System_Threading",
+  "Win32_UI_Input",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Input_XboxController",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_HiDpi",
+] }
