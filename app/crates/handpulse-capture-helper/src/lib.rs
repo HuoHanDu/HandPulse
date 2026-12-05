@@ -27,7 +27,7 @@ pub use session::{
 /// 默认值（与 docs/08-capture-pipe-protocol.md 一致）。
 pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_HELLO_TIMEOUT: Duration = Duration::from_secs(3);
-pub const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_BUCKET_SECONDS: u32 = 60;

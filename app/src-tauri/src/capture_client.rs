@@ -356,12 +356,15 @@ fn run(inner: Arc<Inner>) {
         .unwrap_or_else(Instant::now);
     // 任务是否存在；60 秒缓存，避免每轮都跑 schtasks。
     let mut task_state: Option<(Instant, bool)> = None;
+    // 首次连接失败时间：短暂重连（helper 重启）期间不要立刻把 UI 标成“不可用”。
+    let mut failed_since: Option<Instant> = None;
 
     while !inner.stop.load(Ordering::Relaxed) {
         match connect(&inner.endpoint, CONNECT_TIMEOUT) {
             Ok(connection) => {
                 backoff = RECONNECT_MIN;
                 failures = 0;
+                failed_since = None;
                 // 连上后清掉上一轮的“未连接”提示；helper 上报的错误会重新写入。
                 let _ = inner.shared.error.lock().take();
                 crate::diag::log(format!(
@@ -378,6 +381,9 @@ fn run(inner: Arc<Inner>) {
             }
             Err(err) => {
                 failures += 1;
+                if failed_since.is_none() {
+                    failed_since = Some(Instant::now());
+                }
                 inner.mark_disconnected();
                 if inner.stop.load(Ordering::Relaxed) {
                     break;
@@ -389,8 +395,10 @@ fn run(inner: Arc<Inner>) {
                     last_error_log = text;
                     last_error_at = Instant::now();
                 }
-                // 连续失败几轮后把原因显示到 UI（Inspector 会展示 capture.error）。
-                if failures >= 5 {
+                // 连续失败且持续 >3s 才把原因显示到 UI（Inspector 展示 capture.error）。
+                if failures >= 3
+                    && failed_since.is_some_and(|at| at.elapsed() >= Duration::from_secs(3))
+                {
                     let mut slot = inner.shared.error.lock();
                     if slot.is_none() {
                         *slot = Some(format!(
@@ -409,7 +417,7 @@ fn run(inner: Arc<Inner>) {
                         value
                     }
                 };
-                if exists && last_launch.elapsed() >= Duration::from_secs(10) {
+                if exists && last_launch.elapsed() >= Duration::from_secs(5) {
                     if let Err(err) = crate::autostart::run_capture_task() {
                         crate::diag::log(format!("capture task trigger failed: {err}"));
                     }
@@ -451,24 +459,26 @@ fn session(inner: &Arc<Inner>, connection: PipeConnection) {
         if inner.stop.load(Ordering::Relaxed) {
             break;
         }
+        // 心跳必须按时间发，**不能只在读超时时发**：快速输入时 helper 每 20ms 推一帧，
+        // 读永远不会超时；若此时不发 Ping，helper 会在 heartbeat_timeout 后判定客户端
+        // 失联并停采集退出，表现为“打着字突然断开/不可用/丢一段输入”。
+        if last_ping.elapsed() >= HEARTBEAT_INTERVAL {
+            // try_send：写线程短暂堵塞时不要卡住读循环，否则心跳会跟着停。
+            if let Ok(frame) = ClientMessage::Ping.encode() {
+                match tx.try_send(frame) {
+                    Ok(()) => last_ping = Instant::now(),
+                    Err(crossbeam_channel::TrySendError::Full(_)) => {}
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => break,
+                }
+            }
+        }
         match reader.read_frame(READ_POLL) {
             Ok(frame) => {
                 if !inner.dispatch(frame) {
                     break;
                 }
             }
-            Err(IpcError::ReadTimeout) => {
-                if last_ping.elapsed() >= HEARTBEAT_INTERVAL {
-                    let ok = match ClientMessage::Ping.encode() {
-                        Ok(frame) => tx.send(frame).is_ok(),
-                        Err(_) => false,
-                    };
-                    if !ok {
-                        break;
-                    }
-                    last_ping = Instant::now();
-                }
-            }
+            Err(IpcError::ReadTimeout) => {}
             Err(_) => break,
         }
     }
@@ -602,7 +612,7 @@ mod tests {
 
     use handpulse_capture_core::{KbPayload, LiveFrame, LiveSink, PersistBucket, Shared, decode};
     use handpulse_capture_helper::capture::CaptureMode;
-    use handpulse_capture_helper::sim::demo_script;
+    use handpulse_capture_helper::sim::{ScriptedStep, SimEvent, demo_script};
     use handpulse_capture_helper::{HelperOptions, ShutdownReason, run_helper};
 
     #[derive(Default)]
@@ -821,6 +831,52 @@ mod tests {
 
         let seqs: Vec<u64> = live.0.lock().iter().map(|frame| frame.seq).collect();
         assert_eq!(seqs, vec![0, 1, 2, 3, 4], "对前端可见的 seq 必须单调递增");
+    }
+
+    /// 快速输入时 helper 每 20ms 推一帧，客户端读操作几乎不会超时；
+    /// 如果只在“读超时”时才发心跳，helper 会在 heartbeat_timeout 后判定失联并退出。
+    #[test]
+    fn client_heartbeats_even_when_frames_keep_arriving() {
+        let endpoint = unique_endpoint("heartbeat");
+        let harness = harness(&endpoint);
+        harness.client.start();
+
+        // 连续 10 秒的事件脚本（50ms 一个），保证 helper 持续有 LiveFrame 可推。
+        let mut steps = Vec::new();
+        for i in 0..200u64 {
+            steps.push(ScriptedStep {
+                delay_ms: 50,
+                event: SimEvent::Key {
+                    key_id: 10,
+                    down: i % 2 == 0,
+                },
+            });
+        }
+        let options = HelperOptions {
+            pipe_name: Some(endpoint.clone()),
+            client_timeout: Duration::from_secs(5),
+            hello_timeout: Duration::from_secs(2),
+            // 比客户端心跳间隔（2s）长、但比测试时长（5s）短：
+            // 旧实现会在这里断开，新实现应保持连接。
+            heartbeat_timeout: Duration::from_secs(3),
+            write_timeout: Duration::from_secs(2),
+            bucket_seconds: 60,
+            capture: CaptureMode::Simulated(steps),
+        };
+        let helper = std::thread::spawn(move || run_helper(&options));
+
+        assert!(
+            wait_until(Duration::from_secs(5), || harness.client.connected()),
+            "客户端应当连上 helper"
+        );
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(
+            harness.client.connected(),
+            "持续收到帧时也必须按时发心跳，否则 helper 3s 心跳超时会断开"
+        );
+
+        harness.client.shutdown();
+        let _ = helper.join();
     }
 
     #[test]
