@@ -229,6 +229,46 @@ pub fn run_elevated_and_wait(exe: &Path, args: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 用 UAC 启动一次 helper（不注册登录任务、不等待退出）。
+#[cfg(windows)]
+pub fn launch_helper_elevated(exe: &Path) -> Result<(), String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::core::{HSTRING, PCWSTR};
+
+    let operation = HSTRING::from("runas");
+    let file = HSTRING::from(exe.to_string_lossy().as_ref());
+    let parameters = HSTRING::from("--helper");
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(operation.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    if let Err(err) = unsafe { ShellExecuteExW(&mut info) } {
+        return Err(if win32_code(&err) == Some(1223) {
+            "已取消管理员授权，采集组件未启动".to_string()
+        } else {
+            format!("启动采集组件失败：{err}")
+        });
+    }
+    if !info.hProcess.is_invalid() {
+        unsafe {
+            let _ = CloseHandle(info.hProcess);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn launch_helper_elevated(_exe: &Path) -> Result<(), String> {
+    Err("仅 Windows 支持启动采集组件".into())
+}
+
 #[cfg(windows)]
 fn run_schtasks(args: &[&str]) -> Result<std::process::Output, String> {
     hidden_command("schtasks.exe")

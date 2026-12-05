@@ -91,6 +91,12 @@ pub fn prepare_update(state: State<'_, CaptureHandle>) {
     state.prepare_update();
 }
 
+/// 启动/唤醒采集组件（不改变“开机自启”设置；需要管理员权限时会弹 UAC）。
+#[tauri::command]
+pub fn ensure_capture(state: State<'_, CaptureHandle>) -> Result<(), String> {
+    state.ensure_capture()
+}
+
 /// 仅 diagnostic：helper 模式下返回的是主程序自身的钩子状态（helper 的钩子在另一进程），
 /// 前端当前没有使用该命令。
 #[tauri::command]

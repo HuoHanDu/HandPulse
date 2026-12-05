@@ -18,6 +18,7 @@ use handpulse_capture_protocol::{
 };
 
 use crate::capture::CaptureMode;
+use crate::diag;
 use crate::outbound::Outbound;
 use crate::sink::{PipeBucketSink, PipeLiveSink};
 use crate::{
@@ -81,14 +82,33 @@ pub fn run_helper(options: &HelperOptions) -> Result<HelperOutcome, HelperError>
         Some(name) => name.clone(),
         None => default_endpoint()?,
     };
-    let server = PipeServer::create(&endpoint).map_err(map_server_error)?;
-    let connection = server
-        .accept(options.client_timeout)
-        .map_err(|err| match err {
-            IpcError::ClientTimeout => HelperError::ClientTimeout,
-            other => HelperError::Ipc(other),
-        })?;
+    diag::log(format!("pipe endpoint={endpoint}"));
+    let server = match PipeServer::create(&endpoint) {
+        Ok(server) => {
+            diag::log("pipe created, waiting for client");
+            server
+        }
+        Err(err) => {
+            diag::log(format!("pipe create failed: {err}"));
+            return Err(map_server_error(err));
+        }
+    };
+    let connection = match server.accept(options.client_timeout) {
+        Ok(connection) => connection,
+        Err(IpcError::ClientTimeout) => {
+            diag::log(format!(
+                "accept timeout after {}s (main program never connected)",
+                options.client_timeout.as_secs()
+            ));
+            return Err(HelperError::ClientTimeout);
+        }
+        Err(err) => {
+            diag::log(format!("accept failed: {err}"));
+            return Err(HelperError::Ipc(err));
+        }
+    };
     let client_pid = connection.client_pid();
+    diag::log(format!("client connected pid={client_pid}"));
     let (mut reader, writer) = connection.split()?;
     let outbound = Outbound::spawn(writer, options.write_timeout);
 
@@ -139,10 +159,15 @@ pub fn run_helper(options: &HelperOptions) -> Result<HelperOutcome, HelperError>
         }
     };
     if let Err(err) = check_protocol(client.protocol) {
+        diag::log(format!("client protocol mismatch: {err}"));
         reject(&outbound, error_codes::PROTOCOL_MISMATCH, &err.to_string());
         outbound.shutdown();
         return Err(HelperError::Protocol(err));
     }
+    diag::log(format!(
+        "client hello ok pid={} app_version={} protocol={}",
+        client_pid, client.app_version, client.protocol
+    ));
 
     // 3) 协议对齐后才启动采集：helper 先启动、主程序后连上时不会白采。
     let shared = Shared::new(options.bucket_seconds);

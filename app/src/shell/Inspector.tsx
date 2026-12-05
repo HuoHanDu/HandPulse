@@ -295,23 +295,28 @@ export function Inspector() {
           </div>
           {capture?.error ? <p className="insp-p" style={{ padding: '8px 0 0' }}>{capture.error}</p> : null}
           {capture?.storageError ? <p className="insp-p" style={{ padding: '8px 0 0' }}>{capture.storageError}</p> : null}
-          {capture?.uipiSuspected || (isTauri && capture && !capture.appElevated) ? (
+          {isTauri && capture && !capture.appElevated ? (
             <div style={{ paddingTop: 8 }}>
               <p className="insp-p" style={{ padding: '0 0 6px' }}>
-                {capture?.uipiSuspected
-                  ? '前台应用以管理员权限运行，Windows UIPI 会阻止采集组件接收它的输入。请让采集组件以管理员权限运行。'
-                  : '如果全屏游戏里键鼠不计数，可以尝试以管理员权限启动采集组件。'}
+                {capture.error
+                  ? `采集组件未连接：${capture.error}`
+                  : '采集组件未运行。启动它需要管理员权限；开启「开机自启」后登录时会自动启动，不用每次手动点。'}
               </p>
               <button
                 className="tbtn"
                 type="button"
                 onClick={() => {
-                  invoke('relaunch_as_admin').catch((err) => {
-                    dispatch({ type: 'toast', message: '管理员重启失败：' + String(err) });
-                  });
+                  void invoke('ensure_capture')
+                    .then(() => dispatch({ type: 'toast', message: '已请求启动采集组件（如弹出 UAC 请允许）' }))
+                    .catch((err) => dispatch({ type: 'toast', message: '启动采集组件失败：' + String(err) }));
                 }}
-              >修复采集权限</button>
+              >启动采集组件</button>
             </div>
+          ) : null}
+          {capture?.uipiSuspected ? (
+            <p className="insp-p" style={{ padding: '8px 0 0' }}>
+              前台应用以管理员权限运行，Windows UIPI 会阻止采集组件接收它的输入。
+            </p>
           ) : null}
           {isTauri ? (
             <div style={{ paddingTop: 10 }}>

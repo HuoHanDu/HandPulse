@@ -45,7 +45,7 @@ pub fn is_elevated() -> bool {
     crate::capture::windows_raw::elevation_status().1
 }
 
-/// 修复采集权限：helper 模式下确保采集组件以管理员任务运行；调试本地模式仍整程序提权重启。
+/// 修复采集权限：helper 模式下启动采集组件（不注册自启）；调试本地模式仍整程序提权重启。
 #[tauri::command]
 pub fn relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(windows)]
@@ -55,15 +55,9 @@ pub fn relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
         use windows::core::HSTRING;
 
         // Phase 4：采集在 helper 进程里，主程序不需要提权。
+        // 这里只“启动采集组件”，不注册开机自启（自启由设置页开关负责）。
         if app.state::<CaptureHandle>().is_helper_mode() {
-            let exe =
-                std::env::current_exe().map_err(|e| format!("无法定位 HandPulse 程序路径：{e}"))?;
-            if !crate::autostart::capture_task_exists()? {
-                let helper = crate::autostart::helper_exe(&exe)?;
-                crate::autostart::run_elevated_and_wait(&helper, "--configure-autostart")?;
-            }
-            crate::autostart::run_capture_task()?;
-            return Ok(());
+            return app.state::<CaptureHandle>().ensure_capture();
         }
 
         let exe = std::env::current_exe().map_err(|e| format!("无法定位程序路径：{e}"))?;

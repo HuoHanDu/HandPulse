@@ -205,12 +205,17 @@ app/
   `window.set_icon()` 显式设置窗口图标。
 - 无原生 Snap Layouts 菜单（自绘标题栏限制，见上）。
 
+## 采集组件诊断日志
 
+主程序与采集组件把关键事件写到：
 
+```text
+%LOCALAPPDATA%\HandPulse\logs\capture-client.log   # 主程序：连接/握手/任务触发
+%LOCALAPPDATA%\HandPulse\logs\capture-helper.log   # 采集组件：启动/管道/退出原因
+```
 
+第一次启动如果显示「采集组件未运行」，点 Inspector 里的「启动采集组件」（一次 UAC）；
+想登录自启不弹 UAC，请在设置页开启「开机自启」。
 
-
-
-
-
-
+> 采集组件必须以管理员权限运行。请使用**管理员账户**安装/使用 HandPulse；
+> 标准用户账户无法让采集组件提权到管理员，且登录任务也无法在标准用户会话里运行。

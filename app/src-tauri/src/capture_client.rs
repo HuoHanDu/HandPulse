@@ -319,16 +319,45 @@ impl Inner {
     }
 }
 
+/// 把底层连接错误转成用户能理解的提示。
+fn friendly_connect_error(err: &IpcError) -> String {
+    let text = err.to_string();
+    if text.contains("Win32 错误 5") || text.contains("ERROR_ACCESS_DENIED") {
+        "访问被拒绝：采集组件可能运行在另一个 Windows 账户下（请确认用管理员账户运行 HandPulse）"
+            .to_string()
+    } else if text.contains("Win32 错误 2") || text.contains("ClientTimeout") {
+        "采集组件未启动".to_string()
+    } else {
+        text
+    }
+}
+
 fn run(inner: Arc<Inner>) {
     let mut backoff = RECONNECT_MIN;
-    // 断开时定期尝试触发计划任务（helper 未启动/崩溃的恢复）；任务不存在时静默失败。
+    let mut failures: u32 = 0;
+    let mut last_error_log = String::new();
+    let mut last_error_at = Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .unwrap_or_else(Instant::now);
+    // 断开时定期尝试触发计划任务（helper 未启动/崩溃的恢复）。
     let mut last_launch = Instant::now()
         .checked_sub(Duration::from_secs(10))
         .unwrap_or_else(Instant::now);
+    // 任务是否存在；60 秒缓存，避免每轮都跑 schtasks。
+    let mut task_state: Option<(Instant, bool)> = None;
+
     while !inner.stop.load(Ordering::Relaxed) {
         match connect(&inner.endpoint, CONNECT_TIMEOUT) {
             Ok(connection) => {
                 backoff = RECONNECT_MIN;
+                failures = 0;
+                // 连上后清掉上一轮的“未连接”提示；helper 上报的错误会重新写入。
+                let _ = inner.shared.error.lock().take();
+                crate::diag::log(format!(
+                    "client connected endpoint={} elevated={:?}",
+                    inner.endpoint,
+                    *inner.helper_elevated.lock()
+                ));
                 session(&inner, connection);
                 if inner.stop.load(Ordering::Relaxed) {
                     break;
@@ -336,13 +365,43 @@ fn run(inner: Arc<Inner>) {
                 // 断开后等待片刻重连（helper 可能正在重启）。
                 std::thread::sleep(RECONNECT_MIN);
             }
-            Err(_) => {
+            Err(err) => {
+                failures += 1;
                 inner.mark_disconnected();
                 if inner.stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if last_launch.elapsed() >= Duration::from_secs(10) {
-                    let _ = crate::autostart::run_capture_task();
+                let text = format!("connect failed endpoint={} err={err}", inner.endpoint);
+                // 首次失败立即记录，之后错误变化或每 30 秒记录一次，避免刷爆日志。
+                if text != last_error_log || last_error_at.elapsed() >= Duration::from_secs(30) {
+                    crate::diag::log(&text);
+                    last_error_log = text;
+                    last_error_at = Instant::now();
+                }
+                // 连续失败几轮后把原因显示到 UI（Inspector 会展示 capture.error）。
+                if failures >= 5 {
+                    let mut slot = inner.shared.error.lock();
+                    if slot.is_none() {
+                        *slot = Some(format!(
+                            "采集组件未连接：{}，自动重试中",
+                            friendly_connect_error(&err)
+                        ));
+                    }
+                }
+
+                let now = Instant::now();
+                let exists = match task_state {
+                    Some((at, value)) if now.duration_since(at) < Duration::from_secs(60) => value,
+                    _ => {
+                        let value = crate::autostart::capture_task_exists().unwrap_or(false);
+                        task_state = Some((now, value));
+                        value
+                    }
+                };
+                if exists && last_launch.elapsed() >= Duration::from_secs(10) {
+                    if let Err(err) = crate::autostart::run_capture_task() {
+                        crate::diag::log(format!("capture task trigger failed: {err}"));
+                    }
                     last_launch = Instant::now();
                 }
                 std::thread::sleep(backoff);
@@ -354,6 +413,7 @@ fn run(inner: Arc<Inner>) {
 }
 
 fn session(inner: &Arc<Inner>, connection: PipeConnection) {
+    crate::diag::log("client session start");
     let (mut reader, writer) = match connection.split() {
         Ok(parts) => parts,
         Err(_) => return,
@@ -367,6 +427,7 @@ fn session(inner: &Arc<Inner>, connection: PipeConnection) {
     inner.seen.lock().clear();
 
     if !handshake(inner, &mut reader, &tx) {
+        crate::diag::log("client handshake failed");
         inner.set_outbox(None);
         if let Some(handle) = writer_thread {
             let _ = handle.join();
@@ -402,6 +463,7 @@ fn session(inner: &Arc<Inner>, connection: PipeConnection) {
     }
 
     inner.set_outbox(None);
+    crate::diag::log("client session ended");
     // 必须先丢掉本地 sender，否则写线程的 recv() 永远等不到断开，join 会挂住。
     drop(tx);
     if let Some(handle) = writer_thread {
@@ -418,19 +480,37 @@ fn handshake(
 ) -> bool {
     let frame = match reader.read_frame(CONNECT_TIMEOUT) {
         Ok(frame) => frame,
-        Err(_) => return false,
+        Err(err) => {
+            crate::diag::log(format!("handshake: read HelperHello failed: {err}"));
+            return false;
+        }
     };
     let hello = match HelperMessage::decode(frame) {
         Ok(HelperMessage::Hello(hello)) => hello,
-        _ => return false,
+        Ok(_) => {
+            crate::diag::log("handshake: first frame is not HelperHello");
+            return false;
+        }
+        Err(err) => {
+            crate::diag::log(format!("handshake: decode HelperHello failed: {err}"));
+            return false;
+        }
     };
-    if check_protocol(hello.protocol).is_err() {
+    if let Err(err) = check_protocol(hello.protocol) {
+        crate::diag::log(format!(
+            "handshake: protocol mismatch main={} helper={}: {err}",
+            PROTOCOL_VERSION, hello.protocol
+        ));
         *inner.shared.error.lock() = Some(format!(
             "采集组件协议版本不匹配：主程序 v{}，组件 v{}",
             PROTOCOL_VERSION, hello.protocol
         ));
         return false;
     }
+    crate::diag::log(format!(
+        "handshake ok helper={} elevated={} pid={}",
+        hello.helper_version, hello.elevated, hello.helper_pid
+    ));
     *inner.helper_elevated.lock() = Some(hello.elevated);
 
     let send = |message: ClientMessage| -> bool {

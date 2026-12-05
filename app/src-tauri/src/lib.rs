@@ -2,6 +2,7 @@ mod autostart;
 mod capture;
 mod capture_client;
 mod commands;
+mod diag;
 mod single_instance;
 mod storage;
 
@@ -22,6 +23,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            diag::init();
             let (db, init_error) = match app.path().app_data_dir() {
                 Ok(dir) => {
                     commands::window::apply_staged_import(&dir);
@@ -93,6 +95,7 @@ pub fn run() {
             commands::capture::reset_gamepad_counts,
             commands::capture::reset_session,
             commands::capture::prepare_update,
+            commands::capture::ensure_capture,
             commands::history::get_summary,
             commands::history::get_key_stats,
             commands::history::get_app_stats,

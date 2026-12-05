@@ -20,11 +20,14 @@ path = "src/main.rs"
 handpulse-capture-core = { path = "../handpulse-capture-core" }
 handpulse-capture-protocol = { path = "../handpulse-capture-protocol" }
 handpulse-capture-ipc = { path = "../handpulse-capture-ipc" }
+chrono = "0.4"
 crossbeam-channel = "0.5"
 thiserror = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
   "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
   "Win32_System_Threading",
 ] }

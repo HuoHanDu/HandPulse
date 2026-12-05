@@ -264,6 +264,6 @@ fn observe(
 
 fn log(options: &EchoOptions, message: &str) {
     if !options.quiet {
-        println!("[echo] {message}");
+        crate::say!("[echo] {message}");
     }
 }

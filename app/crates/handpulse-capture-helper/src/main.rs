@@ -12,20 +12,31 @@
 //! helper 带 `requireAdministrator` 清单：普通模式需要管理员权限；两个 autostart 模式
 //! 会弹一次 UAC 注册/删除 `HandPulse-Capture` 计划任务（主程序自己始终 asInvoker）。
 
+// 计划任务 / runas 启动时不要弹 cmd 窗口；从命令行启动时 diag::attach_console 会把输出接回来。
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 use std::time::Duration;
 
 use handpulse_capture_helper::autostart;
 use handpulse_capture_helper::capture::CaptureMode;
+use handpulse_capture_helper::diag;
+use handpulse_capture_helper::say;
 use handpulse_capture_helper::{
     EchoOptions, HelperError, HelperOptions, run_echo_client, run_helper,
 };
 
 fn main() -> ExitCode {
+    diag::attach_console();
+    diag::init();
     match run() {
-        Ok(code) => code,
+        Ok(code) => {
+            diag::log("exit ok");
+            code
+        }
         Err(message) => {
-            eprintln!("[handpulse-capture] {message}");
+            diag::log(format!("fatal: {message}"));
+            say!("[handpulse-capture] {message}");
             ExitCode::from(1)
         }
     }
@@ -35,16 +46,24 @@ fn run() -> Result<ExitCode, String> {
     let config = parse_args(std::env::args().skip(1))?;
     match config.mode {
         Mode::ConfigureAutostart => {
-            autostart::configure().map_err(|e| e.to_string())?;
-            println!(
+            diag::log("configure-autostart begin");
+            autostart::configure().map_err(|e| {
+                diag::log(format!("configure-autostart failed: {e}"));
+                e.to_string()
+            })?;
+            say!(
                 "[handpulse-capture] 已注册计划任务 {}（登录时以管理员权限启动）",
                 autostart::CAPTURE_TASK
             );
             Ok(ExitCode::SUCCESS)
         }
         Mode::RemoveAutostart => {
-            autostart::remove().map_err(|e| e.to_string())?;
-            println!("[handpulse-capture] 已删除采集组件计划任务");
+            diag::log("remove-autostart begin");
+            autostart::remove().map_err(|e| {
+                diag::log(format!("remove-autostart failed: {e}"));
+                e.to_string()
+            })?;
+            say!("[handpulse-capture] 已删除采集组件计划任务");
             Ok(ExitCode::SUCCESS)
         }
         Mode::Echo => {
@@ -56,7 +75,7 @@ fn run() -> Result<ExitCode, String> {
                 quiet: config.quiet,
             };
             let summary = run_echo_client(&options).map_err(|e| e.to_string())?;
-            println!(
+            say!(
                 "[echo] helper v{} elevated={}，共收到 {} 帧、{} 个数据桶、{} 个 ack",
                 summary.helper_version,
                 summary.helper_elevated,
@@ -65,12 +84,14 @@ fn run() -> Result<ExitCode, String> {
                 summary.acks
             );
             for (kind, count) in &summary.frames {
-                println!("[echo]   {kind}: {count}");
+                say!("[echo]   {kind}: {count}");
             }
             for bucket in &summary.buckets {
-                println!(
+                say!(
                     "[echo]   Bucket {} actions={} ts={}",
-                    bucket.device, bucket.actions, bucket.ts
+                    bucket.device,
+                    bucket.actions,
+                    bucket.ts
                 );
             }
             Ok(ExitCode::SUCCESS)
@@ -79,9 +100,16 @@ fn run() -> Result<ExitCode, String> {
             // 旧版「整程序以管理员启动」任务已被新架构取代，helper 有管理员权限时顺手清掉。
             autostart::cleanup_legacy_task();
             if !config.simulate && !acquire_single_instance() {
-                eprintln!("[handpulse-capture] 已有采集组件在运行，本次退出");
+                diag::log("single-instance mutex already held，退出");
+                say!("[handpulse-capture] 已有采集组件在运行，本次退出");
                 return Ok(ExitCode::SUCCESS);
             }
+            diag::log(format!(
+                "helper mode start simulate={} pipe={:?} client_timeout={}s",
+                config.simulate,
+                config.pipe,
+                config.client_timeout.as_secs()
+            ));
             let mut options = HelperOptions {
                 pipe_name: config.pipe.clone(),
                 client_timeout: config.client_timeout,
@@ -91,14 +119,14 @@ fn run() -> Result<ExitCode, String> {
             if config.simulate {
                 options.capture = CaptureMode::simulated_demo();
             }
-            eprintln!(
+            say!(
                 "[handpulse-capture] 等待主程序连接（模拟采集={}，无客户端 {}s 后退出）",
                 config.simulate,
                 config.client_timeout.as_secs()
             );
             match run_helper(&options) {
                 Ok(outcome) => {
-                    eprintln!(
+                    say!(
                         "[handpulse-capture] 已退出：reason={:?} client_pid={} frames_sent={} buckets_dropped={} live_dropped={}",
                         outcome.reason,
                         outcome.client_pid,
@@ -110,7 +138,7 @@ fn run() -> Result<ExitCode, String> {
                 }
                 Err(err) => {
                     let code = exit_code_for(&err);
-                    eprintln!("[handpulse-capture] {err}");
+                    say!("[handpulse-capture] {err}");
                     Ok(ExitCode::from(code))
                 }
             }
@@ -199,7 +227,7 @@ fn seconds(value: &str) -> Result<Duration, String> {
 }
 
 fn print_help() {
-    println!(
+    say!(
         "handpulse-capture-helper {}\n\
          \n\
          用法：\n\

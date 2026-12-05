@@ -1347,6 +1347,7 @@ dependencies = [
 name = "handpulse-capture-helper"
 version = "0.9.25"
 dependencies = [
+ "chrono",
  "crossbeam-channel",
  "handpulse-capture-core",
  "handpulse-capture-ipc",

@@ -157,9 +157,15 @@ impl CaptureHandle {
             Ok(client) => {
                 client.start();
                 *self.client.lock() = Some(client);
-                // 立即唤醒采集组件；任务不存在时静默失败，CaptureClient 断开后会重试触发。
-                if let Err(err) = crate::autostart::run_capture_task() {
-                    eprintln!("[handpulse] 触发采集组件任务失败（可能尚未注册）：{err}");
+                // 有登录任务时立即唤醒采集组件；没有任务时保持“未连接”，
+                // 由前端横幅的“启动采集组件”按钮走 UAC（不偷偷注册自启）。
+                let task = crate::autostart::capture_task_exists().unwrap_or(false);
+                crate::diag::log(format!("capture start mode=helper task_registered={task}"));
+                if task {
+                    match crate::autostart::run_capture_task() {
+                        Ok(()) => crate::diag::log("capture task triggered"),
+                        Err(err) => crate::diag::log(format!("capture task trigger failed: {err}")),
+                    }
                 }
             }
             Err(err) => {
@@ -182,6 +188,46 @@ impl CaptureHandle {
             .lock()
             .as_ref()
             .and_then(|client| client.helper_elevated())
+    }
+
+    /// 采集组件当前是否已连接（helper 模式；local 模式恒为 true 的语义由调用方处理）。
+    pub fn connected(&self) -> bool {
+        self.client
+            .lock()
+            .as_ref()
+            .is_some_and(|client| client.connected())
+    }
+
+    /// 确保采集组件在运行：已连接直接返回；注册过登录任务就触发任务；
+    /// 没有任务则用 UAC 启动一次 helper（**不注册开机自启**）。
+    pub fn ensure_capture(&self) -> Result<(), String> {
+        if self.connected() {
+            return Ok(());
+        }
+        #[cfg(debug_assertions)]
+        if matches!(CaptureSource::select(), CaptureSource::Local) {
+            return Ok(());
+        }
+        let exe =
+            std::env::current_exe().map_err(|e| format!("无法定位 HandPulse 程序路径：{e}"))?;
+        let helper = crate::autostart::helper_exe(&exe)?;
+        crate::diag::log(format!("ensure_capture helper={}", helper.display()));
+        if crate::autostart::capture_task_exists().unwrap_or(false) {
+            // 任务可能存在但指向旧路径/被禁用：触发后短暂等待，没连上再走 UAC 直接启动。
+            if let Err(err) = crate::autostart::run_capture_task() {
+                crate::diag::log(format!("ensure_capture task trigger failed: {err}"));
+            } else {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if self.connected() {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                crate::diag::log("ensure_capture task did not connect, fallback to runas");
+            }
+        }
+        crate::autostart::launch_helper_elevated(&helper)
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<(), String> {

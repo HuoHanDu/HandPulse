@@ -362,3 +362,67 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Run
 6. 卸载：`HandPulse-Capture`、`HandPulse-Autostart`、HKCU Run `HandPulse`
    都应被清理；Program Files 目录删除。
 
+## 17. Phase 5.1：启动体验修复与诊断日志
+
+Phase 5 验收时发现的三个问题，已修复：
+
+### 17.1 首次运行没有采集
+
+旧行为：只有计划任务存在时主程序才会拉起 helper；全新安装（自启默认关闭）启动后
+没有任何采集，用户必须先去设置页开自启。
+
+新行为：
+- 主程序启动时，若**已注册** `HandPulse-Capture` 任务 → 自动触发任务（不弹 UAC）；
+- 若**没有任务** → 不自动提权，右侧 Inspector 显示「采集组件未运行」，提供
+  「启动采集组件」按钮（`ensure_capture`）；
+- 「启动采集组件 / 修复采集权限」**不会**再顺手注册开机自启；它只做两件事：
+  已连接 → 直接返回；有任务 → `schtasks /Run`；没任务 → `ShellExecuteEx runas --helper`
+  （一次 UAC，仅本次会话有效）。要长期免 UAC 请在设置页开启「开机自启」。
+
+### 17.2 计划任务启动 helper 会弹 cmd 窗口
+
+helper 改为 **Windows GUI 子系统**（`#![cfg_attr(windows, windows_subsystem = "windows")]`）：
+计划任务、`runas`、开机自启都不会再出现控制台窗口。
+从命令行运行时 `diag::attach_console()` 会附加父控制台，`--help` / `--echo-test` 仍有输出
+（注意 GUI 程序不会阻塞命令行，Windows 终端里建议用 `cmd /c start /wait` 拿输出）。
+
+### 17.3 断线循环没有错误信息
+
+- 连接失败连续 5 次后，把真实原因写进 `capture.error`，Inspector 直接显示
+  「采集组件未连接（…），自动重试中」；
+- 计划任务触发改为 60 秒缓存任务存在性 + 10 秒触发间隔，任务不存在时不再每轮
+  `schtasks /Run`；
+- 主程序与 helper 都写文件日志（见下）。
+
+### 17.4 日志位置
+
+| 进程 | 文件 |
+|---|---|
+| 主程序（连接/握手/任务触发） | `%LOCALAPPDATA%\HandPulse\logs\capture-client.log` |
+| 采集组件（启动/管道/握手/退出码） | `%LOCALAPPDATA%\HandPulse\logs\capture-helper.log` |
+
+日志按 2MB / 4MB 轮转为 `.log.1`。helper 日志包含启动参数、用户 SID（`whoami /user`）、
+管道名、等待客户端超时、握手成功/失败、退出原因；主程序日志包含 endpoint、每次连接失败的
+Win32 错误、握手结果、任务触发结果。
+
+### 17.5 典型故障对照
+
+| 主程序日志 | helper 日志 | 结论 |
+|---|---|---|
+| `connect failed ... err=CreateFileW 失败：Win32 错误 5` | 无（或 `pipe created` 后 30s 超时） | 管道 ACL/权限问题；看两边 `whoami` 的 SID 是否一致 |
+| `connect failed ... 错误 2`（找不到） | 无新行 | helper 根本没启动；看任务 Last Result / 路径是否存在 |
+| 握手 `protocol mismatch` | `client protocol mismatch` | 主程序与 helper 版本不一致（重装/混用旧 task） |
+| `connect failed ... 错误 231`（管道忙） | `pipe create failed` | 已有 helper 实例在跑；查 `Get-Process handpulse-capture-helper` |
+
+### 17.6 账户要求（重要）
+
+采集组件要突破 UIPI，必须以管理员权限运行。因此：
+
+- **必须使用管理员账户**（Administrators 组成员）安装和使用 HandPulse；
+  UAC 弹窗应是「是/否」，不是「输入管理员密码」；
+- 标准用户账户下：`runas` 会用另一个管理员账户启动 helper，helper 的管道 ACL 只允许
+  该管理员账户，主程序（标准用户）连接会得到 **Win32 错误 5**；同时计划任务也无法在
+  标准用户会话里以管理员运行。UI 会显示「访问被拒绝：采集组件可能运行在其他 Windows
+  账户下」；
+- 自查：`whoami /groups | findstr "S-1-5-32-544"` 应显示 Administrators（启用状态），
+  `whoami /user` 的 SID 应与 helper 日志里的 SID 一致。

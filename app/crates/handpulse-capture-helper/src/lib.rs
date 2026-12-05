@@ -7,6 +7,7 @@
 
 pub mod autostart;
 pub mod capture;
+pub mod diag;
 pub mod echo_client;
 pub mod outbound;
 pub mod session;
