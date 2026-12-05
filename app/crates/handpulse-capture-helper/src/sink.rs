@@ -5,10 +5,13 @@
 //! - 实时帧：队列满时丢帧但**保持订阅**（返回 true），避免核心把订阅清掉后
 //!   前端再也收不到实时数据；丢帧数只做诊断。
 
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crossbeam_channel::Sender;
-use handpulse_capture_core::{BucketSink, LiveFrame, LiveSink, PersistBucket};
+use crossbeam_channel::{Sender, TrySendError};
+use handpulse_capture_core::{BucketSink, LiveAppUsage, LiveFrame, LiveSink, PersistBucket};
 use handpulse_capture_protocol::{Frame, HelperMessage};
 
 /// 数据桶 → 管道。返回 false 表示队列满/已断开，由 core 计入 dropped。
@@ -31,9 +34,17 @@ impl BucketSink for PipeBucketSink {
     }
 }
 
-/// 实时帧 → 管道。队列满时丢帧但保持订阅。
+/// 实时帧 → 管道。
+///
+/// 队列满时**不丢帧**：把增量合并到下一帧再发（LiveFrame 的字段都是可累加的）。
+/// 原因：实时增量丢一帧，前端就永久少算一截；合并只是多一点延迟，不丢计数。
 pub struct PipeLiveSink {
     tx: Sender<Frame>,
+    /// 因队列满而攒下、待与下一帧合并的增量。
+    pending: Mutex<Option<LiveFrame>>,
+    /// 累计合并次数（诊断用）。
+    coalesced: AtomicU64,
+    /// 管道已断开导致无法送达的次数（诊断用）。
     dropped: AtomicU64,
 }
 
@@ -41,6 +52,8 @@ impl PipeLiveSink {
     pub fn new(tx: Sender<Frame>) -> Self {
         Self {
             tx,
+            pending: Mutex::new(None),
+            coalesced: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
         }
     }
@@ -48,17 +61,105 @@ impl PipeLiveSink {
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
+
+    pub fn coalesced(&self) -> u64 {
+        self.coalesced.load(Ordering::Relaxed)
+    }
 }
 
 impl LiveSink for PipeLiveSink {
     fn send(&self, frame: LiveFrame) -> bool {
-        if let Ok(encoded) = HelperMessage::Live(frame).encode()
-            && self.tx.try_send(encoded).is_err()
-        {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let merged = match pending.take() {
+            Some(prev) => merge_live(prev, frame),
+            None => frame,
+        };
+        match HelperMessage::Live(merged.clone()).encode() {
+            Ok(encoded) => match self.tx.try_send(encoded) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    // 队列满：攒到下一帧一起发，绝不丢增量。
+                    self.coalesced.fetch_add(1, Ordering::Relaxed);
+                    *pending = Some(merged);
+                    true
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    true
+                }
+            },
+            // 编码失败是内部错误：返回 false 让 core 清订阅，避免反复失败。
+            Err(_) => false,
         }
-        true
     }
+}
+
+/// 合并两帧实时增量；所有字段都是“本帧新增”，因此加法即可。
+fn merge_live(mut prev: LiveFrame, next: LiveFrame) -> LiveFrame {
+    prev.keys = merge_counts(prev.keys, &next.keys);
+    for i in 0..5 {
+        prev.clicks[i] = prev.clicks[i].saturating_add(next.clicks[i]);
+    }
+    prev.wheel[0] = prev.wheel[0].saturating_add(next.wheel[0]);
+    prev.wheel[1] = prev.wheel[1].saturating_add(next.wheel[1]);
+    prev.dx = prev.dx.saturating_add(next.dx);
+    prev.dy = prev.dy.saturating_add(next.dy);
+    prev.grid.extend(next.grid);
+    prev.pairs = merge_counts(prev.pairs, &next.pairs);
+    prev.pair_gap = merge_counts(prev.pair_gap, &next.pair_gap);
+    prev.apps = merge_apps(prev.apps, next.apps);
+    prev.current_app = next.current_app.or(prev.current_app);
+    prev.ts = next.ts.max(prev.ts);
+    prev.seq = next.seq;
+    prev
+}
+
+fn merge_counts<K: Eq + Hash + Copy>(base: Vec<(K, u32)>, extra: &[(K, u32)]) -> Vec<(K, u32)> {
+    if extra.is_empty() {
+        return base;
+    }
+    let mut map: HashMap<K, u32> = base.into_iter().collect();
+    for (key, value) in extra {
+        let slot = map.entry(*key).or_insert(0);
+        *slot = slot.saturating_add(*value);
+    }
+    map.into_iter().collect()
+}
+
+fn merge_apps(
+    base: Vec<(String, LiveAppUsage)>,
+    extra: Vec<(String, LiveAppUsage)>,
+) -> Vec<(String, LiveAppUsage)> {
+    if extra.is_empty() {
+        return base;
+    }
+    let mut map: HashMap<String, LiveAppUsage> = base.into_iter().collect();
+    for (app, delta) in extra {
+        match map.get_mut(&app) {
+            Some(entry) => {
+                entry.ms = entry.ms.saturating_add(delta.ms);
+                entry.keys = entry.keys.saturating_add(delta.keys);
+                entry.clicks = entry.clicks.saturating_add(delta.clicks);
+                entry.wheel = entry.wheel.saturating_add(delta.wheel);
+                entry.px += delta.px;
+                for i in 0..5 {
+                    entry.buttons[i] = entry.buttons[i].saturating_add(delta.buttons[i]);
+                }
+                entry.key_counts =
+                    merge_counts(std::mem::take(&mut entry.key_counts), &delta.key_counts);
+                entry.pair = merge_counts(std::mem::take(&mut entry.pair), &delta.pair);
+                entry.pair_gap = merge_counts(std::mem::take(&mut entry.pair_gap), &delta.pair_gap);
+                entry.click_grid =
+                    merge_counts(std::mem::take(&mut entry.click_grid), &delta.click_grid);
+                entry.move_grid =
+                    merge_counts(std::mem::take(&mut entry.move_grid), &delta.move_grid);
+            }
+            None => {
+                map.insert(app, delta);
+            }
+        }
+    }
+    map.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -82,28 +183,56 @@ mod tests {
         assert!(!sink.send(PersistBucket::new(1, 60, Device::Kb, 0, Vec::new())));
     }
 
-    #[test]
-    fn live_sink_drops_but_keeps_subscription() {
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        let sink = PipeLiveSink::new(tx);
-        let frame = LiveFrame {
-            seq: 1,
-            ts: 2,
-            keys: Vec::new(),
-            clicks: [0; 5],
-            wheel: [0; 2],
-            dx: 0,
+    fn live_frame(seq: u64, key: u16, clicks: u32, dx: i32) -> LiveFrame {
+        LiveFrame {
+            seq,
+            ts: seq,
+            keys: vec![(key, 1)],
+            clicks: [clicks, 0, 0, 0, 0],
+            wheel: [0, 0],
+            dx,
             dy: 0,
             grid: Vec::new(),
             pairs: Vec::new(),
             pair_gap: Vec::new(),
             apps: Vec::new(),
             current_app: None,
+        }
+    }
+
+    /// 队列满时不能丢帧：增量必须合并到下一帧，前端才不会永久少算。
+    #[test]
+    fn live_sink_coalesces_instead_of_dropping() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let sink = PipeLiveSink::new(tx);
+
+        assert!(sink.send(live_frame(1, 10, 1, 5)));
+        // 队列满：这两帧应被攒下并合并
+        assert!(sink.send(live_frame(2, 11, 1, 3)));
+        assert!(sink.send(live_frame(3, 10, 2, 7)));
+        assert_eq!(sink.coalesced(), 2, "两次队列满都应计入合并");
+        assert_eq!(sink.dropped(), 0, "实时帧不应被丢弃");
+
+        // 取出第一帧
+        let first = rx.recv().expect("第一帧已入队");
+        let decoded = HelperMessage::decode(first).expect("Frame 可解码");
+        let HelperMessage::Live(first) = decoded else {
+            panic!("应为 Live 帧");
         };
-        assert!(sink.send(frame.clone()));
-        assert!(sink.send(frame)); // 队列满：丢弃但返回 true
-        assert_eq!(sink.dropped(), 1);
-        assert_eq!(rx.len(), 1);
+        assert_eq!(first.keys, vec![(10, 1)]);
+
+        // 下一帧应携带被合并的增量：键 11 x1、键 10 x2、点击 3、dx 10
+        assert!(sink.send(live_frame(4, 12, 0, 1)));
+        let second = rx.recv().expect("合并后的帧已入队");
+        let decoded = HelperMessage::decode(second).expect("Frame 可解码");
+        let HelperMessage::Live(second) = decoded else {
+            panic!("应为 Live 帧");
+        };
+        let mut keys: Vec<(u16, u32)> = second.keys;
+        keys.sort_unstable();
+        assert_eq!(keys, vec![(10, 1), (11, 1), (12, 1)]);
+        assert_eq!(second.clicks, [3, 0, 0, 0, 0]);
+        assert_eq!(second.dx, 11);
         let _ = KbPayload::default();
     }
 }

@@ -4,6 +4,7 @@ import { useReducedMotion } from '../app/useReducedMotion';
 import { isTauri, loadKeyboard, loadPatterns } from '../ipc/client';
 import { usePageData } from '../state/usePageData';
 import { useLiveOverlay } from '../state/useLiveOverlay';
+import { liveStore, rememberDataSeq } from '../state/liveStore';
 import { KeyboardCanvas, type KeyboardHandle } from '../keyboard/KeyboardCanvas';
 import { displayKey } from '../keyboard/layout';
 import { Top10List } from '../keyboard/Top10List';
@@ -40,8 +41,13 @@ export function KeyboardPage({ active }: Props) {
     if (!active) return;
     let alive = true;
     const refresh = () => {
+      // 15s 定时刷新 patterns：记录请求发起时的 seq，避免刷新后计数回退。
+      const seqAtRequest = liveStore.getSeq();
       loadPatterns(range)
-        .then((data) => { if (alive) setPatterns(data); })
+        .then((data) => {
+          rememberDataSeq(data, seqAtRequest);
+          if (alive) setPatterns(data);
+        })
         .catch(() => {});
     };
     refresh();

@@ -19,6 +19,24 @@ function emptyClicks(): [number, number, number, number, number] {
   return [0, 0, 0, 0, 0];
 }
 
+/** 历史查询结果对象 → 查询**发起时**的实时 seq（用于 overlay 对齐基线）。 */
+const dataSeq = new WeakMap<object, number>();
+
+/** 记录某次历史数据的查询起始 seq；返回 value 便于链式使用。 */
+export function rememberDataSeq<T extends object>(value: T, seq: number): T {
+  dataSeq.set(value, seq);
+  return value;
+}
+
+/** 取历史数据对应的查询起始 seq；不是对象/未记录时返回 null。 */
+export function seqOfData(value: unknown): number | null {
+  if (value && typeof value === 'object') {
+    const seq = dataSeq.get(value as object);
+    return seq ?? null;
+  }
+  return null;
+}
+
 function emptyApp(): LiveAppUsage {
   return { ms: 0, keys: 0, clicks: 0, wheel: 0, px: 0, buttons: [0, 0, 0, 0, 0], keyCounts: [], pair: [], pairGap: [], clickGrid: [], moveGrid: [] };
 }
@@ -192,10 +210,22 @@ class LiveStore {
     this.pendingPairGap = new Map();
     const apps = this.pendingApps;
     this.pendingApps = new Map();
+    const currentApp = this.pendingCurrentApp;
+    const hasDeltas =
+      keys.size > 0 ||
+      clicks.some(v => v !== 0) ||
+      wheel[0] !== 0 || wheel[1] !== 0 ||
+      dx !== 0 || dy !== 0 ||
+      grid.length > 0 ||
+      pairs.size > 0 || pairGap.size > 0 ||
+      apps.size > 0 ||
+      currentApp !== this.published.currentApp;
     this.published = {
       seq: this.lastSeq, ts: Date.now(), keys, clicks, wheel, dx, dy, grid, pairs, pairGap,
-      apps, currentApp: this.pendingCurrentApp
+      apps, currentApp
     };
+    // 空闲心跳帧（无任何增量）不触发 React 重渲染，减少无谓的合成与抖动。
+    if (!hasDeltas) return;
     for (const listener of Array.from(this.listeners)) listener();
   }
 }

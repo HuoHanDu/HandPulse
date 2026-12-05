@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { liveStore } from './liveStore';
+import { liveStore, seqOfData } from './liveStore';
 import type { LiveAppUsage } from '../ipc/types';
 
 /**
@@ -125,7 +125,9 @@ export function useLiveOverlay(resetToken: unknown): LiveOverlay {
   const [, bump] = useState(0);
 
   useEffect(() => {
-    baselineRef.current = liveStore.getSeq();
+    // 基线用“查询发起时”的 seq（若记录过），否则用它到达时的当前 seq。
+    // 差一个查询耗时窗口的话，那段时间的增量会被重复/漏算。
+    baselineRef.current = seqOfData(resetToken) ?? liveStore.getSeq();
     overlayRef.current = emptyOverlay();
     bump(v => v + 1);
   }, [resetToken]);

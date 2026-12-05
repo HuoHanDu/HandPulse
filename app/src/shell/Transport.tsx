@@ -3,6 +3,7 @@ import { RANGE_OPTS, TITLES, useApp } from '../app/store';
 import { getSummary } from '../ipc/client';
 import type { Summary } from '../ipc/types';
 import { useLiveOverlay } from '../state/useLiveOverlay';
+import { liveStore, rememberDataSeq } from '../state/liveStore';
 import { Segmented } from '../ui/Segmented';
 import { ShareCardModal } from '../share/ShareCardModal';
 import type { ShareRange } from '../share/loadShareCard';
@@ -15,8 +16,12 @@ export function Transport() {
   const [summary, setSummary] = useState<Summary | null>(null);
   useEffect(() => {
     let alive = true;
+    const seqAtRequest = liveStore.getSeq();
     getSummary(topRange)
-      .then(v => { if (alive) setSummary(v); })
+      .then(v => {
+        rememberDataSeq(v, seqAtRequest);
+        if (alive) setSummary(v);
+      })
       .catch(() => {});
     return () => { alive = false; };
   }, [topRange, state.dataVersion]);
