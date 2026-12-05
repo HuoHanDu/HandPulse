@@ -73,18 +73,21 @@ export default function App() {
     clearPageDataCache();
   }, [state.empty]);
 
-  // 历史数据版本：writer 落桶/清空/设置变更后递增；每 1s 轮询并刷新页面缓存。
-  // 同时每轮递增本地 cache generation，让“今日”查询能把未关闭的当前桶也算进去。
+  // 历史数据版本：writer 落桶/清空/设置变更后递增；只在**版本真正变化**时刷新页面缓存。
+  //
+  // 之前每秒都 `gen + 1` 强制刷新：这会让所有页面每秒重新查询、实时 overlay 每秒被
+  // 清空重建，表现为“每按几下数字就回退一下”。实时数据由 overlay 增量负责，
+  // 历史查询只需在落桶/清空时刷新。
   useEffect(() => {
     if (!isTauri) return;
     let alive = true;
-    let gen = 0;
+    let lastVersion = -1;
     const poll = () => {
       getDataVersion()
         .then((version) => {
-          if (!alive) return;
-          gen = Math.max(gen, version) + 1;
-          dispatch({ type: 'setDataVersion', value: gen });
+          if (!alive || version === lastVersion) return;
+          lastVersion = version;
+          dispatch({ type: 'setDataVersion', value: version });
         })
         .catch(() => {});
     };

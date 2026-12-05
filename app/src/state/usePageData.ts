@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import { useApp } from '../app/store';
-import { liveStore, rememberDataSeq } from './liveStore';
 
 export interface PageDataResult<T> {
   data: T | null;
@@ -30,15 +29,9 @@ export function usePageData<T>(key: string | null, loader: () => Promise<T>): Pa
       return;
     }
     let alive = true;
-    // 记录“查询发起时”的实时 seq：overlay 以它为基线，避免查询耗时窗口内
-    // 的实时增量既不在历史结果里、又被 overlay 丢掉（表现为数字回退再补）。
-    const seqAtRequest = liveStore.getSeq();
     loader()
       .then((value) => {
         cache.set(versionedKey, value);
-        if (value && typeof value === 'object') {
-          rememberDataSeq(value as object, seqAtRequest);
-        }
         if (alive) setResult({ data: value, error: null });
       })
       .catch((err: unknown) => {

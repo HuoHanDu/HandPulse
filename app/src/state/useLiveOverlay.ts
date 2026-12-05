@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { liveStore, seqOfData } from './liveStore';
+import { liveStore } from './liveStore';
 import type { LiveAppUsage } from '../ipc/types';
 
 /**
@@ -122,22 +122,16 @@ function addDeltas(prev: LiveOverlay, d: ReturnType<typeof liveStore.getDeltas>)
 export function useLiveOverlay(resetToken: unknown, enabled = true): LiveOverlay {
   const overlayRef = useRef<LiveOverlay>(emptyOverlay());
   const baselineRef = useRef(-1);
+  const tokenRef = useRef<unknown>(undefined);
   const [, bump] = useState(0);
 
-  useEffect(() => {
-    // 基线用“查询发起时”的 seq（若记录过），否则用它到达时的当前 seq。
-    const fromQuery = seqOfData(resetToken);
-    // 若当前 overlay 已经覆盖到查询起点之后（首屏加载常见），保留增量，
-    // 避免清空后把「查询发起→数据返回」这段已经显示的增量丢掉。
-    if (fromQuery !== null && baselineRef.current >= fromQuery) {
-      baselineRef.current = fromQuery;
-      bump(v => v + 1);
-      return;
-    }
-    baselineRef.current = fromQuery ?? liveStore.getSeq();
+  // 新数据到达的**同一帧**就把 overlay 归零：放到 effect 里会先渲染一帧
+  // “新 base + 旧 overlay”，数字瞬间跳增几十再回落（正是用户看到的回退）。
+  if (tokenRef.current !== resetToken) {
+    tokenRef.current = resetToken;
+    baselineRef.current = liveStore.getSeq();
     overlayRef.current = emptyOverlay();
-    bump(v => v + 1);
-  }, [resetToken]);
+  }
 
   // 隐藏页面仍然累计增量（很便宜），但不触发 React 渲染；否则切回页面时
   // 中间这段时间的增量会丢，表现为“有的不计入”。

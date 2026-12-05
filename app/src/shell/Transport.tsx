@@ -4,7 +4,6 @@ import { getSummary } from '../ipc/client';
 import type { Summary } from '../ipc/types';
 import { useLiveOverlay } from '../state/useLiveOverlay';
 import { useMonotonic } from '../state/useMonotonic';
-import { liveStore, rememberDataSeq } from '../state/liveStore';
 import { Segmented } from '../ui/Segmented';
 import { ShareCardModal } from '../share/ShareCardModal';
 import type { ShareRange } from '../share/loadShareCard';
@@ -17,18 +16,14 @@ export function Transport() {
   const [summary, setSummary] = useState<Summary | null>(null);
   useEffect(() => {
     let alive = true;
-    const seqAtRequest = liveStore.getSeq();
     getSummary(topRange)
-      .then(v => {
-        rememberDataSeq(v, seqAtRequest);
-        if (alive) setSummary(v);
-      })
+      .then(v => { if (alive) setSummary(v); })
       .catch(() => {});
     return () => { alive = false; };
   }, [topRange, state.dataVersion]);
   const actionLabel = topRange === 'session' ? '本次动作' : topRange === '24h' ? '24H 动作' : topRange === 'week' ? '7 天动作' : topRange === 'month' ? '30 天动作' : '今日动作';
   const overlay = useLiveOverlay(summary);
-  const monotonicKey = `${topRange}|${state.dataVersion}|${state.empty}`;
+  const monotonicKey = `${topRange}|${state.empty}`;
   const totalActions = useMonotonic(
     (summary?.actions ?? 0) + overlay.keysTotal + overlay.clicksTotal,
     monotonicKey,

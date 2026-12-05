@@ -524,3 +524,28 @@ Inspector 新增「实时帧/秒」：正常打字约 20~50；如果数字正常
 
 注意：帧率显示的 20 左右是正常值——有输入时 20ms 一帧（≈50fps），空闲时
 100ms 心跳（10fps）；切屏/看视频等无输入阶段掉到十几属于预期，不代表采集异常。
+
+### 17.12 “每按几下就回退”的真正原因（每秒强制刷新）
+
+`App` 里原本有一个每秒轮询 `get_data_version` 的逻辑，并且**每轮都 `gen + 1`**
+强制递增本地 `dataVersion`：
+
+```ts
+gen = Math.max(gen, version) + 1;     // 旧实现：每秒都变化
+dispatch({ type: 'setDataVersion', value: gen });
+```
+
+后果：
+1. 所有 `usePageData` 的 key 每秒变化 → 所有页面每秒重新查询；
+2. 查询结果到达后 `useLiveOverlay` 在 **effect** 里清空 overlay → 先渲染一帧
+   “新 base + 旧 overlay”（数字瞬间跳增几十），再回落；
+3. 每秒一次，所以表现为“平均每按几下就回退一下”。
+
+修复：
+- 只有数据库版本**真正变化**（落桶/清空/设置变更）才 `dispatch(setDataVersion)`；
+- `useLiveOverlay` 的“新数据到达则重置 overlay”改到 **render 阶段**执行，
+  新 base 与空 overlay 同一帧生效，不再出现跳增帧；
+- 基线用水位取“数据到达时”（用查询发起时的 seq 会把后端读快照前的增量重复计入）；
+- 累计数字用 `useMonotonic` 兜底，同一范围内只增不减。
+
+帧率参考：有输入 20~50、空闲心跳 10；切屏时没有输入掉到十几属正常。

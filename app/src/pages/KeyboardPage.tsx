@@ -4,7 +4,6 @@ import { useReducedMotion } from '../app/useReducedMotion';
 import { isTauri, loadKeyboard, loadPatterns } from '../ipc/client';
 import { usePageData } from '../state/usePageData';
 import { useLiveOverlay } from '../state/useLiveOverlay';
-import { liveStore, rememberDataSeq } from '../state/liveStore';
 import { useMonotonic } from '../state/useMonotonic';
 import { KeyboardCanvas, type KeyboardHandle } from '../keyboard/KeyboardCanvas';
 import { displayKey } from '../keyboard/layout';
@@ -42,13 +41,8 @@ export function KeyboardPage({ active }: Props) {
     if (!active) return;
     let alive = true;
     const refresh = () => {
-      // 15s 定时刷新 patterns：记录请求发起时的 seq，避免刷新后计数回退。
-      const seqAtRequest = liveStore.getSeq();
       loadPatterns(range)
-        .then((data) => {
-          rememberDataSeq(data, seqAtRequest);
-          if (alive) setPatterns(data);
-        })
+        .then((data) => { if (alive) setPatterns(data); })
         .catch(() => {});
     };
     refresh();
@@ -73,7 +67,7 @@ export function KeyboardPage({ active }: Props) {
   const maxCount = state.empty || state.viewReset ? 0 : (keyStats[0]?.count ?? 0);
   const total = useMonotonic(
     (data?.total ?? 0) + overlay.keysTotal,
-    `${range}|${state.dataVersion}|${state.empty}`,
+    `${range}|${state.empty}`,
   );
   const rangeLabel = data?.rangeLabel ?? '今日';
   const maskShown = state.paused || state.empty;

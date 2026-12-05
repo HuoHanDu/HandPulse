@@ -57,7 +57,7 @@ export function MousePage({ active }: Props) {
       return { x, y, v };
     });
   }, [data, overlay]);
-  const monotonicKey = `${range}|${state.dataVersion}|${state.empty}`;
+  const monotonicKey = `${range}|${state.empty}`;
   const liveClicks = data ? data.summary.clicks + overlay.clicksTotal : 0;
   const liveActions = data ? data.summary.actions + overlay.clicksTotal : 0;
   const liveMoveKm = data ? data.summary.moveKm + overlay.movePx * 2.54 / 96 / 100000 : 0;
