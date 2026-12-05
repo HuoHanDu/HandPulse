@@ -135,6 +135,9 @@ pub fn configure() -> Result<(), HelperError> {
     }
     // 旧任务会以管理员权限启动整个 HandPulse，已被新架构取代，顺手清掉。
     let _ = run_schtasks(&delete_args(LEGACY_TASK));
+    // 收紧任务文件 ACL：SYSTEM/Administrators 完全控制，当前用户只读
+    // （只读已够 Query/Run，但不允许普通权限进程修改/删除任务）。
+    harden_task_acl();
     // 立即启动一次；任务已在运行时 schtasks 的返回值不保证成功，忽略即可。
     let _ = run_schtasks(&run_args(CAPTURE_TASK));
     Ok(())
@@ -174,6 +177,72 @@ pub fn configure() -> Result<(), HelperError> {
 #[cfg(not(windows))]
 pub fn remove() -> Result<(), HelperError> {
     Err(HelperError::Internal("仅 Windows 支持计划任务".into()))
+}
+
+/// 收紧计划任务文件 ACL。
+///
+/// `%SystemRoot%\System32\Tasks\<task>` 是任务定义文件：
+/// - SYSTEM / Administrators 完全控制（卸载、更新、重新注册需要）；
+/// - 当前用户只读（`schtasks /Query`、`/Run` 实测可用，但不能改/删任务）。
+///
+/// 失败只记录日志，不影响任务本身（任务仍然可用）。
+#[cfg(windows)]
+pub fn harden_task_acl() {
+    let Some(root) = std::env::var_os("SystemRoot") else {
+        return;
+    };
+    let task_file = std::path::PathBuf::from(root)
+        .join("System32")
+        .join("Tasks")
+        .join(CAPTURE_TASK);
+    if !task_file.is_file() {
+        return;
+    }
+    let Some(sid) = current_user_sid() else {
+        crate::diag::log("harden_task_acl: 无法获取当前用户 SID");
+        return;
+    };
+    let mut args: Vec<std::ffi::OsString> = vec![
+        task_file.into_os_string(),
+        "/inheritance:r".into(),
+        "/grant:r".into(),
+        "*S-1-5-18:(F)".into(),
+        "*S-1-5-32-544:(F)".into(),
+    ];
+    args.push(format!("*{sid}:(R)").into());
+    match hidden_command("icacls.exe").args(&args).output() {
+        Ok(output) if output.status.success() => {
+            crate::diag::log("task acl hardened");
+        }
+        Ok(output) => crate::diag::log(format!("task acl failed: {}", output_message(&output))),
+        Err(err) => crate::diag::log(format!("harden_task_acl: 调用 icacls 失败：{err}")),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn harden_task_acl() {}
+
+#[cfg(windows)]
+fn current_user_sid() -> Option<String> {
+    let output = hidden_command("whoami.exe")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    // 输出形如："domain\\user","S-1-5-21-...-1001"
+    let sid = text.split(',').nth(1)?.trim().trim_matches('"').to_string();
+    sid.starts_with("S-1-").then_some(sid)
+}
+
+#[cfg(windows)]
+fn hidden_command(program: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new(program);
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd
 }
 
 #[cfg(windows)]

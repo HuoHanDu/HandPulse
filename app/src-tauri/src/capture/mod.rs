@@ -4,10 +4,8 @@
 //! - `CaptureHandle`：数据库 / writer 线程 / 采集线程的生命周期；
 //! - `WriterBucketSink` / `ChannelLiveSink`：采集核心两个出口的实现。
 //!
-//! Phase 4：正式构建只有 helper 采集源（主程序 asInvoker，不启动本地采集线程）。
-//! 调试构建保留 local 采集用于 A/B 回归对比：
-//! - debug：默认 local，`HANDPULSE_CAPTURE_MODE=helper` 切到 helper；
-//! - release：只有 helper，local 代码不参与编译。
+//! 主程序只使用 helper 采集源（release / debug 一致）：主程序 asInvoker，
+//! 不启动任何本地采集线程；`HANDPULSE_CAPTURE_MODE` 与 local 采集路径已在 Phase 6 删除。
 //!
 //! 线程原则（与拆分前一致）：
 //! - Raw Input 线程只解析原始事件，不碰磁盘 / UI；
@@ -20,14 +18,6 @@ pub use handpulse_capture_core::LiveFrame;
 pub use handpulse_capture_core::SessionKey;
 pub use handpulse_capture_core::SessionSummary;
 pub use handpulse_capture_core::Shared;
-#[cfg(all(windows, debug_assertions))]
-pub use handpulse_capture_core::foreground;
-#[cfg(all(windows, debug_assertions))]
-pub use handpulse_capture_core::gamepad;
-#[cfg(all(windows, debug_assertions))]
-pub use handpulse_capture_core::keyboard_hook;
-#[cfg(all(windows, debug_assertions))]
-pub use handpulse_capture_core::mouse_hook;
 #[cfg(windows)]
 pub use handpulse_capture_core::windows_raw;
 pub use handpulse_capture_core::{BucketSink, LiveSink, PersistBucket};
@@ -43,26 +33,6 @@ use tauri::ipc::Channel;
 use crate::capture_client::CaptureClient;
 use crate::storage::Db;
 use crate::storage::writer::{WriteMsg, spawn as spawn_writer};
-
-/// 采集来源（仅调试构建存在；release 只有 helper 一条路径）。
-///
-/// debug 默认 `Local`，可用 `HANDPULSE_CAPTURE_MODE=helper` 切到 helper 做 A/B 对比。
-#[cfg(debug_assertions)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaptureSource {
-    Helper,
-    Local,
-}
-
-#[cfg(debug_assertions)]
-impl CaptureSource {
-    pub fn select() -> Self {
-        match std::env::var("HANDPULSE_CAPTURE_MODE").as_deref() {
-            Ok("helper") => Self::Helper,
-            _ => Self::Local,
-        }
-    }
-}
 
 /// 主程序侧桶出口：内部仍然是 `WriteMsg::Bucket`，与拆分前一致。
 struct WriterBucketSink {
@@ -137,20 +107,6 @@ impl CaptureHandle {
             None
         };
 
-        // 调试构建允许本地采集（仅 A/B 对照）；release 下整段不编译。
-        #[cfg(debug_assertions)]
-        {
-            if matches!(CaptureSource::select(), CaptureSource::Local) {
-                let sink: Option<Arc<dyn BucketSink>> = writer_tx
-                    .clone()
-                    .map(|tx| Arc::new(WriterBucketSink { tx }) as Arc<dyn BucketSink>);
-                eprintln!("[handpulse] 采集模式：local（仅调试构建）");
-                handpulse_capture_core::start(self.shared.clone(), sink);
-                return;
-            }
-            eprintln!("[handpulse] 采集模式：helper");
-        }
-
         let bucket_sink: Option<Arc<dyn BucketSink>> =
             writer_tx.map(|tx| Arc::new(WriterBucketSink { tx }) as Arc<dyn BucketSink>);
         match CaptureClient::new(self.shared.clone(), bucket_sink) {
@@ -177,12 +133,12 @@ impl CaptureHandle {
         }
     }
 
-    /// 当前是否 helper 采集模式（Phase 3 的 A/B 开关）。
+    /// 是否处于 helper 采集模式（客户端已初始化）。
     pub fn is_helper_mode(&self) -> bool {
         self.client.lock().is_some()
     }
 
-    /// helper 是否以管理员权限运行；local 模式返回 None。
+    /// helper 是否以管理员权限运行。
     pub fn helper_elevated(&self) -> Option<bool> {
         self.client
             .lock()
@@ -190,7 +146,7 @@ impl CaptureHandle {
             .and_then(|client| client.helper_elevated())
     }
 
-    /// 采集组件当前是否已连接（helper 模式；local 模式恒为 true 的语义由调用方处理）。
+    /// 采集组件当前是否已连接。
     pub fn connected(&self) -> bool {
         self.client
             .lock()
@@ -202,10 +158,6 @@ impl CaptureHandle {
     /// 没有任务则用 UAC 启动一次 helper（**不注册开机自启**）。
     pub fn ensure_capture(&self) -> Result<(), String> {
         if self.connected() {
-            return Ok(());
-        }
-        #[cfg(debug_assertions)]
-        if matches!(CaptureSource::select(), CaptureSource::Local) {
             return Ok(());
         }
         let exe =
@@ -237,85 +189,37 @@ impl CaptureHandle {
             self.shared.paused.store(paused, Ordering::Relaxed);
             return Ok(());
         }
-        #[cfg(debug_assertions)]
-        {
-            self.shared.paused.store(paused, Ordering::Relaxed);
-            Ok(())
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            let _ = paused;
-            Err("采集组件未连接".into())
-        }
+        let _ = paused;
+        Err("采集组件未连接".into())
     }
 
     pub fn set_foreground_enabled(&self, enabled: bool) -> Result<(), String> {
         if let Some(client) = self.client.lock().as_ref() {
             return client.set_foreground_enabled(enabled);
         }
-        #[cfg(debug_assertions)]
-        {
-            #[cfg(windows)]
-            foreground::set_enabled(enabled);
-            Ok(())
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            let _ = enabled;
-            Err("采集组件未连接".into())
-        }
+        let _ = enabled;
+        Err("采集组件未连接".into())
     }
 
     pub fn reset_session(&self) -> Result<(), String> {
         if let Some(client) = self.client.lock().as_ref() {
             return client.reset_session();
         }
-        #[cfg(debug_assertions)]
-        {
-            self.shared.reset_request.store(true, Ordering::Relaxed);
-            Ok(())
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            Err("采集组件未连接".into())
-        }
+        Err("采集组件未连接".into())
     }
 
     pub fn reset_gamepad_counts(&self) -> Result<(), String> {
         if let Some(client) = self.client.lock().as_ref() {
             return client.reset_gamepad_counts();
         }
-        #[cfg(debug_assertions)]
-        {
-            #[cfg(windows)]
-            gamepad::reset_counts();
-            Ok(())
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            Err("采集组件未连接".into())
-        }
+        Err("采集组件未连接".into())
     }
 
     pub fn gamepad_state(&self) -> handpulse_capture_core::GamepadState {
         if let Some(client) = self.client.lock().as_ref() {
             return client.gamepad_state();
         }
-        #[cfg(debug_assertions)]
-        {
-            #[cfg(windows)]
-            {
-                gamepad::poll()
-            }
-            #[cfg(not(windows))]
-            {
-                handpulse_capture_core::GamepadState::default()
-            }
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            handpulse_capture_core::GamepadState::default()
-        }
+        handpulse_capture_core::GamepadState::default()
     }
 
     /// 桶粒度变更：更新本地缓存，并同步给 helper。

@@ -65,14 +65,13 @@ npm run dev        # 浏览器预览 http://localhost:1420/#/keyboard
 npm run tauri dev  # 原生窗口（首次 cargo 编译 1–2 分钟）
 ```
 
-## 采集模式与权限（Phase 4）
+## 采集模式与权限
 
-- **release**：主程序 asInvoker（普通权限），采集由独立的 `handpulse-capture-helper.exe`
-  （requireAdministrator）完成；两个 exe 必须放在同一目录。
-- **debug**：默认走主程序本地采集（方便调 UI，不用提权）；设
-  `$env:HANDPULSE_CAPTURE_MODE = "helper"` 可切到 helper 做 A/B 对比。
-  debug 的 helper 不带管理员清单（否则 `cargo test` 无法启动），需要时由主程序的
-  `runas`/计划任务提权。
+- 主程序 asInvoker（普通权限），采集固定由独立的 `handpulse-capture-helper.exe`
+  （release 带 requireAdministrator 清单）完成；两个 exe 必须放在同一目录。
+- debug 构建同样只走 helper（Phase 6 已删除 local 采集与 `HANDPULSE_CAPTURE_MODE`）。
+  debug 的 helper 不带管理员清单（否则 `cargo test` 无法启动），调试时先以管理员身份手动
+  启动 helper，再启动主程序即可自动连接。
 
 注册采集组件的登录任务（一次 UAC；设置页「开机自启」也会自动做）：
 

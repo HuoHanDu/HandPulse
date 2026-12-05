@@ -684,3 +684,21 @@ docs/07-capture-helper-refactor-plan.md 实施。
 不改权限、不改安装器。完成后给出改动清单、测试结果和
 Phase 2 的具体计划，等我确认后再继续。
 ```
+
+---
+
+## 16. Phase 6 执行状态（2026-12-05 更新）
+
+- [x] 管道 ACL（Phase 2 已实施并复查）
+- [x] 客户端路径校验：release 下握手前校验连接方进程镜像 == 同目录 `handpulse.exe`，
+      不匹配以 `client_rejected` 拒绝（debug 跳过，供测试/echo 工具使用）
+- [x] 计划任务 ACL：SYSTEM / Administrators 完全控制，当前用户只读；实测 `/Query`、`/Run`
+      非提权可用、`/Delete` 被拒绝；每次 helper 启动幂等加固
+- [x] 删除 debug local 采集路径与 `HANDPULSE_CAPTURE_MODE`（debug 与 release 统一走 helper）
+- [x] 故障恢复测试：`client_reconnects_after_helper_restart`（helper 退出后自动重连新实例）
+- [x] helper 安全审计记录：见 [docs/09](09-capture-helper-security-audit.md)（无网络/无 DB 依赖、
+      外部命令白名单、日志不含输入内容、剩余风险）
+- [x] 发布检查清单：见 [docs/10](10-release-checklist.md)
+- [ ] Authenticode 代码签名与客户端签名校验（需要证书，待提供）
+- [ ] 完整手动回归（按 docs/10 §3，在真机执行）
+- [ ] 正式发布 0.9.26（tag + CI，需签名 key）

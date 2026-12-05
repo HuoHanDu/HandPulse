@@ -13,6 +13,7 @@ pub mod outbound;
 pub mod session;
 pub mod sim;
 pub mod sink;
+pub mod verify;
 
 use std::time::Duration;
 
@@ -46,6 +47,8 @@ pub enum HelperError {
     ClientTimeout,
     #[error("等待 ClientHello 超时")]
     HelloTimeout,
+    #[error("客户端校验失败，继续等待")]
+    ClientRejected,
     #[error("首帧不是 ClientHello")]
     UnexpectedFirstFrame,
     #[error("启动采集线程失败：{0}")]

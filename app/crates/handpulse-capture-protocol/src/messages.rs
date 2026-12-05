@@ -22,6 +22,8 @@ pub mod error_codes {
     pub const UNEXPECTED_FIRST_FRAME: &str = "unexpected_first_frame";
     /// 采集线程启动失败。
     pub const CAPTURE_START_FAILED: &str = "capture_start_failed";
+    /// 客户端进程校验失败（不是安装目录下的 handpulse.exe）。
+    pub const CLIENT_REJECTED: &str = "client_rejected";
     /// 其他内部错误。
     pub const INTERNAL: &str = "internal";
 }

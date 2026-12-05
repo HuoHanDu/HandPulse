@@ -1,9 +1,6 @@
 //! 采集相关 IPC 命令。
 //!
-//! Phase 3：命令层不区分采集来源——`CaptureHandle` 内部按 `HANDPULSE_CAPTURE_MODE`
-//! 转发到本地采集或 `CaptureClient`，前端协议零改动。
-
-use std::sync::atomic::Ordering;
+//! 命令层只与 `CaptureHandle` 交互；采集固定走 helper（`CaptureClient`），前端协议零改动。
 
 use tauri::State;
 use tauri::ipc::Channel;
@@ -41,11 +38,6 @@ pub fn set_foreground_enabled(
 #[tauri::command]
 pub fn get_capture_stats(state: State<'_, CaptureHandle>) -> CaptureStats {
     let mut stats = state.shared.snapshot.lock().stats.clone();
-    // 本地模式：暂停是原子量，命令返回时以最新值为准（快照最多落后 100ms）。
-    // helper 模式：paused 由 helper 的 Stats 推送，不能拿本地原子量覆盖。
-    if !state.is_helper_mode() {
-        stats.paused = state.shared.paused.load(Ordering::Relaxed);
-    }
     // 采集线程启动失败 / 连接断开时，快照可能还没刷新；以 error 为准
     if let Some(err) = state.shared.error.lock().clone() {
         stats.running = false;
@@ -97,20 +89,8 @@ pub fn ensure_capture(state: State<'_, CaptureHandle>) -> Result<(), String> {
     state.ensure_capture()
 }
 
-/// 仅 diagnostic：helper 模式下返回的是主程序自身的钩子状态（helper 的钩子在另一进程），
-/// 前端当前没有使用该命令。
+/// 仅 diagnostic：主程序不再装钩子，钩子状态恒为 false（保留命令兼容前端）。
 #[tauri::command]
 pub fn get_hook_status() -> (bool, bool) {
-    // 只有调试构建的 local 采集模式才在本进程装钩子；release 由 helper 持有。
-    #[cfg(all(windows, debug_assertions))]
-    {
-        (
-            crate::capture::keyboard_hook::active(),
-            crate::capture::mouse_hook::active(),
-        )
-    }
-    #[cfg(not(all(windows, debug_assertions)))]
-    {
-        (false, false)
-    }
+    (false, false)
 }

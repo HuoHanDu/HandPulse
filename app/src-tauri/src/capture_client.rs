@@ -833,6 +833,44 @@ mod tests {
         assert_eq!(seqs, vec![0, 1, 2, 3, 4], "对前端可见的 seq 必须单调递增");
     }
 
+    /// helper 退出（崩溃/更新/被杀）后，客户端应自动重连到新实例。
+    #[test]
+    fn client_reconnects_after_helper_restart() {
+        let endpoint = unique_endpoint("restart");
+        let harness = harness(&endpoint);
+        harness.client.start();
+
+        let options = helper_options(&endpoint);
+        let helper1 = std::thread::spawn(move || run_helper(&options));
+        assert!(
+            wait_until(Duration::from_secs(5), || harness.client.connected()),
+            "客户端应当连上第一个 helper"
+        );
+
+        // 让 helper 正常退出（模拟崩溃/更新），客户端线程应继续重试。
+        harness.client.shutdown_helper();
+        let _ = helper1.join();
+        assert!(
+            wait_until(Duration::from_secs(5), || !harness.client.connected()),
+            "helper 退出后应标记为未连接"
+        );
+
+        // 新实例起来后应自动重连。
+        let options2 = helper_options(&endpoint);
+        let helper2 = std::thread::spawn(move || run_helper(&options2));
+        assert!(
+            wait_until(Duration::from_secs(8), || harness.client.connected()),
+            "新 helper 启动后客户端应当自动重连"
+        );
+        assert!(
+            wait_until(Duration::from_secs(3), || !harness.live.0.lock().is_empty()),
+            "重连后应继续收到实时帧"
+        );
+
+        harness.client.shutdown();
+        let _ = helper2.join();
+    }
+
     /// 快速输入时 helper 每 20ms 推一帧，客户端读操作几乎不会超时；
     /// 如果只在“读超时”时才发心跳，helper 会在 heartbeat_timeout 后判定失联并退出。
     #[test]

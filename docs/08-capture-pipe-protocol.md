@@ -43,7 +43,11 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
   - 取的是**用户账号 SID**（`TokenUser`），提升前后一致。
 - 单帧上限 4 MB；长度在读取 payload 之前校验，不会按声明长度预分配内存；
 - 每帧头部带协议版本，版本不符直接拒绝；
-- 尚未实现（Phase 6）：客户端 PID/路径校验、Authenticode、计划任务 ACL。
+- 客户端校验（Phase 6）：release 下握手前校验客户端镜像路径等于同目录 `handpulse.exe`，
+  不匹配则发 `client_rejected` 错误并断开（debug 构建跳过，供测试/echo 工具使用）；
+- 计划任务 ACL（Phase 6）：任务文件 ACL = SYSTEM / Administrators 完全控制、当前用户只读；
+  实测非提权 `schtasks /Query`、`/Run` 仍可用，`/Delete` 被拒绝；
+- 仍未实现：Authenticode 代码签名与客户端签名校验（需要证书）。
 
 ## 4. 帧格式（小端）
 
@@ -173,8 +177,8 @@ handpulse-capture-helper --configure-autostart | --remove-autostart
 
 ## 11. Phase 3 客户端行为（主程序侧）
 
-- 开关：**release 只有 helper 一条路径**；debug 默认 `local`，`HANDPULSE_CAPTURE_MODE=helper`
-  可切到 helper，用于 A/B 对比（release 里 local 代码不参与编译）。
+- 开关：只有 helper 一条路径（release / debug 一致）；`HANDPULSE_CAPTURE_MODE` 与 local
+  采集路径已在 Phase 6 删除，debug 构建同样连接 helper。
 - 连接：`CaptureClient` 后台线程连接，失败按 250ms → 2s 退避重连；连上后先发
   `ClientHello`、`SetBucketSeconds`（取主程序设置）、`RequestSnapshot`。
 - 缓存：Stats / SessionSummary / SessionSnapshot / CurrentBucket / GamepadState 写入主程序
@@ -189,25 +193,20 @@ handpulse-capture-helper --configure-autostart | --remove-autostart
   采集不可用；重连成功后自动清掉。
 - 退出：先发 `Shutdown` 并等 Ack，再继续读取最多 1.5s 收 flush 出来的桶，最后停止线程。
 
-### A/B 数据一致性验证步骤
+### 已删除的 A/B 开关（Phase 6）
+
+Phase 3 曾在 debug 构建保留 local 采集用于 A/B 对比；Phase 4 完成权限拆分、Phase 6 删除
+过渡代码后，主程序不再编译任何本地采集路径，debug 与 release 都只连 helper。
+需要独立验证采集正确性时，直接对比 helper 日志与数据库桶：
 
 ```powershell
-cd app
-cargo build -p handpulse-capture-helper
-
-# 终端 A：本地模式跑一段时间（默认），记录今日/24H 数字或导出 DB
-npm run tauri dev
-
-# 终端 B：helper 模式
-$env:HANDPULSE_CAPTURE_MODE = "helper"
-.	arget\debug\handpulse-capture-helper.exe --helper
-npm run tauri dev   # 另一个终端，环境变量同样设置
-
-# 同一段时间内交替两轮，比较：键盘/鼠标/手柄计数、今天的桶行数、24H 曲线、分享卡导出
+# helper 日志（连接、采集、落桶）
+Get-Content "$env:LOCALAPPDATA\HandPulse\logs\capture-helper.log" -Tail 50
+# 数据库里的桶行数与总计数
+sqlite3 "$env:LOCALAPPDATA\HandPulse\handpulse.db" ^
+  "SELECT device, COUNT(*), SUM(actions) FROM bucket GROUP BY device;"
 ```
 
-注意：helper 目前是普通权限（Phase 4 才加管理员清单）；对管理员窗口/全屏游戏的采集要在
-Phase 4 验证。
 
 ## 12. 与文档 §6 的差异（已确认的实现决策）
 
@@ -217,7 +216,7 @@ Phase 4 验证。
 3. **endpoint 的 `{sessionId}` = WTS 会话 id**（§6.1 未写明）；
 4. **新增 `Ping`/`Pong`/`Ack`/`SetBucketSeconds` 四种消息**：前三个是 §6.3 隐含需要的
    心跳/应答，`SetBucketSeconds` 解决「helper 拿不到数据库设置」的缺口；
-5. **ACL 在 Phase 2 就实施**（§6.1 要求，提前落地成本很低）；PID/路径校验仍留 Phase 6；
+5. **ACL 在 Phase 2 就实施**（§6.1 要求，提前落地成本很低）；客户端路径校验与任务 ACL 在 Phase 6 实施；
 6. 协议 crate 独立于 helper：Phase 3 的 `CaptureClient` 复用同一份消息定义，避免两端漂移。
 
 ## 13. 测试覆盖

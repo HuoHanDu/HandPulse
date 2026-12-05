@@ -109,6 +109,19 @@ pub fn run_helper(options: &HelperOptions) -> Result<HelperOutcome, HelperError>
     };
     let client_pid = connection.client_pid();
     diag::log(format!("client connected pid={client_pid}"));
+    // 握手前确认连接方是安装目录下的主程序（release 构建强制；debug 跳过）。
+    // 拒绝时只回错误并关闭连接，返回 ClientRejected 让上层重新等待，
+    // 不能退出 helper（否则同用户任意进程连一下管道就能打断采集，构成 DoS）。
+    if let Err(reason) = crate::verify::verify_client(client_pid) {
+        diag::log(format!("client verification failed: {reason}"));
+        if let Ok((reader, writer)) = connection.split() {
+            drop(reader);
+            let outbound = Outbound::spawn(writer, options.write_timeout);
+            reject(&outbound, error_codes::CLIENT_REJECTED, &reason);
+            outbound.shutdown();
+        }
+        return Err(HelperError::ClientRejected);
+    }
     let (mut reader, writer) = connection.split()?;
     let outbound = Outbound::spawn(writer, options.write_timeout);
 

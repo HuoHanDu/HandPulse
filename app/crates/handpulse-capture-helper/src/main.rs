@@ -99,6 +99,8 @@ fn run() -> Result<ExitCode, String> {
         Mode::Helper => {
             // 旧版「整程序以管理员启动」任务已被新架构取代，helper 有管理员权限时顺手清掉。
             autostart::cleanup_legacy_task();
+            // 旧版本注册的任务没有收紧 ACL，每次以管理员启动时补一次（幂等）。
+            autostart::harden_task_acl();
             if !config.simulate && !acquire_single_instance() {
                 diag::log("single-instance mutex already held，退出");
                 say!("[handpulse-capture] 已有采集组件在运行，本次退出");
@@ -124,7 +126,19 @@ fn run() -> Result<ExitCode, String> {
                 config.simulate,
                 config.client_timeout.as_secs()
             );
-            match run_helper(&options) {
+            // 客户端校验失败（陌生进程连管道）只重试等待，不能让 helper 退出：
+            // 否则同用户任意进程连一次管道就能打断采集（DoS）。
+            let result = loop {
+                match run_helper(&options) {
+                    Ok(outcome) => break Ok(outcome),
+                    Err(HelperError::ClientRejected) => {
+                        diag::log("客户端校验失败，重新等待主程序连接");
+                        continue;
+                    }
+                    Err(err) => break Err(err),
+                }
+            };
+            match result {
                 Ok(outcome) => {
                     say!(
                         "[handpulse-capture] 已退出：reason={:?} client_pid={} frames_sent={} buckets_dropped={} live_dropped={}",
