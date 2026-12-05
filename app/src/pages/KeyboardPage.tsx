@@ -5,6 +5,7 @@ import { isTauri, loadKeyboard, loadPatterns } from '../ipc/client';
 import { usePageData } from '../state/usePageData';
 import { useLiveOverlay } from '../state/useLiveOverlay';
 import { liveStore, rememberDataSeq } from '../state/liveStore';
+import { useMonotonic } from '../state/useMonotonic';
 import { KeyboardCanvas, type KeyboardHandle } from '../keyboard/KeyboardCanvas';
 import { displayKey } from '../keyboard/layout';
 import { Top10List } from '../keyboard/Top10List';
@@ -51,10 +52,8 @@ export function KeyboardPage({ active }: Props) {
         .catch(() => {});
     };
     refresh();
-    const timer = window.setInterval(refresh, 15000);
     return () => {
       alive = false;
-      window.clearInterval(timer);
     };
   }, [active, range]);
   const patternsOverlay = useLiveOverlay(patterns, active);
@@ -72,7 +71,10 @@ export function KeyboardPage({ active }: Props) {
   }, [keyStats]);
 
   const maxCount = state.empty || state.viewReset ? 0 : (keyStats[0]?.count ?? 0);
-  const total = (data?.total ?? 0) + overlay.keysTotal;
+  const total = useMonotonic(
+    (data?.total ?? 0) + overlay.keysTotal,
+    `${range}|${state.dataVersion}|${state.empty}`,
+  );
   const rangeLabel = data?.rangeLabel ?? '今日';
   const maskShown = state.paused || state.empty;
   const elapsed = state.paused ? Math.floor((Date.now() - state.pausedAt) / 1000) : 0;

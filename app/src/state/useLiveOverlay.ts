@@ -126,8 +126,15 @@ export function useLiveOverlay(resetToken: unknown, enabled = true): LiveOverlay
 
   useEffect(() => {
     // 基线用“查询发起时”的 seq（若记录过），否则用它到达时的当前 seq。
-    // 差一个查询耗时窗口的话，那段时间的增量会被重复/漏算。
-    baselineRef.current = seqOfData(resetToken) ?? liveStore.getSeq();
+    const fromQuery = seqOfData(resetToken);
+    // 若当前 overlay 已经覆盖到查询起点之后（首屏加载常见），保留增量，
+    // 避免清空后把「查询发起→数据返回」这段已经显示的增量丢掉。
+    if (fromQuery !== null && baselineRef.current >= fromQuery) {
+      baselineRef.current = fromQuery;
+      bump(v => v + 1);
+      return;
+    }
+    baselineRef.current = fromQuery ?? liveStore.getSeq();
     overlayRef.current = emptyOverlay();
     bump(v => v + 1);
   }, [resetToken]);

@@ -3,6 +3,7 @@ import { useApp } from '../app/store';
 import { isTauri, loadMouse } from '../ipc/client';
 import { usePageData } from '../state/usePageData';
 import { useLiveOverlay } from '../state/useLiveOverlay';
+import { useMonotonic } from '../state/useMonotonic';
 import { ScreenGrid } from '../mouse/ScreenGrid';
 import { MetricList } from '../mouse/MetricList';
 import { MouseSvg } from '../mouse/MouseSvg';
@@ -56,12 +57,19 @@ export function MousePage({ active }: Props) {
       return { x, y, v };
     });
   }, [data, overlay]);
+  const monotonicKey = `${range}|${state.dataVersion}|${state.empty}`;
+  const liveClicks = data ? data.summary.clicks + overlay.clicksTotal : 0;
+  const liveActions = data ? data.summary.actions + overlay.clicksTotal : 0;
+  const liveMoveKm = data ? data.summary.moveKm + overlay.movePx * 2.54 / 96 / 100000 : 0;
+  const clicksTotal = useMonotonic(liveClicks, monotonicKey);
+  const actionsTotal = useMonotonic(liveActions, monotonicKey);
+  const moveKmTotal = useMonotonic(liveMoveKm, monotonicKey);
   const summary = data
     ? {
       ...data.summary,
-      clicks: data.summary.clicks + overlay.clicksTotal,
-      actions: data.summary.actions + overlay.clicksTotal,
-      moveKm: data.summary.moveKm + overlay.movePx * 2.54 / 96 / 100000
+      clicks: clicksTotal,
+      actions: actionsTotal,
+      moveKm: moveKmTotal
     }
     : data;
 
