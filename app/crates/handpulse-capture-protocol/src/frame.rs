@@ -5,7 +5,7 @@
 
 pub const MAGIC: [u8; 4] = *b"HPCP";
 /// 协议版本；握手时双方还要在 Hello 里再确认一次。
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const HEADER_LEN: usize = 12;
 /// 单帧 payload 上限（4 MB）。
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;

@@ -80,6 +80,7 @@ export interface LiveFrame {
   dx: number;
   dy: number;
   grid: Array<[number, number]>;
+  moveGrid?: Array<[number, number]>;
   pairs: Array<[number, number]>;
   pairGap: Array<[number, number]>;
   apps: Array<[string, LiveAppUsage]>;

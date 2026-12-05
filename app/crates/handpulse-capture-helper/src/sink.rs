@@ -105,6 +105,7 @@ fn merge_live(mut prev: LiveFrame, next: LiveFrame) -> LiveFrame {
     prev.dx = prev.dx.saturating_add(next.dx);
     prev.dy = prev.dy.saturating_add(next.dy);
     prev.grid.extend(next.grid);
+    prev.move_grid.extend(next.move_grid);
     prev.pairs = merge_counts(prev.pairs, &next.pairs);
     prev.pair_gap = merge_counts(prev.pair_gap, &next.pair_gap);
     prev.apps = merge_apps(prev.apps, next.apps);
@@ -193,6 +194,7 @@ mod tests {
             dx,
             dy: 0,
             grid: Vec::new(),
+            move_grid: Vec::new(),
             pairs: Vec::new(),
             pair_gap: Vec::new(),
             apps: Vec::new(),

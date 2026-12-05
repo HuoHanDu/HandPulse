@@ -549,3 +549,18 @@ dispatch({ type: 'setDataVersion', value: gen });
 - 累计数字用 `useMonotonic` 兜底，同一范围内只增不减。
 
 帧率参考：有输入 20~50、空闲心跳 10；切屏时没有输入掉到十几属正常。
+
+### 17.13 移动热力图实时化（LiveFrame v2）
+
+问题：鼠标页的「点击」图层一直实时（`LiveFrame.grid` = 点击网格增量），但「移动」
+图层读的是 `data.moveGrid`（数据库里的 `move_grid`），只有桶落库/切换范围时才刷新，
+所以看起来是每 60 秒跳一次；移动距离汇总则是实时的（`overlay.movePx`）。
+
+修复（协议 v2）：
+- `LiveFrame` 新增 `move_grid: Vec<(u8,u8)>`：本帧新增的移动热力采样（50ms 采样一次，
+  可能重复表示多次）；
+- helper 背压合并时同步合并该字段；
+- 前端 `liveStore` 累计 `moveGrid` 增量，`useLiveOverlay` 暴露 `moveGrid` Map，
+  鼠标页移动图层 = 基础查询 `moveGrid` + 实时增量，从此和点击图层一样实时；
+- `PROTOCOL_VERSION` 1 → 2：主程序与 helper 必须同版本（安装包会同时替换，混用会在
+  握手阶段报「协议版本不匹配」而不是出现脏数据）。

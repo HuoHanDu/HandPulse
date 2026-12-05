@@ -33,6 +33,9 @@ pub struct LiveFrame {
     pub dx: i32,
     pub dy: i32,
     pub grid: Vec<(u8, u8)>,
+    /// 本帧新增的移动热力采样（网格坐标，可能重复表示多次采样）。
+    #[serde(default)]
+    pub move_grid: Vec<(u8, u8)>,
     /// 本帧新增的无序组合计数。
     #[serde(default)]
     pub pairs: Vec<(u32, u32)>,

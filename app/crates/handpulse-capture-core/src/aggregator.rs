@@ -91,6 +91,7 @@ struct FrameAcc {
     dx: i32,
     dy: i32,
     grid: Vec<(u8, u8)>,
+    move_grid: Vec<(u8, u8)>,
     pairs: HashMap<u32, u32>,
     pair_gap: HashMap<u64, u32>,
     apps: HashMap<String, AppUsage>,
@@ -106,6 +107,7 @@ impl FrameAcc {
         self.dx = 0;
         self.dy = 0;
         self.grid.clear();
+        self.move_grid.clear();
         self.pairs.clear();
         self.pair_gap.clear();
         self.apps.clear();
@@ -765,6 +767,7 @@ impl Aggregator {
                     let cell = gy as usize * GRID_W + gx as usize;
                     self.move_grid[cell] += 1;
                     self.bucket.move_grid[cell] += 1;
+                    self.frame.move_grid.push((gx, gy));
                     self.last_move_sample = Some(at);
                     if let Some((agx, agy)) = foreground_client_grid() {
                         self.record_app_move_grid(agx, agy);
@@ -886,6 +889,7 @@ impl Aggregator {
             dx: self.frame.dx,
             dy: self.frame.dy,
             grid: self.frame.grid.clone(),
+            move_grid: self.frame.move_grid.clone(),
             pairs: self.frame.pairs.drain().collect(),
             pair_gap: self.frame.pair_gap.drain().collect(),
             apps: self

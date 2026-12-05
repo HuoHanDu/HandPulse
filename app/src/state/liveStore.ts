@@ -9,6 +9,7 @@ export interface LiveDeltas {
   dx: number;
   dy: number;
   grid: Array<[number, number]>;
+  moveGrid: Array<[number, number]>;
   pairs: Map<number, number>;
   pairGap: Map<number, number>;
   apps: Map<string, LiveAppUsage>;
@@ -82,13 +83,14 @@ class LiveStore {
   private pendingDx = 0;
   private pendingDy = 0;
   private pendingGrid: Array<[number, number]> = [];
+  private pendingMoveGrid: Array<[number, number]> = [];
   private pendingPairs = new Map<number, number>();
   private pendingPairGap = new Map<number, number>();
   private pendingApps = new Map<string, LiveAppUsage>();
   private pendingCurrentApp: string | null = null;
 
   private published: LiveDeltas = {
-    seq: -1, ts: 0, keys: new Map(), clicks: emptyClicks(), wheel: [0, 0], dx: 0, dy: 0, grid: [],
+    seq: -1, ts: 0, keys: new Map(), clicks: emptyClicks(), wheel: [0, 0], dx: 0, dy: 0, grid: [], moveGrid: [],
     pairs: new Map(), pairGap: new Map(), apps: new Map(), currentApp: null
   };
 
@@ -125,6 +127,7 @@ class LiveStore {
     this.pendingDx += frame.dx || 0;
     this.pendingDy += frame.dy || 0;
     if (frame.grid.length) this.pendingGrid.push(...frame.grid);
+    if (frame.moveGrid?.length) this.pendingMoveGrid.push(...frame.moveGrid);
     for (const [pair, delta] of frame.pairs || []) {
       this.pendingPairs.set(pair, (this.pendingPairs.get(pair) || 0) + delta);
     }
@@ -161,7 +164,7 @@ class LiveStore {
 
   reset(): void {
     this.clearPending();
-    this.published = { seq: this.lastSeq, ts: 0, keys: new Map(), clicks: emptyClicks(), wheel: [0, 0], dx: 0, dy: 0, grid: [], pairs: new Map(), pairGap: new Map(), apps: new Map(), currentApp: null };
+    this.published = { seq: this.lastSeq, ts: 0, keys: new Map(), clicks: emptyClicks(), wheel: [0, 0], dx: 0, dy: 0, grid: [], moveGrid: [], pairs: new Map(), pairGap: new Map(), apps: new Map(), currentApp: null };
   }
 
   /**
@@ -176,7 +179,7 @@ class LiveStore {
     this.lastSeq = seqBase;
     this.pendingWhenVisible = false;
     this.clearPending();
-    this.published = { seq: seqBase, ts: 0, keys: new Map(), clicks: emptyClicks(), wheel: [0, 0], dx: 0, dy: 0, grid: [], pairs: new Map(), pairGap: new Map(), apps: new Map(), currentApp: null };
+    this.published = { seq: seqBase, ts: 0, keys: new Map(), clicks: emptyClicks(), wheel: [0, 0], dx: 0, dy: 0, grid: [], moveGrid: [], pairs: new Map(), pairGap: new Map(), apps: new Map(), currentApp: null };
   }
 
   private clearPending(): void {
@@ -186,6 +189,7 @@ class LiveStore {
     this.pendingDx = 0;
     this.pendingDy = 0;
     this.pendingGrid = [];
+    this.pendingMoveGrid = [];
     this.pendingPairs.clear();
     this.pendingPairGap.clear();
     this.pendingApps.clear();
@@ -216,6 +220,8 @@ class LiveStore {
     this.pendingDy = 0;
     const grid = this.pendingGrid;
     this.pendingGrid = [];
+    const moveGrid = this.pendingMoveGrid;
+    this.pendingMoveGrid = [];
     const pairs = this.pendingPairs;
     this.pendingPairs = new Map();
     const pairGap = this.pendingPairGap;
@@ -228,12 +234,12 @@ class LiveStore {
       clicks.some(v => v !== 0) ||
       wheel[0] !== 0 || wheel[1] !== 0 ||
       dx !== 0 || dy !== 0 ||
-      grid.length > 0 ||
+      grid.length > 0 || moveGrid.length > 0 ||
       pairs.size > 0 || pairGap.size > 0 ||
       apps.size > 0 ||
       currentApp !== this.published.currentApp;
     this.published = {
-      seq: this.lastSeq, ts: Date.now(), keys, clicks, wheel, dx, dy, grid, pairs, pairGap,
+      seq: this.lastSeq, ts: Date.now(), keys, clicks, wheel, dx, dy, grid, moveGrid, pairs, pairGap,
       apps, currentApp
     };
     // 空闲心跳帧（无任何增量）不触发 React 重渲染，减少无谓的合成与抖动。

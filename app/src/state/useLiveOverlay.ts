@@ -17,6 +17,7 @@ export interface LiveOverlay {
   wheel: [number, number];
   movePx: number;
   grid: Map<string, number>;
+  moveGrid: Map<string, number>;
   pairs: Map<number, number>;
   pairGap: Map<number, number>;
   apps: Map<string, LiveAppUsage>;
@@ -32,6 +33,7 @@ export function emptyOverlay(): LiveOverlay {
     wheel: [0, 0],
     movePx: 0,
     grid: new Map(),
+    moveGrid: new Map(),
     pairs: new Map(),
     pairGap: new Map(),
     apps: new Map(),
@@ -89,6 +91,11 @@ function addDeltas(prev: LiveOverlay, d: ReturnType<typeof liveStore.getDeltas>)
     const k = x + ',' + y;
     grid.set(k, (grid.get(k) || 0) + 1);
   });
+  const moveGrid = new Map(prev.moveGrid);
+  d.moveGrid.forEach(([x, y]) => {
+    const k = x + ',' + y;
+    moveGrid.set(k, (moveGrid.get(k) || 0) + 1);
+  });
   const pairs = new Map(prev.pairs);
   d.pairs.forEach((delta, pair) => {
     if (delta) pairs.set(pair, (pairs.get(pair) || 0) + delta);
@@ -109,6 +116,7 @@ function addDeltas(prev: LiveOverlay, d: ReturnType<typeof liveStore.getDeltas>)
     wheel: [prev.wheel[0] + d.wheel[0], prev.wheel[1] + d.wheel[1]],
     movePx: prev.movePx + Math.hypot(d.dx, d.dy),
     grid,
+    moveGrid,
     pairs,
     pairGap,
     apps,

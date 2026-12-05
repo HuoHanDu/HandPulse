@@ -321,6 +321,7 @@ mod tests {
             dx: 10,
             dy: -20,
             grid: vec![(1, 2)],
+            move_grid: vec![(3, 4)],
             pairs: vec![(0x0001_0002, 3)],
             pair_gap: vec![((0x0001_0002u64) << 3 | 1, 2)],
             apps: vec![(

@@ -73,7 +73,18 @@ export function MousePage({ active }: Props) {
     }
     : data;
 
-  const cells = state.layer === 'clicks' ? grid : (data?.moveGrid ?? grid);
+  const moveGrid = useMemo(() => {
+    const base = data?.moveGrid ?? [];
+    if (!overlay.moveGrid.size) return base;
+    const map = new Map<string, number>();
+    base.forEach(g => map.set(g.x + ',' + g.y, g.v));
+    overlay.moveGrid.forEach((v, k) => map.set(k, (map.get(k) || 0) + v));
+    return Array.from(map.entries()).map(([k, v]) => {
+      const [x, y] = k.split(',').map(Number);
+      return { x, y, v };
+    });
+  }, [data, overlay]);
+  const cells = state.layer === 'clicks' ? grid : moveGrid;
   const factor = state.layer === 'clicks' ? (data?.factor ?? 1) : 1;
 
   let gridFoot = '准星区 —';
