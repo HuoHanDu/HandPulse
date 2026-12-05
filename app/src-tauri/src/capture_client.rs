@@ -287,10 +287,14 @@ impl Inner {
                 // helper 每次重启 seq 都从 0 开始；改写为主程序侧单调序号，
                 // 否则前端（按 seq 单调去重）会把重启后的实时帧全部当成旧帧丢弃。
                 frame.seq = self.live_seq.fetch_add(1, Ordering::Relaxed);
-                // 与本地采集一致：发送失败只清订阅，采集继续。
-                let mut slot = self.shared.live.lock();
-                if slot.as_ref().is_some_and(|sink| !sink.send(frame)) {
-                    *slot = None;
+                // 先克隆 sink 再释放锁：Channel::send 涉及 webview IPC，
+                // 不能在持有 live 锁时调用（避免与 subscribe/unsubscribe 形成锁序死锁）。
+                let sink = self.shared.live.lock().as_ref().cloned();
+                if let Some(sink) = sink
+                    && !sink.send(frame)
+                {
+                    // 发送失败只清订阅，采集继续。
+                    *self.shared.live.lock() = None;
                 }
             }
             Ok(HelperMessage::CurrentBucket(bucket)) => {

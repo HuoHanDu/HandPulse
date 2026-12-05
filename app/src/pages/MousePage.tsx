@@ -24,7 +24,7 @@ export function MousePage({ active }: Props) {
   const { state, dispatch } = useApp();
   const range = state.ranges.mouse;
   const { data } = usePageData(`mouse:${range}`, () => loadMouse(range));
-  const overlay = useLiveOverlay(data);
+  const overlay = useLiveOverlay(data, active);
   const extra = useMemo(() => {
     const base = data?.extra ?? {
       clicks: { left: 0, right: 0, middle: 0, side1: 0, side2: 0, total: 0 },

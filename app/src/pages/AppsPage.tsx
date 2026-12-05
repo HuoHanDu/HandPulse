@@ -189,7 +189,7 @@ export function AppsPage({ active }: { active: boolean }) {
   const [mouseLayer, setMouseLayer] = useState<Layer>('clicks');
   const [mouseCell, setMouseCell] = useState<Cell | null>(null);
   // 只在切换应用/范围时重置实时增量基线，历史基准刷新不再清空。
-  const live = useLiveOverlay(selected ? `${selected}:${range}` : null);
+  const live = useLiveOverlay(selected ? `${selected}:${range}` : null, active);
 
   const liveApps = useMemo(() => apps.map(a => {
     const d = live.apps.get(a.name);

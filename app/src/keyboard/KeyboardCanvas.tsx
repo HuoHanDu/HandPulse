@@ -85,7 +85,7 @@ export const KeyboardCanvas = forwardRef<KeyboardHandle, Props>(function Keyboar
     elsRef.current = map;
   }, [layout]);
 
-  // 热力 / 范围 / 选中：只更新既有节点
+  // 几何：只在布局/尺寸变化时改位置与大小（快速输入时不再每帧写 104 个键的 style）
   useEffect(() => {
     const box = boxRef.current;
     if (!box) return;
@@ -98,23 +98,35 @@ export const KeyboardCanvas = forwardRef<KeyboardHandle, Props>(function Keyboar
       if (layout === 87 && k.x >= 20) continue;
       const el = elsRef.current.get(k.label);
       if (!el) continue;
-      const isSel = sel === k.label;
-      if (isSel) el.classList.add('sel');
-      else el.classList.remove('sel');
-      el.setAttribute('aria-pressed', String(isSel));
       el.style.left = (k.x * u) + 'px';
       el.style.top = (k.y * u) + 'px';
       el.style.width = (k.w * u - 4) + 'px';
       el.style.height = (k.h * u - 4) + 'px';
+    }
+  }, [layout, u]);
+
+  // 选中 / 热力等级：只写有变化的键
+  useEffect(() => {
+    for (const k of KEYS) {
+      if (layout === 87 && k.x >= 20) continue;
+      const el = elsRef.current.get(k.label);
+      if (!el) continue;
+      const isSel = sel === k.label;
+      if (el.classList.contains('sel') !== isSel) {
+        el.classList.toggle('sel', isSel);
+        el.setAttribute('aria-pressed', String(isSel));
+      }
       const cnt = empty ? 0 : (counts.get(k.label) || 0);
       const lv = disp === 'real' ? 0 : levelOf(cnt, empty ? 0 : maxCount);
+      const lvText = String(lv);
+      if (el.dataset.lv === lvText) continue;
       const L = LEVELS[lv];
       el.style.setProperty('--fill', L.c);
       el.style.setProperty('--ink', L.ink);
       el.style.setProperty('--bd', L.bd);
-      el.dataset.lv = String(lv);
+      el.dataset.lv = lvText;
     }
-  }, [layout, u, disp, counts, maxCount, sel, empty]);
+  }, [layout, disp, counts, maxCount, sel, empty]);
 
   // 尺寸：u 由 stage 宽度决定（与原型 layoutKeyboard 同公式）
   useEffect(() => {

@@ -119,7 +119,7 @@ function addDeltas(prev: LiveOverlay, d: ReturnType<typeof liveStore.getDeltas>)
 /**
  * @param resetToken 历史数据对象；每次变化（range 切换 / 1s 查询返回）重置基线。
  */
-export function useLiveOverlay(resetToken: unknown): LiveOverlay {
+export function useLiveOverlay(resetToken: unknown, enabled = true): LiveOverlay {
   const overlayRef = useRef<LiveOverlay>(emptyOverlay());
   const baselineRef = useRef(-1);
   const [, bump] = useState(0);
@@ -132,15 +132,25 @@ export function useLiveOverlay(resetToken: unknown): LiveOverlay {
     bump(v => v + 1);
   }, [resetToken]);
 
+  // 隐藏页面仍然累计增量（很便宜），但不触发 React 渲染；否则切回页面时
+  // 中间这段时间的增量会丢，表现为“有的不计入”。
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+
   useEffect(() => {
     const stop = liveStore.subscribe(() => {
       const d = liveStore.getDeltas();
       if (d.seq < 0 || d.seq <= baselineRef.current) return;
       overlayRef.current = addDeltas(overlayRef.current, d);
-      bump(v => v + 1);
+      if (enabledRef.current) bump(v => v + 1);
     });
     return stop;
   }, []);
+
+  // 重新可见时补一次渲染，把隐藏期间累计的增量画出来。
+  useEffect(() => {
+    if (enabled) bump(v => v + 1);
+  }, [enabled]);
 
   return overlayRef.current;
 }

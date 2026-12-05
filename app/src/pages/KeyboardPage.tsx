@@ -24,7 +24,7 @@ export function KeyboardPage({ active }: Props) {
   const { state, dispatch } = useApp();
   const range = state.ranges.keyboard;
   const { data } = usePageData(`keyboard:${range}`, () => loadKeyboard(range));
-  const overlay = useLiveOverlay(data);  const keyStats = useMemo(() => {
+  const overlay = useLiveOverlay(data, active);  const keyStats = useMemo(() => {
     const base = data?.keyStats ?? [];
     if (!overlay.keysTotal) return base;
     return base
@@ -57,7 +57,7 @@ export function KeyboardPage({ active }: Props) {
       window.clearInterval(timer);
     };
   }, [active, range]);
-  const patternsOverlay = useLiveOverlay(patterns);
+  const patternsOverlay = useLiveOverlay(patterns, active);
 
   useEffect(() => {
     if (!state.paused) return;

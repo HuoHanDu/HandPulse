@@ -6,6 +6,7 @@ import { displayKey, keyPos } from '../keyboard/layout';
 import { getDetailPage, getSettings, getSummary, isTauri, loadKeyboard, loadMouse, loadStats } from '../ipc/client';
 import { clearPageDataCache, usePageData } from '../state/usePageData';
 import { useLiveOverlay } from '../state/useLiveOverlay';
+import { liveStore } from '../state/liveStore';
 import type { CaptureStats, KeyStat } from '../ipc/types';
 
 function nf(n: number) { return n.toLocaleString('en-US'); }
@@ -59,6 +60,19 @@ export function Inspector() {
   }, [kb, kbOverlay]);
 
   const [capture, setCapture] = useState<CaptureStats | null>(null);
+  const [liveFps, setLiveFps] = useState<number | null>(null);
+
+  // 每秒统计实时帧数：用于区分“UI 卡住”与“主程序不再发帧”。
+  useEffect(() => {
+    if (!isTauri) return;
+    let prev = liveStore.getStats().received;
+    const timer = window.setInterval(() => {
+      const now = liveStore.getStats().received;
+      setLiveFps(now - prev);
+      prev = now;
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // Tauri 下每秒拉一次采集层状态；浏览器 mock 不请求
   useEffect(() => {
@@ -275,6 +289,7 @@ export function Inspector() {
               <>
                 <Kv label="运行状态" value={capture.error ? '不可用' : capture.paused ? '已暂停' : '运行中'} />
                 <Kv label="事件" value={nf(capture.events)} />
+                <Kv label="实时帧/秒" value={liveFps === null ? '—' : String(liveFps)} />
                 <Kv label="最后事件" value={
                   capture.lastEventMs
                     ? (Date.now() - capture.lastEventMs < 1000

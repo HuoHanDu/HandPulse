@@ -93,8 +93,12 @@ class LiveStore {
   };
 
   private listeners = new Set<() => void>();
-  private raf = 0;
+  private timer: number | null = null;
   private pendingWhenVisible = false;
+  /** 累计收到的实时帧数（诊断用）。 */
+  private received = 0;
+  /** 最近一帧的到达时间（performance.now，诊断用）。 */
+  private lastFrameAt = 0;
 
   constructor() {
     if (typeof document !== 'undefined') {
@@ -110,6 +114,8 @@ class LiveStore {
   push(frame: LiveFrame): void {
     if (frame.seq <= this.lastSeq) return;
     this.lastSeq = frame.seq;
+    this.received += 1;
+    this.lastFrameAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
     for (const [keyId, delta] of frame.keys) {
       this.pendingKeys.set(keyId, (this.pendingKeys.get(keyId) || 0) + delta);
     }
@@ -148,6 +154,11 @@ class LiveStore {
     return this.lastSeq;
   }
 
+  /** 诊断：累计帧数与最近一帧到达时间（performance.now）。 */
+  getStats(): { received: number; lastFrameAt: number } {
+    return { received: this.received, lastFrameAt: this.lastFrameAt };
+  }
+
   reset(): void {
     this.clearPending();
     this.published = { seq: this.lastSeq, ts: 0, keys: new Map(), clicks: emptyClicks(), wheel: [0, 0], dx: 0, dy: 0, grid: [], pairs: new Map(), pairGap: new Map(), apps: new Map(), currentApp: null };
@@ -158,9 +169,9 @@ class LiveStore {
    * Tauri 重新订阅 / Rust 侧 seq 从 0 开始时调用，避免新帧被当成旧帧丢弃。
    */
   restart(seqBase = -1): void {
-    if (this.raf) {
-      cancelAnimationFrame(this.raf);
-      this.raf = 0;
+    if (this.timer !== null) {
+      window.clearTimeout(this.timer);
+      this.timer = null;
     }
     this.lastSeq = seqBase;
     this.pendingWhenVisible = false;
@@ -184,11 +195,12 @@ class LiveStore {
   private schedule(): void {
     if (typeof window === 'undefined') return;
     if (document.hidden) { this.pendingWhenVisible = true; return; }
-    if (this.raf) return;
-    this.raf = requestAnimationFrame(() => {
-      this.raf = 0;
+    if (this.timer !== null) return;
+    // 33ms 合批（约 30fps）：快速输入时采集侧是 20ms 一帧，React 不需要按 50fps 重渲染。
+    this.timer = window.setTimeout(() => {
+      this.timer = null;
       this.flush();
-    });
+    }, 33);
   }
 
   private flush(): void {
