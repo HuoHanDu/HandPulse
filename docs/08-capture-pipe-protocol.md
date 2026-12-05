@@ -426,3 +426,24 @@ Win32 错误、握手结果、任务触发结果。
   账户下」；
 - 自查：`whoami /groups | findstr "S-1-5-32-544"` 应显示 Administrators（启用状态），
   `whoami /user` 的 SID 应与 helper 日志里的 SID 一致。
+
+### 17.7 实时帧 seq 与 helper 重启（重要）
+
+- helper 每次启动时采集核心的 `seq` 从 0 重新计数；
+- 主程序在转发 `LiveFrame` 前把 `seq` 改写为**主程序侧单调递增序号**
+  （`CaptureClient::inner.live_seq`），再通过 Tauri Channel 推给前端；
+- 原因：前端 `liveStore` 用 `seq` 做单调去重（防止乱序/重复帧）。若直接转发 helper 的
+  seq，helper 重启（崩溃恢复、更新、重装、注销重登）后新帧 seq 会小于前端水位，
+  被全部当成旧帧丢弃 —— 表现为「实时按键/鼠标不动，但今日统计和历史数据仍在涨」；
+- 回归测试：`capture_client::tests::live_seq_stays_monotonic_across_helper_restarts`。
+
+实时链路（分离后未变）：
+
+```text
+helper Raw Input/钩子 → Aggregator（≥100ms 或事件积压时提前）
+  → LiveFrame(seq/keys/clicks/move/apps) → 命名管道 HPCP
+  → 主程序 CaptureClient dispatch（改写 seq）
+  → Tauri Channel<LiveFrame> → 前端 liveStore（rAF 合批）→ 键盘/鼠标/时间轴
+```
+
+正常延迟：helper 侧 100ms 心跳/事件提前发 + 管道与前端 rAF，约 100~150ms。

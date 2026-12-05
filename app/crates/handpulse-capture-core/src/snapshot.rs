@@ -22,7 +22,7 @@ pub struct LiveAppUsage {
 }
 
 /// 实时帧，字段与 `app/src/ipc/types.ts` 的 LiveFrame 一一对应。
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveFrame {
     pub seq: u64,

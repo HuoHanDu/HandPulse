@@ -62,6 +62,9 @@ struct Inner {
     connected: AtomicBool,
     stop: AtomicBool,
     seen: Mutex<SeenBuckets>,
+    /// 主程序侧的实时帧序号：helper 重启后它自己的 seq 会从 0 重新开始，
+    /// 前端按 seq 单调去重，这里统一改写为主程序单调序号，避免新帧被丢弃。
+    live_seq: AtomicU64,
 }
 
 impl CaptureClient {
@@ -92,6 +95,7 @@ impl CaptureClient {
                 connected: AtomicBool::new(false),
                 stop: AtomicBool::new(false),
                 seen: Mutex::new(SeenBuckets::new()),
+                live_seq: AtomicU64::new(0),
             }),
             thread: Mutex::new(None),
         }
@@ -279,7 +283,10 @@ impl Inner {
             Ok(HelperMessage::Summary(summary)) => {
                 self.shared.snapshot.lock().summary = summary;
             }
-            Ok(HelperMessage::Live(frame)) => {
+            Ok(HelperMessage::Live(mut frame)) => {
+                // helper 每次重启 seq 都从 0 开始；改写为主程序侧单调序号，
+                // 否则前端（按 seq 单调去重）会把重启后的实时帧全部当成旧帧丢弃。
+                frame.seq = self.live_seq.fetch_add(1, Ordering::Relaxed);
                 // 与本地采集一致：发送失败只清订阅，采集继续。
                 let mut slot = self.shared.live.lock();
                 if slot.as_ref().is_some_and(|sink| !sink.send(frame)) {
@@ -775,6 +782,41 @@ mod tests {
             .expect("helper 正常退出");
         assert_eq!(outcome.reason, ShutdownReason::Requested);
         assert_eq!(outcome.buckets_dropped, 0);
+    }
+
+    /// helper 重启后它自己的 seq 会从 0 重新开始；主程序必须改写为单调序号，
+    /// 否则前端（按 seq 去重）会把重启后的实时帧全部丢弃，表现为“实时监控不再更新”。
+    #[test]
+    fn live_seq_stays_monotonic_across_helper_restarts() {
+        let shared = Shared::new(60);
+        let live = Arc::new(RecordingLive::default());
+        shared.set_live_sink(Some(live.clone() as Arc<dyn LiveSink>));
+        let client = CaptureClient::with_endpoint(shared, None, unique_endpoint("live-seq"));
+        let inner = client.inner.clone();
+
+        // 第一次 helper：seq 0,1
+        for seq in [0u64, 1] {
+            let frame = HelperMessage::Live(LiveFrame {
+                seq,
+                ..Default::default()
+            })
+            .encode()
+            .expect("编码 LiveFrame");
+            assert!(inner.dispatch(frame));
+        }
+        // helper 重启：seq 又从 0 开始
+        for seq in [0u64, 1, 2] {
+            let frame = HelperMessage::Live(LiveFrame {
+                seq,
+                ..Default::default()
+            })
+            .encode()
+            .expect("编码 LiveFrame");
+            assert!(inner.dispatch(frame));
+        }
+
+        let seqs: Vec<u64> = live.0.lock().iter().map(|frame| frame.seq).collect();
+        assert_eq!(seqs, vec![0, 1, 2, 3, 4], "对前端可见的 seq 必须单调递增");
     }
 
     #[test]
