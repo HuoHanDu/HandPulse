@@ -1,6 +1,6 @@
 [package]
 name = "handpulse-capture-helper"
-version = "0.9.25"
+version = "0.9.26"
 edition = "2024"
 description = "HandPulse 采集组件：Raw Input / 钩子 / 前台识别 / 聚合 + 命名管道（不链接 Tauri）"
 
