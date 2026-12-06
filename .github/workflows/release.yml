@@ -2,14 +2,23 @@ name: release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version without v, e.g. 0.9.25
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   release:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || contains(github.event.head_commit.message, '[release]')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,16 +35,28 @@ jobs:
         working-directory: app
         run: npm ci
 
-      # 先把版本号改成 tag 里的版本（例如 v0.9.9 -> 0.9.9）。
-      # 这样 tag、安装包、latest.json 三者不会对不上。
-      - name: Sync version from tag
+      # 手动触发时使用输入版本；tag 触发时使用 tag 名。
+      - name: Resolve version
+        id: version
         shell: pwsh
         run: |
-          $version = "${{ github.ref_name }}".TrimStart('v')
-          if ($version -notmatch '^\d+\.\d+\.\d+') {
-            throw "Tag must look like v1.2.3, got ${{ github.ref_name }}"
+          $version = "${{ github.event.inputs.version }}"
+          if (-not $version -and "${{ github.ref_type }}" -eq "tag") {
+            $version = "${{ github.ref_name }}".TrimStart('v')
           }
-          node scripts/sync-version.mjs $version
+          if (-not $version) {
+            $version = (Get-Content app/package.json -Raw | ConvertFrom-Json).version
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+') {
+            throw "Version must look like 0.9.25, got $version"
+          }
+          "value=$version" >> $env:GITHUB_OUTPUT
+
+      # 先把版本号改成目标版本，保证 tag、安装包、latest.json 对齐。
+      - name: Sync version
+        shell: pwsh
+        run: |
+          node scripts/sync-version.mjs ${{ steps.version.outputs.value }}
 
       - name: Build and publish draft release
         uses: tauri-apps/tauri-action@v1
@@ -46,8 +67,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: app
-          tagName: v__VERSION__
-          releaseName: 'HandPulse v__VERSION__'
+          tagName: v${{ steps.version.outputs.value }}
+          releaseName: HandPulse v${{ steps.version.outputs.value }}
           releaseBody: |
             手脉 HandPulse Windows 安装包。
 
