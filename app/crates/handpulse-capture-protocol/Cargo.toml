@@ -1,6 +1,6 @@
 [package]
 name = "handpulse-capture-protocol"
-version = "0.9.26"
+version = "0.9.27"
 edition = "2024"
 description = "HandPulse 采集组件命名管道协议：帧格式、消息与编解码（无 OS 依赖）"
 

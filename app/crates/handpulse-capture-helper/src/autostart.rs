@@ -117,8 +117,17 @@ fn xml_escape(value: &str) -> String {
 pub fn configure() -> Result<(), HelperError> {
     let exe = std::env::current_exe()
         .map_err(|e| HelperError::Internal(format!("无法定位采集组件路径：{e}")))?;
-    let user = current_user_name()?;
+    // UserId 优先用 SID：中文计算机名/用户名在 GBK 控制台输出里会被 UTF-8 解码破坏，
+    // 直接写用户名会得到非法 XML 值（schtasks 报 (10,31):UserId:）。
+    // Task Scheduler 的 XML 支持 SID，且 SID 是纯 ASCII，最稳。
+    let user = current_user_sid()
+        .map(Ok)
+        .unwrap_or_else(current_user_name)?;
     let xml = task_xml(&exe.to_string_lossy(), &user);
+    crate::diag::log(format!(
+        "configure-autostart exe={} user={user}",
+        exe.display()
+    ));
     let xml_path =
         std::env::temp_dir().join(format!("handpulse-capture-task-{}.xml", std::process::id()));
     write_utf16_file(&xml_path, &xml)
@@ -128,6 +137,7 @@ pub fn configure() -> Result<(), HelperError> {
     let _ = std::fs::remove_file(&xml_path);
     let out = out.map_err(|e| HelperError::Internal(format!("无法调用任务计划程序：{e}")))?;
     if !out.status.success() {
+        crate::diag::log(format!("task xml that failed:\n{xml}"));
         return Err(HelperError::Internal(format!(
             "注册计划任务失败：{}",
             output_message(&out)
@@ -231,10 +241,37 @@ fn current_user_sid() -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = decode_console(&output.stdout);
     // 输出形如："domain\\user","S-1-5-21-...-1001"
     let sid = text.split(',').nth(1)?.trim().trim_matches('"').to_string();
     sid.starts_with("S-1-").then_some(sid)
+}
+
+/// 把控制台程序的输出按系统 OEM 代码页解码（whoami / schtasks 都是 OEM 输出）。
+#[cfg(windows)]
+fn decode_console(bytes: &[u8]) -> String {
+    use windows::Win32::Globalization::{
+        CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar,
+    };
+    if bytes.is_empty() {
+        return String::new();
+    }
+    unsafe {
+        let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+        let len = MultiByteToWideChar(CP_OEMCP, flags, bytes, None);
+        if len <= 0 {
+            return String::from_utf8_lossy(bytes).to_string();
+        }
+        let mut buffer = vec![0u16; len as usize];
+        let written = MultiByteToWideChar(CP_OEMCP, flags, bytes, Some(&mut buffer));
+        let written = written.max(0) as usize;
+        String::from_utf16_lossy(&buffer[..written])
+    }
+}
+
+#[cfg(not(windows))]
+fn decode_console(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
 }
 
 #[cfg(windows)]
@@ -263,8 +300,8 @@ fn run_schtasks(args: &[String]) -> std::io::Result<std::process::Output> {
 
 #[cfg(windows)]
 fn output_message(out: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = decode_console(&out.stderr);
+    let stdout = decode_console(&out.stdout);
     let text = if stderr.trim().is_empty() {
         stdout
     } else {
@@ -291,7 +328,7 @@ fn current_user_name() -> Result<String, HelperError> {
             output_message(&out)
         )));
     }
-    let user = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let user = decode_console(&out.stdout).trim().to_string();
     if user.is_empty() {
         return Err(HelperError::Internal("当前用户名为空".into()));
     }
@@ -371,6 +408,22 @@ mod tests {
                 "HandPulse-Capture".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn task_xml_accepts_sid_user_id() {
+        // 中文计算机名场景：UserId 用 SID（纯 ASCII），避免 GBK/UTF-8 解码问题。
+        let sid = "S-1-5-21-1443674884-1244615347-3849628151-1001";
+        let xml = task_xml(r"C:\Tools\HandPulse\handpulse-capture-helper.exe", sid);
+        assert!(xml.contains(&format!("<UserId>{sid}</UserId>")));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+    }
+
+    #[test]
+    fn decode_console_handles_ascii() {
+        assert_eq!(decode_console(b"www\\14115\r\n").trim(), "www\\14115");
+        assert_eq!(decode_console(b""), "");
     }
 
     #[test]

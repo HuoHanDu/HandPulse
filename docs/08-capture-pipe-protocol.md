@@ -563,3 +563,17 @@ dispatch({ type: 'setDataVersion', value: gen });
   鼠标页移动图层 = 基础查询 `moveGrid` + 实时增量，从此和点击图层一样实时；
 - `PROTOCOL_VERSION` 1 → 2：主程序与 helper 必须同版本（安装包会同时替换，混用会在
   握手阶段报「协议版本不匹配」而不是出现脏数据）。
+
+### 17.14 中文计算机名/用户名导致开机自启失败
+
+现象：`开启开机自启失败：… (10,31):UserId:`，界面提示带乱码。
+
+原因：helper 原来的 `<UserId>` 直接写 `whoami` 的文本；`whoami` 走管道时按系统 OEM
+代码页（中文系统是 GBK）输出，helper 用 UTF-8 解码得到替换字符，写进任务 XML 的
+`UserID` 后任务计划程序拒绝解析。
+
+修复：
+- `UserId` 优先使用 **SID**（`S-1-5-21-...`，纯 ASCII），Task Scheduler XML 支持 SID；
+  回退时才用用户名；
+- `whoami` / `schtasks` 的控制台输出按 `CP_OEMCP` 解码，错误信息不再乱码；
+- 注册失败时把实际 XML 写进 `capture-helper.log`。
