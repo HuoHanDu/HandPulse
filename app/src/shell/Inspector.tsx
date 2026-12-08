@@ -310,12 +310,13 @@ export function Inspector() {
           </div>
           {capture?.error ? <p className="insp-p" style={{ padding: '8px 0 0' }}>{capture.error}</p> : null}
           {capture?.storageError ? <p className="insp-p" style={{ padding: '8px 0 0' }}>{capture.storageError}</p> : null}
-          {isTauri && capture && !capture.appElevated ? (
+          {isTauri && capture && (capture.error || !capture.running) ? (
             <div style={{ paddingTop: 8 }}>
               <p className="insp-p" style={{ padding: '0 0 6px' }}>
                 {capture.error
                   ? `采集组件未连接：${capture.error}`
                   : '采集组件未运行。启动它需要管理员权限；开启「开机自启」后登录时会自动启动，不用每次手动点。'}
+                {capture.appElevated ? ' 主程序当前以管理员身份运行，修复入口仍可用。' : ''}
               </p>
               <button
                 className="tbtn"

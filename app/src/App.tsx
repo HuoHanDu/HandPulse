@@ -7,6 +7,7 @@ import { getDataVersion, isTauri } from './ipc/client';
 import { clearPageDataCache } from './state/usePageData';
 import { Rail } from './shell/Rail';
 import { Transport } from './shell/Transport';
+import { CaptureStatusBanner } from './shell/CaptureStatusBanner';
 import { LiveTape } from './shell/LiveTape';
 import { Inspector } from './shell/Inspector';
 import { TitleBar } from './shell/TitleBar';
@@ -23,12 +24,14 @@ import { Modal } from './ui/Modal';
 import { Toast } from './ui/Toast';
 import { UpdateCenter } from './update/UpdateCenter';
 import { useForegroundEnabled } from './app/foregroundSetting';
+import { useCaptureStatus } from './state/useCaptureStatus';
 
 export default function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
   const route = useHashRoute();
   const pausedRef = useRef(state.paused);
   const foregroundEnabled = useForegroundEnabled();
+  const captureStatus = useCaptureStatus();
   pausedRef.current = state.paused;
 
   useEffect(() => {
@@ -42,11 +45,11 @@ export default function App() {
   }, [route]);
 
   useEffect(() => {
-    if (!isTauri) return;
+    if (!isTauri || !captureStatus.connected) return;
     invoke('set_foreground_enabled', { enabled: foregroundEnabled }).catch((err) => {
       dispatch({ type: 'toast', message: '前台应用设置失败：' + String(err) });
     });
-  }, [foregroundEnabled]);
+  }, [foregroundEnabled, captureStatus.connected]);
 
   useEffect(() => {
     let alive = true;
@@ -160,6 +163,7 @@ export default function App() {
         <Rail />
         <main className="main">
           <Transport />
+          <CaptureStatusBanner />
           {state.route === 'data' && <LiveTape />}
           <div className="view" id="view">
             <KeyboardPage active={state.route === 'keyboard'} />

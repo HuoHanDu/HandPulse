@@ -182,3 +182,32 @@ body[data-route="mouse"] .tape, body[data-route="stats"] .tape, body[data-route=
 .mask-title{font-size:22px;font-weight:600;letter-spacing:-.02em}
 .mask-note{font-size:15px;color:#a1a1a6}
 .mask-btn{height:40px;padding:0 18px;border-radius:999px;font-size:14px;background:#2997ff;border:0;color:#001320;font-weight:500}
+/* 采集组件断开时的全局提示条 */
+.live-dot.is-error{background:#f59e0b}
+.live-dot.is-error::after{background:rgba(245,158,11,.25)}
+.capture-banner{
+  flex:0 0 auto;display:flex;align-items:center;gap:12px;
+  padding:10px 20px;background:#171208;border-bottom:1px solid #3a2a0e;
+  color:#fcd34d;font-size:13px;min-width:0;
+}
+.capture-banner-icon{
+  flex:0 0 26px;width:26px;height:26px;border-radius:50%;display:grid;place-items:center;
+  background:#f59e0b;color:#191307;font-weight:800;font-size:15px;
+}
+.capture-banner-copy{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:1px}
+.capture-banner-copy b{font-size:13px;color:#fde68a}
+.capture-banner-copy span{font-size:12px;color:#b8a77d;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.capture-banner-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto}
+.capture-banner-primary,.capture-banner-secondary{
+  height:30px;padding:0 12px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;
+}
+.capture-banner-primary{border:1px solid #f59e0b;background:#f59e0b;color:#191307}
+.capture-banner-primary:hover{filter:brightness(1.06)}
+.capture-banner-primary:disabled{opacity:.55;cursor:default}
+.capture-banner-secondary{border:1px solid #4a3a1d;background:transparent;color:#e7d6a8}
+.capture-banner-secondary:hover{background:#221a0b;border-color:#6b542b}
+@media (max-width:900px){
+  .capture-banner{padding:10px 14px;align-items:flex-start;flex-wrap:wrap}
+  .capture-banner-copy span{white-space:normal}
+  .capture-banner-actions{margin-left:38px}
+}

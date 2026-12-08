@@ -3,6 +3,7 @@ import { RANGE_OPTS, TITLES, useApp } from '../app/store';
 import { getSummary } from '../ipc/client';
 import type { Summary } from '../ipc/types';
 import { useLiveOverlay } from '../state/useLiveOverlay';
+import { useCaptureStatus } from '../state/useCaptureStatus';
 import { useMonotonic } from '../state/useMonotonic';
 import { Segmented } from '../ui/Segmented';
 import { ShareCardModal } from '../share/ShareCardModal';
@@ -23,6 +24,17 @@ export function Transport() {
   }, [topRange, state.dataVersion]);
   const actionLabel = topRange === 'session' ? '本次动作' : topRange === '24h' ? '24H 动作' : topRange === 'week' ? '7 天动作' : topRange === 'month' ? '30 天动作' : '今日动作';
   const overlay = useLiveOverlay(summary);
+  const { disconnected, busy: captureBusy, ensure } = useCaptureStatus();
+  const statusText = state.paused ? '已暂停' : disconnected ? '采集未连接' : '运行中';
+  const onStatusClick = () => {
+    if (disconnected) {
+      void ensure()
+        .then(() => dispatch({ type: 'toast', message: '已请求启动采集组件；如弹出 UAC 请点“是”。' }))
+        .catch((err) => dispatch({ type: 'toast', message: '启动采集组件失败：' + String(err) }));
+      return;
+    }
+    dispatch({ type: 'togglePause' });
+  };
   const monotonicKey = `${topRange}|${state.empty}`;
   const totalActions = useMonotonic(
     (summary?.actions ?? 0) + overlay.keysTotal + overlay.clicksTotal,
@@ -47,11 +59,12 @@ export function Transport() {
           id="statusBtn"
           type="button"
           aria-pressed={state.paused}
-          title={state.paused ? '恢复记录' : '暂停记录'}
-          onClick={() => dispatch({ type: 'togglePause' })}
+          title={disconnected ? '采集组件未连接，点击启动' : state.paused ? '恢复记录' : '暂停记录'}
+          disabled={captureBusy}
+          onClick={onStatusClick}
         >
-          <span className={'live-dot' + (state.paused ? ' is-paused' : '')} id="statusDot" />
-          <span id="statusText">{state.paused ? '已暂停' : '运行中'}</span>
+          <span className={'live-dot' + (state.paused ? ' is-paused' : '') + (disconnected ? ' is-error' : '')} id="statusDot" />
+          <span id="statusText">{statusText}</span>
         </button>
         <span className="tp-date mono">{dateText}</span>
         {state.route === 'settings' || state.route === 'data' || state.route === 'gamepad' ? (
