@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { RANGE_OPTS, TITLES, useApp } from '../app/store';
-import { getSummary } from '../ipc/client';
+import { getSummary, isTauri } from '../ipc/client';
 import type { Summary } from '../ipc/types';
 import { useLiveOverlay } from '../state/useLiveOverlay';
 import { useCaptureStatus } from '../state/useCaptureStatus';
@@ -24,10 +24,56 @@ export function Transport() {
   }, [topRange, state.dataVersion]);
   const actionLabel = topRange === 'session' ? '本次动作' : topRange === '24h' ? '24H 动作' : topRange === 'week' ? '7 天动作' : topRange === 'month' ? '30 天动作' : '今日动作';
   const overlay = useLiveOverlay(summary);
-  const { disconnected, busy: captureBusy, ensure } = useCaptureStatus();
-  const statusText = state.paused ? '已暂停' : disconnected ? '采集未连接' : '运行中';
+  const {
+    disconnected,
+    connected,
+    modeStatus,
+    starting,
+    busy: captureBusy,
+    ensure
+  } = useCaptureStatus();
+  const effectiveMode = modeStatus?.effectiveMode ?? null;
+  // modeStatus 未加载时退回 stats 的连接判断；加载后以 helperConnected 为准。
+  const helperConnected = modeStatus ? modeStatus.helperConnected : connected;
+  const modeError = modeStatus?.error ?? null;
+  // 「采集异常」= helper 未连接且有错误；「正在启动」只在未连接时优先。
+  const captureFault = !helperConnected && Boolean(modeError);
+  // 文案优先级：已暂停 > 正在启动 > 采集异常 > 采集未连接 > 完整采集 > 普通采集
+  const statusText = state.paused
+    ? '已暂停'
+    : !isTauri
+      ? '运行中'
+      : starting && !helperConnected
+        ? '正在启动'
+        : captureFault
+          ? '采集异常'
+          : !helperConnected
+            ? '采集未连接'
+            : effectiveMode === 'full'
+              ? '完整采集'
+              : effectiveMode === 'standard'
+                ? '普通采集'
+                : '运行中';
+  const dotState = state.paused
+    ? ' is-paused'
+    : !isTauri
+      ? ''
+      : starting && !helperConnected
+        ? ' is-starting'
+        : (!helperConnected || disconnected)
+          ? ' is-error'
+          : effectiveMode === 'standard'
+            ? ' is-standard'
+            : '';
+  const statusTitle = state.paused
+    ? '恢复记录'
+    : !isTauri
+      ? '暂停记录'
+      : !helperConnected || disconnected
+        ? (captureFault ? '采集异常，点击尝试修复' : '采集组件未连接，点击启动')
+        : '暂停记录';
   const onStatusClick = () => {
-    if (disconnected) {
+    if (isTauri && (!helperConnected || disconnected)) {
       void ensure()
         .then(() => dispatch({ type: 'toast', message: '已请求启动采集组件；如弹出 UAC 请点“是”。' }))
         .catch((err) => dispatch({ type: 'toast', message: '启动采集组件失败：' + String(err) }));
@@ -59,11 +105,11 @@ export function Transport() {
           id="statusBtn"
           type="button"
           aria-pressed={state.paused}
-          title={disconnected ? '采集组件未连接，点击启动' : state.paused ? '恢复记录' : '暂停记录'}
+          title={statusTitle}
           disabled={captureBusy}
           onClick={onStatusClick}
         >
-          <span className={'live-dot' + (state.paused ? ' is-paused' : '') + (disconnected ? ' is-error' : '')} id="statusDot" />
+          <span className={'live-dot' + dotState} id="statusDot" />
           <span id="statusText">{statusText}</span>
         </button>
         <span className="tp-date mono">{dateText}</span>

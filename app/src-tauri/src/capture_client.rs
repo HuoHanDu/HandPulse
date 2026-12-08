@@ -42,6 +42,12 @@ const SHUTDOWN_FLUSH_WAIT: Duration = Duration::from_millis(1500);
 /// 桶去重窗口；按 `(ts, device)`，每次新连接清空。
 const DEDUPE_CAP: usize = 4096;
 
+/// 连接失败时的恢复回调：由 `capture_mode::LaunchPolicy` 实现。
+///
+/// 回调在客户端重连线程里执行（可能包含一次 UAC 或 `schtasks` 调用），
+/// 因此**不能**阻塞 UI / IPC 命令线程；策略内部自带节流。
+pub type LaunchHook = Arc<dyn Fn() + Send + Sync>;
+
 /// 主程序侧客户端；`CaptureHandle` 在 helper 模式下持有它。
 pub struct CaptureClient {
     inner: Arc<Inner>,
@@ -53,6 +59,8 @@ struct Inner {
     /// 数据桶出口；没有数据库时为 None，桶会被计数丢弃，但统计/实时帧仍可用。
     bucket_sink: Option<Arc<dyn BucketSink>>,
     endpoint: String,
+    /// 连接失败时按采集模式恢复（启动普通 helper / 触发任务 / 一次 UAC 注册）。
+    launch_hook: Option<LaunchHook>,
     /// 当前连接的写线程入口；断线时置空。
     outbox: Mutex<Option<Sender<Frame>>>,
     pending: Mutex<HashMap<u64, Sender<Result<(), String>>>>,
@@ -68,25 +76,52 @@ struct Inner {
 }
 
 impl CaptureClient {
+    /// 生产路径请用 [`Self::new_with_hook`]；这里保留无回调构造以便测试/工具复用。
+    #[allow(dead_code)]
     pub fn new(
         shared: Arc<Shared>,
         bucket_sink: Option<Arc<dyn BucketSink>>,
     ) -> Result<Self, String> {
+        Self::new_with_hook(shared, bucket_sink, None)
+    }
+
+    /// 带恢复回调的构造：生产路径用这个，测试/工具不传回调。
+    pub fn new_with_hook(
+        shared: Arc<Shared>,
+        bucket_sink: Option<Arc<dyn BucketSink>>,
+        launch_hook: Option<LaunchHook>,
+    ) -> Result<Self, String> {
         let endpoint = default_endpoint().map_err(|e| format!("计算采集组件管道名失败：{e}"))?;
-        Ok(Self::with_endpoint(shared, bucket_sink, endpoint))
+        Ok(Self::with_endpoint_and_hook(
+            shared,
+            bucket_sink,
+            endpoint,
+            launch_hook,
+        ))
     }
 
     /// 测试/多实例用：指定管道名。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_endpoint(
         shared: Arc<Shared>,
         bucket_sink: Option<Arc<dyn BucketSink>>,
         endpoint: String,
+    ) -> Self {
+        Self::with_endpoint_and_hook(shared, bucket_sink, endpoint, None)
+    }
+
+    pub fn with_endpoint_and_hook(
+        shared: Arc<Shared>,
+        bucket_sink: Option<Arc<dyn BucketSink>>,
+        endpoint: String,
+        launch_hook: Option<LaunchHook>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 shared,
                 bucket_sink,
                 endpoint,
+                launch_hook,
                 outbox: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
@@ -350,12 +385,6 @@ fn run(inner: Arc<Inner>) {
     let mut last_error_at = Instant::now()
         .checked_sub(Duration::from_secs(60))
         .unwrap_or_else(Instant::now);
-    // 断开时定期尝试触发计划任务（helper 未启动/崩溃的恢复）。
-    let mut last_launch = Instant::now()
-        .checked_sub(Duration::from_secs(10))
-        .unwrap_or_else(Instant::now);
-    // 任务是否存在；60 秒缓存，避免每轮都跑 schtasks。
-    let mut task_state: Option<(Instant, bool)> = None;
     // 首次连接失败时间：短暂重连（helper 重启）期间不要立刻把 UI 标成“不可用”。
     let mut failed_since: Option<Instant> = None;
 
@@ -408,20 +437,11 @@ fn run(inner: Arc<Inner>) {
                     }
                 }
 
-                let now = Instant::now();
-                let exists = match task_state {
-                    Some((at, value)) if now.duration_since(at) < Duration::from_secs(60) => value,
-                    _ => {
-                        let value = crate::autostart::capture_task_exists().unwrap_or(false);
-                        task_state = Some((now, value));
-                        value
-                    }
-                };
-                if exists && last_launch.elapsed() >= Duration::from_secs(5) {
-                    if let Err(err) = crate::autostart::run_capture_task() {
-                        crate::diag::log(format!("capture task trigger failed: {err}"));
-                    }
-                    last_launch = Instant::now();
+                // 按当前采集模式恢复（策略内部节流）：普通模式直接起普通 helper，
+                // 完整模式触发计划任务 / 必要时一次 UAC 注册按需任务。UAC 只在这里的
+                // 后台线程里出现，不阻塞 UI 与 IPC 命令。
+                if let Some(hook) = &inner.launch_hook {
+                    hook();
                 }
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(RECONNECT_MAX);

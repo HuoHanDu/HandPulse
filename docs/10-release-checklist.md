@@ -1,7 +1,8 @@
-# 发布检查清单（Phase 6 / 0.9.26）
+# 发布检查清单（Phase 6 / 0.9.29）
 
-> 配套 [docs/07 §12 验收标准](07-capture-helper-refactor-plan.md) 与
-> [docs/09 安全审计](09-capture-helper-security-audit.md)。发布前逐项勾选。
+> 配套 [docs/07 §12 验收标准](07-capture-helper-refactor-plan.md)、
+> [docs/09 安全审计](09-capture-helper-security-audit.md) 与
+> [docs/12 采集权限模式](12-capture-privilege-modes.md)。发布前逐项勾选。
 
 ## 1. 版本与构建
 
@@ -20,6 +21,10 @@
 - [ ] `release.yml` 走 `--config src-tauri/tauri.release.conf.json`（含 sidecar 与 NSIS 钩子）；
 - [ ] **Authenticode 未配置**：主程序/helper/安装包均未签名，SmartScreen 会提示；
       需要证书后再补 tauri-action 的签名参数。
+- [ ] **杀软误报（发布阻塞项）**：Kaspersky 21.22 的 PDM 会提示采集中级钩子的 helper
+      （开发期已命中 `app\target\debug\deps\handpulse_capture_helper*.exe`）。发布前必须：
+      ① 主程序 / helper / NSIS 安装包签名；② 通过 Kaspersky OpenTip 等渠道提交误报；
+      ③ 发布说明提示用户可能遇到行为防护提示。**不要**用"让用户加白安装目录"作为发布方案。
 
 ## 3. 手动回归（需要管理员账户 + 真实桌面）
 
@@ -61,15 +66,36 @@
 - [ ] release helper 日志无 `client verification failed`（正常连接）；
 - [ ] 用非主程序进程连管道被拒绝（可用测试工具验证）。
 
+### 3.1 0.9.29 采集权限模式回归（详细步骤见 docs/12 §8）
+
+- [ ] 全新安装首次启动：弹出采集模式选择窗口；未选择时已有普通采集数据（不弹 UAC）；
+- [ ] 选「普通采集」：不弹 UAC；普通窗口有数据；任务管理器（管理员窗口）内输入无数据，
+      且出现「当前为普通采集，管理员窗口无法接收输入」提示与「提升采集权限」按钮；
+- [ ] 选「完整采集」：一次 UAC；`capture-prefs.json` = `{"captureMode":"full","consentSchema":1}`；
+      管理员窗口内输入有数据；顶部显示「完整采集」；
+- [ ] 关闭再启动：不再弹窗；选「稍后决定」后重启：再次弹窗且本次为普通采集；
+- [ ] 完整采集 + 关闭自启：手动启动主程序不弹 UAC（通过按需任务启动管理员 helper）；
+- [ ] 完整采集 + 开启自启：登录后主程序与管理员 helper 静默启动，均不弹 UAC；
+- [ ] 普通 → 完整切换：旧普通 helper 先退出再启动管理员 helper，任务管理器里只有 1 个 helper；
+- [ ] 完整 → 普通（设置页）：管理员 helper 运行中时按规范复用并显示「完整采集」，重启后为普通采集；
+- [ ] 结束 helper 进程：主程序按当前模式恢复（普通模式直接重启 helper；完整模式触发任务）；
+- [ ] 配置损坏：写入非法 JSON 后启动 → 不弹 UAC、按普通采集运行并重新询问；
+- [ ] 设置页「采集」组可见：采集模式切换、开机自启开关、启动/修复采集组件按钮；
+- [ ] 0.9.28 数据回归：今日 / 24H / 7 天 / 30 天、分享卡、暂停/恢复、清空数据均正常；
+- [ ] `Get-Content "$env:APPDATA\com.handpulse.desktop\capture-prefs.json"` 内容合法；
+- [ ] 任务 XML：按需形态无 `LogonTrigger`、登录形态有；两者 `RunLevel=HighestAvailable`。
+
 ## 4. 回滚
 
-- 回滚点：`v0.9.25` tag + 其安装包；
-- 若新版异常：卸载新版 → 安装 0.9.25 → 数据目录不删除可继续用；
-- 协议已升到 **v2**：主程序与 helper 必须同版本，不要混用旧 helper。
+- 回滚点：`v0.9.28` tag + 其安装包（0.9.29 上一版）；
+- 若新版异常：卸载新版 → 安装 0.9.28 → 数据目录不删除可继续用；
+- 协议仍是 **v2**：主程序与 helper 必须同版本，不要混用旧 helper。
 
 ## 5. 已知限制（发布说明里写明）
 
-- MSI 不发布；安装时自动注册采集任务未做（首次开启自启一次 UAC）；
-- 需要管理员账户（标准用户无法提权 helper）；
+- MSI 不发布；安装时不注册采集任务（完整采集首次选择/首次注册任务各需一次 UAC）；
+- 需要管理员账户（标准用户无法提权 helper，只能用普通采集）；
+- 从 full 切到 standard 不会强行删除/改造已注册的管理员任务（改任务需要 UAC）；
+  若任务带登录触发器，登录后拉起的管理员 helper 会被复用（UI 显示完整采集）；
 - 多用户同机只保留最后一个开启自启的任务；
 - 安装包未签名。

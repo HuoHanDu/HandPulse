@@ -2,8 +2,10 @@ import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useApp } from '../app/store';
 import { useForegroundEnabled, writeForegroundEnabled } from '../app/foregroundSetting';
-import { getAutostartStatus, getSettings, isTauri, openDataDir, setAutostart, setSettings } from '../ipc/client';
+import { getAutostartStatus, getSettings, isTauri, openDataDir, setAutostart, setCaptureMode, setSettings } from '../ipc/client';
+import type { CaptureMode } from '../ipc/types';
 import { clearPageDataCache, usePageData } from '../state/usePageData';
+import { useCaptureStatus } from '../state/useCaptureStatus';
 import { Switch } from '../ui/Switch';
 import { requestUpdateCheck } from '../update/UpdateCenter';
 import {
@@ -25,6 +27,8 @@ export function SettingsPage({ active }: Props) {
   const [autostart, setAutostartState] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const foregroundEnabled = useForegroundEnabled();
+  const { modeStatus, busy: captureBusy, ensure: ensureCapture, refresh: refreshCaptureMode } = useCaptureStatus();
+  const [modeBusy, setModeBusy] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
 
   const importDatabase = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -67,9 +71,44 @@ export function SettingsPage({ active }: Props) {
       .then(v => {
         setAutostartState(v);
         toast(v ? '已开启开机自启：登录 Windows 后会在托盘静默运行。' : '已关闭开机自启。');
+        void refreshCaptureMode();
       })
       .catch(err => toast('开机自启设置失败：' + String(err)))
       .finally(() => setAutostartBusy(false));
+  };
+
+  // 状态显示以「实际生效模式」为准；偏好与实际的差异用 hint 解释（见下方）。
+  const captureModeValue: CaptureMode = modeStatus?.effectiveMode ?? modeStatus?.captureMode ?? 'standard';
+  const switchCaptureMode = (mode: CaptureMode) => {
+    if (!isTauri || modeBusy) return;
+    if (modeStatus?.captureMode === mode && modeStatus?.effectiveMode === mode) return;
+    setModeBusy(true);
+    setCaptureMode(mode)
+      .then((status) => {
+        // Rust 的启动/UAC 是异步的：命令先返回，失败原因会出现在 status.error 或后续轮询里。
+        if (mode === 'full' && status.captureMode !== 'full') {
+          toast('已取消管理员授权，保持普通采集。');
+        } else if (status.error) {
+          toast('已切换到' + (mode === 'full' ? '完整采集' : '普通采集') + '，但采集组件启动失败：' + status.error);
+        } else if (status.effectiveMode !== mode) {
+          toast(mode === 'standard'
+            ? '已保存为普通采集；管理员采集组件仍在运行，本次按完整采集工作，下次启动主程序生效。'
+            : '已保存为完整采集；采集组件尚未以管理员权限运行，如弹出 UAC 请允许。');
+        } else {
+          toast(mode === 'full'
+            ? '已切换到完整采集；如弹出 UAC 请点“是”，成功后将以管理员权限运行。'
+            : '已切换到普通采集：不会弹出 UAC，管理员窗口中的输入无法记录。');
+        }
+        void refreshCaptureMode();
+      })
+      .catch((err) => toast('切换采集模式失败：' + String(err)))
+      .finally(() => setModeBusy(false));
+  };
+
+  const repairCapture = () => {
+    void ensureCapture()
+      .then(() => toast('已请求启动采集组件；如弹出 UAC 请点“是”。'))
+      .catch((err) => toast('启动采集组件失败：' + String(err)));
   };
 
   const chooseCloseBehavior = (behavior: CloseBehavior) => {
@@ -120,6 +159,37 @@ export function SettingsPage({ active }: Props) {
         <div className="prefs">
           <div className="pref-group">
             <div className="pref-head">采集</div>
+            <div className="pref-row">
+              <div className="pref-label">
+                <div className="pref-name">采集模式</div>
+                <div className="pref-hint">
+                  完整采集需要管理员权限，可采集管理员窗口与全屏游戏，首次切换需要一次 UAC；普通采集不弹 UAC，管理员窗口中的输入无法记录。
+                </div>
+                {modeStatus && modeStatus.captureMode && modeStatus.captureMode !== modeStatus.effectiveMode ? (
+                  <div className="pref-hint">
+                    {modeStatus.effectiveMode === 'full'
+                      ? '管理员采集组件正在运行，当前按完整采集工作；下次启动主程序生效。'
+                      : '已选择完整采集，但采集组件尚未以管理员权限运行；如弹出 UAC 请允许（可点下方「启动/修复采集组件」重试）。'}
+                  </div>
+                ) : null}
+              </div>
+              <div className="pref-ctl">
+                <div className="seg" id="captureModeSeg" role="group" aria-label="采集模式">
+                  <button
+                    type="button"
+                    aria-pressed={captureModeValue === 'standard'}
+                    disabled={!isTauri || modeBusy || captureBusy}
+                    onClick={() => switchCaptureMode('standard')}
+                  >普通采集</button>
+                  <button
+                    type="button"
+                    aria-pressed={captureModeValue === 'full'}
+                    disabled={!isTauri || modeBusy || captureBusy}
+                    onClick={() => switchCaptureMode('full')}
+                  >完整采集</button>
+                </div>
+              </div>
+            </div>
             <div className="pref-row">
               <div className="pref-label">
                 <div className="pref-name">采集总开关</div>
@@ -200,10 +270,25 @@ export function SettingsPage({ active }: Props) {
             <div className="pref-row">
               <div className="pref-label">
                 <div className="pref-name">开机自启</div>
-                <div className="pref-hint">登录 Windows 后自动启动并在托盘静默运行；首次开启会请求一次管理员权限，用于注册采集组件的登录任务。</div>
+                <div className="pref-hint">登录后自动启动主程序；完整采集时同时按需启动管理员采集组件，首次开启可能需要一次 UAC。</div>
               </div>
               <div className="pref-ctl">
                 <Switch id="swAuto" label="开机自启" checked={autostart} disabled={!isTauri || autostartBusy} onChange={toggleAutostart} />
+              </div>
+            </div>
+            <div className="pref-row">
+              <div className="pref-label">
+                <div className="pref-name">启动/修复采集组件</div>
+                <div className="pref-hint">采集组件未连接时点此重新启动；启动方式跟随上面的采集模式（完整采集可能需要一次 UAC）。</div>
+              </div>
+              <div className="pref-ctl">
+                <button
+                  className="tbtn"
+                  id="ensureCapture"
+                  type="button"
+                  disabled={!isTauri || captureBusy}
+                  onClick={repairCapture}
+                >{captureBusy ? '正在启动…' : '启动/修复采集组件'}</button>
               </div>
             </div>
           </div>

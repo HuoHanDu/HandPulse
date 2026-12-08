@@ -8,6 +8,7 @@ import { clearPageDataCache } from './state/usePageData';
 import { Rail } from './shell/Rail';
 import { Transport } from './shell/Transport';
 import { CaptureStatusBanner } from './shell/CaptureStatusBanner';
+import { CaptureModeDialog } from './shell/CaptureModeDialog';
 import { LiveTape } from './shell/LiveTape';
 import { Inspector } from './shell/Inspector';
 import { TitleBar } from './shell/TitleBar';
@@ -178,6 +179,11 @@ export default function App() {
         <Inspector />
       </div>
       <Modal />
+      <CaptureModeDialog
+        modeStatus={captureStatus.modeStatus}
+        busy={captureStatus.busy}
+        applyMode={captureStatus.applyMode}
+      />
       <UpdateCenter />
       <Toast />
     </AppContext.Provider>

@@ -6,11 +6,17 @@
 //! handpulse-capture-helper [--helper] [--simulate]
 //!                          [--pipe <name>] [--client-timeout <secs>] [--hello-timeout <secs>]
 //! handpulse-capture-helper --echo-test [--duration <secs>] [--quiet] [--pipe <name>]
-//! handpulse-capture-helper --configure-autostart | --remove-autostart
+//! handpulse-capture-helper --register-capture-task | --configure-autostart | --remove-autostart
 //! ```
 //!
-//! helper 带 `requireAdministrator` 清单：普通模式需要管理员权限；两个 autostart 模式
-//! 会弹一次 UAC 注册/删除 `HandPulse-Capture` 计划任务（主程序自己始终 asInvoker）。
+//! helper 是 asInvoker 清单：**是否以管理员权限采集由启动方式决定**（docs/12 §2）。
+//! - 普通 `CreateProcess` 启动 → 普通权限采集（不弹 UAC）；
+//! - 计划任务 `HandPulse-Capture`（`RunLevel=HighestAvailable`）启动 → 管理员采集。
+//!
+//! 三个任务模式都由 helper 自己在管理员权限下完成，所以各弹一次 UAC（主程序全程 asInvoker）：
+//! - `--register-capture-task`：注册**按需任务**（无 LogonTrigger）并触发一次；
+//! - `--configure-autostart`：注册**登录任务**（LogonTrigger）并触发；
+//! - `--remove-autostart`：删除任务。
 
 // 计划任务 / runas 启动时不要弹 cmd 窗口；从命令行启动时 diag::attach_console 会把输出接回来。
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -45,9 +51,23 @@ fn main() -> ExitCode {
 fn run() -> Result<ExitCode, String> {
     let config = parse_args(std::env::args().skip(1))?;
     match config.mode {
+        Mode::RegisterCaptureTask => {
+            // 按需任务：完整采集但不开机自启；主程序启动时用 schtasks /Run 触发。
+            diag::log("register-capture-task begin");
+            autostart::register_task(false).map_err(|e| {
+                diag::log(format!("register-capture-task failed: {e}"));
+                e.to_string()
+            })?;
+            say!(
+                "[handpulse-capture] 已注册计划任务 {}（按需启动，以管理员权限采集）",
+                autostart::CAPTURE_TASK
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Mode::ConfigureAutostart => {
+            // 登录任务：完整采集 + 开机自启（带 LogonTrigger）。
             diag::log("configure-autostart begin");
-            autostart::configure().map_err(|e| {
+            autostart::register_task(true).map_err(|e| {
                 diag::log(format!("configure-autostart failed: {e}"));
                 e.to_string()
             })?;
@@ -172,10 +192,12 @@ fn exit_code_for(err: &HelperError) -> u8 {
 enum Mode {
     Helper,
     Echo,
+    RegisterCaptureTask,
     ConfigureAutostart,
     RemoveAutostart,
 }
 
+#[derive(Debug)]
 struct Config {
     mode: Mode,
     pipe: Option<String>,
@@ -207,8 +229,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Config, String> {
         match arg.as_str() {
             "--helper" => config.mode = Mode::Helper,
             "--echo-test" => config.mode = Mode::Echo,
-            "--configure-autostart" => config.mode = Mode::ConfigureAutostart,
-            "--remove-autostart" => config.mode = Mode::RemoveAutostart,
+            autostart::REGISTER_ARG => config.mode = Mode::RegisterCaptureTask,
+            autostart::AUTOSTART_ARG => config.mode = Mode::ConfigureAutostart,
+            autostart::REMOVE_ARG => config.mode = Mode::RemoveAutostart,
             "--simulate" => config.simulate = true,
             "--quiet" => config.quiet = true,
             "--pipe" => config.pipe = Some(next_value(&mut args, "--pipe")?),
@@ -248,14 +271,16 @@ fn print_help() {
            handpulse-capture-helper [--helper] [--simulate] [--pipe <name>] \\\n\
                                     [--client-timeout <secs>] [--hello-timeout <secs>]\n\
            handpulse-capture-helper --echo-test [--duration <secs>] [--quiet] [--pipe <name>]\n\
-           handpulse-capture-helper --configure-autostart | --remove-autostart\n\
+           handpulse-capture-helper --register-capture-task | --configure-autostart | --remove-autostart\n\
          \n\
          说明：\n\
            --helper          采集组件模式（默认），等主程序通过命名管道连接\n\
+                             （权限由启动方式决定：普通启动=普通采集，计划任务启动=管理员采集）\n\
            --simulate        用脚本事件代替真实键鼠（测试/演示）\n\
            --echo-test       作为测试客户端连接 helper，打印帧统计\n\
-           --configure-autostart  注册 HandPulse-Capture 计划任务（一次 UAC）\n\
-           --remove-autostart     删除计划任务（一次 UAC）\n\
+           --register-capture-task  注册 HandPulse-Capture 按需任务（无登录触发，一次 UAC）\n\
+           --configure-autostart    注册 HandPulse-Capture 登录任务（登录后静默启动，一次 UAC）\n\
+           --remove-autostart       删除计划任务（一次 UAC）\n\
            --pipe            覆盖管道名（默认 handpulse-capture-v1-<会话 id>）",
         env!("CARGO_PKG_VERSION")
     );
@@ -282,4 +307,94 @@ fn acquire_single_instance() -> bool {
 #[cfg(not(windows))]
 fn acquire_single_instance() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Config, String> {
+        parse_args(args.iter().map(|arg| (*arg).to_string()))
+    }
+
+    #[test]
+    fn defaults_to_helper_mode() {
+        let config = parse(&[]).expect("默认参数应当可解析");
+        assert_eq!(config.mode, Mode::Helper);
+        assert_eq!(config.pipe, None);
+        assert_eq!(config.client_timeout, Duration::from_secs(30));
+        assert_eq!(config.hello_timeout, Duration::from_secs(3));
+        assert!(!config.simulate);
+        assert!(!config.quiet);
+    }
+
+    #[test]
+    fn parses_register_capture_task() {
+        // 主程序按这个字符串调用（docs/12 §4）：注册按需任务，不带登录触发。
+        assert_eq!(
+            parse(&["--register-capture-task"])
+                .expect("应当可解析")
+                .mode,
+            Mode::RegisterCaptureTask
+        );
+        assert_eq!(autostart::REGISTER_ARG, "--register-capture-task");
+    }
+
+    #[test]
+    fn parses_autostart_and_remove_modes() {
+        assert_eq!(
+            parse(&["--configure-autostart"]).expect("应当可解析").mode,
+            Mode::ConfigureAutostart
+        );
+        assert_eq!(
+            parse(&["--remove-autostart"]).expect("应当可解析").mode,
+            Mode::RemoveAutostart
+        );
+        assert_eq!(autostart::AUTOSTART_ARG, "--configure-autostart");
+        assert_eq!(autostart::REMOVE_ARG, "--remove-autostart");
+    }
+
+    #[test]
+    fn parses_helper_and_echo_modes() {
+        assert_eq!(parse(&["--helper"]).expect("应当可解析").mode, Mode::Helper);
+        assert_eq!(
+            parse(&["--echo-test"]).expect("应当可解析").mode,
+            Mode::Echo
+        );
+    }
+
+    #[test]
+    fn parses_helper_options() {
+        let config = parse(&[
+            "--helper",
+            "--simulate",
+            "--quiet",
+            "--pipe",
+            r"\\.\pipe\handpulse-test",
+            "--client-timeout",
+            "12",
+            "--hello-timeout",
+            "4",
+            "--duration",
+            "7",
+        ])
+        .expect("应当可解析");
+        assert_eq!(config.mode, Mode::Helper);
+        assert_eq!(config.pipe.as_deref(), Some(r"\\.\pipe\handpulse-test"));
+        assert_eq!(config.client_timeout, Duration::from_secs(12));
+        assert_eq!(config.hello_timeout, Duration::from_secs(4));
+        assert_eq!(config.echo_duration, Duration::from_secs(7));
+        assert!(config.simulate);
+        assert!(config.quiet);
+    }
+
+    #[test]
+    fn rejects_unknown_arg_and_missing_value() {
+        let err = parse(&["--not-a-flag"]).expect_err("未知参数应当报错");
+        assert!(err.contains("--not-a-flag"), "实际：{err}");
+        let err = parse(&["--pipe"]).expect_err("缺少取值应当报错");
+        assert!(err.contains("--pipe"), "实际：{err}");
+        let err = parse(&["--client-timeout", "abc"]).expect_err("非法秒数应当报错");
+        assert!(err.contains("abc"), "实际：{err}");
+    }
 }

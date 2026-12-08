@@ -1,6 +1,8 @@
 mod autostart;
 mod capture;
 mod capture_client;
+mod capture_mode;
+mod capture_prefs;
 mod commands;
 mod diag;
 mod single_instance;
@@ -24,9 +26,16 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
             diag::init();
-            let (db, init_error) = match app.path().app_data_dir() {
-                Ok(dir) => {
-                    commands::window::apply_staged_import(&dir);
+            let data_dir = match app.path().app_data_dir() {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    eprintln!("[handpulse] 无法获取数据目录: {err}");
+                    None
+                }
+            };
+            let (db, init_error) = match data_dir.as_deref() {
+                Some(dir) => {
+                    commands::window::apply_staged_import(dir);
                     match Db::open(dir.join("data.db")) {
                         Ok(db) => (Some(Arc::new(db)), None),
                         Err(err) => {
@@ -35,9 +44,10 @@ pub fn run() {
                         }
                     }
                 }
-                Err(err) => (None, Some(format!("无法获取数据目录：{err}"))),
+                None => (None, Some("无法获取数据目录".to_string())),
             };
-            app.manage(CaptureHandle::new(db, init_error));
+            // capture-prefs.json 与 data.db 同目录（%APPDATA%\com.handpulse.desktop）。
+            app.manage(CaptureHandle::new(db, init_error, data_dir));
             app.state::<CaptureHandle>().start();
             if let Some(window) = app.get_webview_window("main") {
                 match tauri::image::Image::from_bytes(include_bytes!("../icons/128x128@2x.png")) {
@@ -96,6 +106,11 @@ pub fn run() {
             commands::capture::reset_session,
             commands::capture::prepare_update,
             commands::capture::ensure_capture,
+            commands::capture_mode::get_capture_mode_status,
+            commands::capture_mode::get_capture_prefs,
+            commands::capture_mode::set_capture_prefs,
+            commands::capture_mode::set_capture_mode,
+            commands::capture_mode::elevate_capture,
             commands::history::get_summary,
             commands::history::get_key_stats,
             commands::history::get_app_stats,

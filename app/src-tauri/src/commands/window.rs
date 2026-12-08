@@ -45,45 +45,13 @@ pub fn is_elevated() -> bool {
     crate::capture::windows_raw::elevation_status().1
 }
 
-/// 修复采集权限：helper 模式下启动采集组件（不注册自启）；调试本地模式仍整程序提权重启。
+/// 修复采集：按当前采集模式启动/唤醒 helper（普通模式不弹 UAC，完整模式走任务/一次 UAC）。
+///
+/// 0.9.29 起主程序不再需要整程序提权重启：采集权限只由 helper 的启动方式决定，
+/// 这里统一交给 `CaptureHandle::ensure_capture`（保留命令名兼容旧前端）。
 #[tauri::command]
 pub fn relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        use windows::core::HSTRING;
-
-        // Phase 4：采集在 helper 进程里，主程序不需要提权。
-        // 这里只“启动采集组件”，不注册开机自启（自启由设置页开关负责）。
-        if app.state::<CaptureHandle>().is_helper_mode() {
-            return app.state::<CaptureHandle>().ensure_capture();
-        }
-
-        let exe = std::env::current_exe().map_err(|e| format!("无法定位程序路径：{e}"))?;
-        // 新进程启动前先放掉单实例互斥量，否则提权后的新进程会立即退出。
-        crate::single_instance::release();
-        let operation = HSTRING::from("runas");
-        let file = HSTRING::from(exe.to_string_lossy().as_ref());
-        let result = unsafe { ShellExecuteW(None, &operation, &file, None, None, SW_SHOWNORMAL) };
-        // ShellExecuteW 返回值 <= 32 表示失败；UAC 取消通常是 5 (ERROR_ACCESS_DENIED)。
-        if result.0 as isize <= 32 {
-            // UAC 被取消时恢复旧实例的锁，应用继续运行。
-            let _ = crate::single_instance::acquire();
-            return Err(format!(
-                "请求管理员权限失败（错误码 {}）",
-                result.0 as isize
-            ));
-        }
-        app.state::<CaptureHandle>().shutdown();
-        app.exit(0);
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = app;
-        Err("仅 Windows 支持以管理员身份重启".into())
-    }
+    app.state::<CaptureHandle>().ensure_capture()
 }
 
 /// 托盘隐藏/显示。Tauri 的 window.hide() 在当前无边框窗口上不总是生效，
@@ -273,8 +241,9 @@ pub async fn save_share_png(file_name: String, bytes: Vec<u8>) -> Result<Option<
 pub fn get_autostart_status() -> Result<bool, String> {
     #[cfg(windows)]
     {
-        // 开关状态 = 主程序登录启动项 + 采集组件计划任务都存在。
-        Ok(crate::autostart::hkcu_run_present()? && crate::autostart::capture_task_exists()?)
+        // 开关状态 = 主程序登录启动项（HKCU Run）。采集组件的登录任务只是实现细节：
+        // 完整采集时由 set_autostart 负责把任务在「按需 / 登录」两种形态间切换。
+        crate::autostart::hkcu_run_present()
     }
     #[cfg(not(windows))]
     {
@@ -282,37 +251,52 @@ pub fn get_autostart_status() -> Result<bool, String> {
     }
 }
 
+/// 开机自启：只控制「登录时是否自动启动」，**不改变** captureMode。
+///
+/// - 开启：写 HKCU Run；完整采集模式下还需要任务带 LogonTrigger（没有就一次 UAC 重新注册）；
+/// - 关闭：删 HKCU Run；若任务带 LogonTrigger，则一次 UAC 改回按需任务（保留按需能力）；
+/// - 普通采集模式不注册任何最高权限任务，也不弹 UAC。
 #[tauri::command]
-pub fn set_autostart(enabled: bool) -> Result<bool, String> {
-    #[cfg(not(windows))]
-    {
-        let _ = enabled;
-        return Err("仅 Windows 支持开机自启".into());
-    }
+pub async fn set_autostart(enabled: bool, app: tauri::AppHandle) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || set_autostart_blocking(app, enabled))
+        .await
+        .map_err(|e| format!("开机自启设置失败：{e}"))?
+}
 
-    #[cfg(windows)]
-    {
-        let exe =
-            std::env::current_exe().map_err(|e| format!("无法定位 HandPulse 程序路径：{e}"))?;
-        if enabled {
-            // 1) 主程序登录启动项（普通权限）
-            crate::autostart::set_hkcu_run(&exe)?;
-            // 2) 采集组件计划任务（首次需要一次 UAC，由 helper 自己注册）
-            if !crate::autostart::capture_task_exists()? {
-                let helper = crate::autostart::helper_exe(&exe)?;
-                crate::autostart::run_elevated_and_wait(&helper, "--configure-autostart")?;
-            }
+#[cfg(windows)]
+fn set_autostart_blocking(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    use crate::capture_prefs::CaptureMode;
+
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位 HandPulse 程序路径：{e}"))?;
+    let mode = app.state::<CaptureHandle>().resolved_mode();
+    if enabled {
+        // 1) 主程序登录启动项（普通权限）
+        crate::autostart::set_hkcu_run(&exe)?;
+        // 2) 完整采集才需要采集组件的登录任务；logon 状态已一致时不弹 UAC。
+        if mode == CaptureMode::Full {
+            let helper = crate::autostart::helper_exe(&exe)?;
+            crate::autostart::ensure_task_logon(&helper, true)?;
+            crate::capture_mode::invalidate_task_cache();
             // 3) 立即拉一次采集组件；失败不影响开关，客户端会自动重试。
             let _ = crate::autostart::run_capture_task();
-            Ok(crate::autostart::capture_task_exists()?)
-        } else {
-            // 先删主程序启动项，再让 helper（管理员）删任务。
-            crate::autostart::remove_hkcu_run()?;
-            if crate::autostart::capture_task_exists()? {
-                let helper = crate::autostart::helper_exe(&exe)?;
-                crate::autostart::run_elevated_and_wait(&helper, "--remove-autostart")?;
-            }
-            Ok(false)
         }
+        Ok(crate::autostart::hkcu_run_present()?)
+    } else {
+        // 先删主程序启动项，再处理任务形态。
+        crate::autostart::remove_hkcu_run()?;
+        let task_registered = crate::autostart::capture_task_exists().unwrap_or(false);
+        if task_registered && crate::autostart::capture_task_logon_enabled().unwrap_or(false) {
+            // 保留按需任务（完整采集仍可用），只去掉登录触发。
+            let helper = crate::autostart::helper_exe(&exe)?;
+            crate::autostart::ensure_task_logon(&helper, false)
+                .map_err(|e| format!("已关闭主程序自启，但采集组件登录任务未能改回按需：{e}"))?;
+            crate::capture_mode::invalidate_task_cache();
+        }
+        Ok(false)
     }
+}
+
+#[cfg(not(windows))]
+fn set_autostart_blocking(_app: tauri::AppHandle, _enabled: bool) -> Result<bool, String> {
+    Err("仅 Windows 支持开机自启".into())
 }
