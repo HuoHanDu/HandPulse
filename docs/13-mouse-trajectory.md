@@ -219,11 +219,11 @@ interface TrajectoryView {
 
 ### 8.3 自动测试
 
-`cargo test --workspace`：**167 passed / 0 failed**
+`cargo test --workspace`：**170 passed / 0 failed**
 
-- core 34：`grid_line` 4 项、`trace_should_sample`/`TraceChunk` 5 项，其余原有；
+- core 36：`grid_line` 4 项、`trace_should_sample`/`TraceChunk` 5 项、开启/默认关闭时 aggregator 采样入缓冲 2 项，其余原有；
 - protocol 13：新增 `Trace` / `SetTraceEnabled` 往返；
-- helper 15 + e2e 6 + ipc 6 + 其它；
+- helper 15 + e2e 7（新增开启轨迹后收到 Trace 帧）+ ipc 6 + 其它；
 - src-tauri 81：schema v1→v2 迁移/补表、trace 编解码/范围/跨 chunk/降采样/retention/clear/开关、
   writer 清空含轨迹、client Trace 转发到 sink；
 - `cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo fmt --all` 干净；
@@ -236,3 +236,5 @@ interface TrajectoryView {
 3. 关闭开关 → 不再新增点；「清除轨迹数据」→ 只清轨迹、其它统计不变；
 4. 0.9.29 库升级后旧数据/分享卡正常，schema 显示 v2；
 5. 普通 / 完整采集两种模式下各验证一次。
+
+

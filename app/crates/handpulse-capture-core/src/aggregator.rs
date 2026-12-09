@@ -1781,4 +1781,42 @@ mod tests {
         let line = grid_line((0, 9), (31, 9));
         assert_eq!(line.len(), 32);
     }
+
+    /// 开启轨迹后，移动事件必须把光标位置写进 Shared 缓冲（session 线程据此发 Trace）。
+    #[cfg(windows)]
+    #[test]
+    fn trace_sampling_buffers_points_when_enabled() {
+        if crate::windows_raw::cursor_pos().is_none() {
+            return; // 无交互桌面环境（部分 CI）跳过，不把环境问题当失败
+        }
+        let shared = Shared::new(60);
+        shared.trace_enabled.store(true, Ordering::Relaxed);
+        let (mut agg, _km) = new_agg();
+        agg.trace_shared = Some(shared.clone());
+        agg.trace_enabled = true;
+        agg.handle(RawEvent::Move {
+            dx: 12,
+            dy: 8,
+            at: Instant::now(),
+        });
+        let buf = shared.trace_buf.lock();
+        assert_eq!(buf.len(), 1, "开启轨迹后一次移动事件应采样一个点");
+        assert!(buf[0].ts > 0);
+    }
+
+    /// 默认关闭时不能采点（隐私默认值）。
+    #[cfg(windows)]
+    #[test]
+    fn trace_sampling_is_off_by_default() {
+        let shared = Shared::new(60);
+        let (mut agg, _km) = new_agg();
+        agg.trace_shared = Some(shared.clone());
+        agg.trace_enabled = false;
+        agg.handle(RawEvent::Move {
+            dx: 12,
+            dy: 8,
+            at: Instant::now(),
+        });
+        assert!(shared.trace_buf.lock().is_empty());
+    }
 }

@@ -10,8 +10,8 @@ use handpulse_capture_helper::sim::demo_script;
 use handpulse_capture_helper::{HelperError, HelperOptions, ShutdownReason, run_helper};
 use handpulse_capture_ipc::{FrameReader, FrameWriter, IpcError, PipeServer, connect};
 use handpulse_capture_protocol::{
-    ClientHello, ClientMessage, HelperMessage, PROTOCOL_VERSION, ResetSession, Shutdown,
-    error_codes,
+    ClientHello, ClientMessage, HelperMessage, PROTOCOL_VERSION, ResetSession, SetTraceEnabled,
+    Shutdown, error_codes,
 };
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
@@ -338,6 +338,64 @@ fn reconnect_after_client_disconnect() {
         .join()
         .expect("helper 线程")
         .expect("第二轮 helper 应当正常退出");
+    assert_eq!(outcome.reason, ShutdownReason::Requested);
+}
+
+#[test]
+fn trace_enable_acks_and_streams_points() {
+    let name = unique_name("trace");
+    let options = simulated_options(&name);
+    let helper = std::thread::spawn(move || run_helper(&options));
+
+    let mut client = TestClient::connect(&name);
+    client.handshake();
+    // 无交互桌面（部分 CI）拿不到光标位置，跳过而不是误报失败。
+    if handpulse_capture_core::windows_raw::cursor_pos().is_none() {
+        drop(client);
+        let _ = helper.join();
+        return;
+    }
+
+    client.send(ClientMessage::SetTraceEnabled(SetTraceEnabled {
+        request_id: 77,
+        enabled: true,
+    }));
+
+    let mut acked = false;
+    let mut trace_points = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !(acked && trace_points > 0) {
+        match client.read(Duration::from_millis(500)) {
+            Ok(HelperMessage::Ack(ack)) if ack.request_id == 77 => {
+                assert!(ack.ok, "SetTraceEnabled 应当成功");
+                acked = true;
+            }
+            Ok(HelperMessage::Trace(chunk)) => trace_points += chunk.points.len(),
+            Ok(_) => {}
+            Err(IpcError::ReadTimeout) => {}
+            Err(err) => panic!("读取失败：{err}"),
+        }
+    }
+    assert!(acked, "SetTraceEnabled 应当 Ack");
+    assert!(
+        trace_points > 0,
+        "开启轨迹后 simulate 的移动事件应当产生 Trace 帧"
+    );
+
+    // 收尾：请求关闭，避免 helper 等心跳超时。
+    client.send(ClientMessage::Shutdown(Shutdown { request_id: 78 }));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match client.read(Duration::from_millis(300)) {
+            Ok(HelperMessage::Ack(ack)) if ack.request_id == 78 => break,
+            Ok(_) | Err(IpcError::ReadTimeout) => {}
+            Err(_) => break,
+        }
+    }
+    let outcome = helper
+        .join()
+        .expect("helper 线程")
+        .expect("helper 应当正常退出");
     assert_eq!(outcome.reason, ShutdownReason::Requested);
 }
 
