@@ -1,0 +1,140 @@
+//! 鼠标轨迹（0.9.30 POC）。
+//!
+//! 只在用户显式开启「记录鼠标轨迹」后启用：
+//! - 采集线程按时间/距离抽稀采样光标屏幕坐标（虚拟桌面坐标）；
+//! - 通过命名管道以 [`TraceChunk`] 发给主程序，由主程序写本地 SQLite；
+//! - helper 自己不写文件/数据库，保持 docs/09 的安全约束。
+//!
+//! 默认关闭；关闭后不再采点，已有数据由主程序按保留期清理。
+
+use serde::{Deserialize, Serialize};
+
+/// 抽稀：两次采样最小间隔（毫秒）。
+pub const TRACE_MIN_INTERVAL_MS: i64 = 8;
+/// 抽稀：两次采样最小光标位移（像素）。
+pub const TRACE_MIN_DISTANCE_PX: f64 = 4.0;
+/// helper 侧缓冲上限：未连接/来不及发送时最多缓存这么多点，超出丢最旧。
+pub const TRACE_BUFFER_CAP: usize = 4096;
+
+/// 单个轨迹点：epoch 毫秒 + 虚拟桌面屏幕坐标（可为负）。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TracePoint {
+    pub ts: i64,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// 一段轨迹（约 0.5 秒）。`start_ts` 同时作为落库主键与范围索引。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceChunk {
+    pub start_ts: i64,
+    pub points: Vec<TracePoint>,
+}
+
+impl TraceChunk {
+    /// 用一组按时间升序的点构造；空点返回 None。
+    pub fn from_points(points: Vec<TracePoint>) -> Option<Self> {
+        let start_ts = points.first()?.ts;
+        Some(Self { start_ts, points })
+    }
+
+    pub fn end_ts(&self) -> i64 {
+        self.points.last().map(|p| p.ts).unwrap_or(self.start_ts)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+}
+
+/// 轨迹出口：helper 用管道实现；主程序收到后交给 Writer。
+pub trait TraceSink: Send + Sync {
+    fn send(&self, chunk: TraceChunk) -> bool;
+}
+
+/// 纯函数：是否需要记录一个新的轨迹点。
+///
+/// 规则：第一次采样总是记录；之后间隔 ≥ [`TRACE_MIN_INTERVAL_MS`] 或位移
+/// ≥ [`TRACE_MIN_DISTANCE_PX`] 才记录，避免 1kHz 鼠标把库撑爆。
+pub fn trace_should_sample(
+    last_ts: Option<i64>,
+    last_pos: Option<(i32, i32)>,
+    now_ts: i64,
+    pos: (i32, i32),
+) -> bool {
+    let (Some(last_ts), Some((last_x, last_y))) = (last_ts, last_pos) else {
+        return true;
+    };
+    if now_ts.saturating_sub(last_ts) >= TRACE_MIN_INTERVAL_MS {
+        return true;
+    }
+    let dx = (pos.0 - last_x) as f64;
+    let dy = (pos.1 - last_y) as f64;
+    dx * dx + dy * dy >= TRACE_MIN_DISTANCE_PX * TRACE_MIN_DISTANCE_PX
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(ts: i64, x: i32, y: i32) -> TracePoint {
+        TracePoint { ts, x, y }
+    }
+
+    #[test]
+    fn chunk_uses_first_point_as_start() {
+        let chunk = TraceChunk::from_points(vec![p(100, 1, 2), p(108, 5, 6)]).expect("非空");
+        assert_eq!(chunk.start_ts, 100);
+        assert_eq!(chunk.end_ts(), 108);
+        assert!(TraceChunk::from_points(Vec::new()).is_none());
+    }
+
+    #[test]
+    fn empty_chunk_end_equals_start() {
+        let chunk = TraceChunk {
+            start_ts: 42,
+            points: Vec::new(),
+        };
+        assert_eq!(chunk.end_ts(), 42);
+        assert!(chunk.is_empty());
+    }
+
+    #[test]
+    fn first_sample_is_always_taken() {
+        assert!(trace_should_sample(None, None, 1000, (10, 10)));
+    }
+
+    #[test]
+    fn sample_when_enough_time_passed() {
+        assert!(trace_should_sample(
+            Some(1000),
+            Some((10, 10)),
+            1000 + TRACE_MIN_INTERVAL_MS,
+            (10, 10)
+        ));
+        assert!(!trace_should_sample(
+            Some(1000),
+            Some((10, 10)),
+            1000 + TRACE_MIN_INTERVAL_MS - 1,
+            (11, 10)
+        ));
+    }
+
+    #[test]
+    fn sample_when_moved_enough() {
+        assert!(trace_should_sample(
+            Some(1000),
+            Some((10, 10)),
+            1001,
+            (14, 10)
+        ));
+        assert!(!trace_should_sample(
+            Some(1000),
+            Some((10, 10)),
+            1001,
+            (12, 10)
+        ));
+    }
+}

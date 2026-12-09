@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 use crate::payload::CurrentBucket;
 use crate::sink::LiveSink;
 use crate::snapshot::Snapshot;
+use crate::trace::TracePoint;
 
 /// 采集线程与命令共享的控制面。
 pub struct Shared {
@@ -31,6 +32,12 @@ pub struct Shared {
     pub bucket_seconds: AtomicU32,
     pub shutdown_request: AtomicBool,
     pub shutdown_ack: AtomicBool,
+    /// 是否记录鼠标轨迹（用户显式开启；默认关闭）。
+    pub trace_enabled: AtomicBool,
+    /// 待发送的轨迹点；由 helper 会话循环抽空。
+    pub trace_buf: Mutex<Vec<TracePoint>>,
+    /// 缓冲满/未连接时丢弃的轨迹点数。
+    pub trace_dropped: AtomicU64,
     pub started: Instant,
 }
 
@@ -49,6 +56,9 @@ impl Shared {
             bucket_seconds: AtomicU32::new(bucket_seconds),
             shutdown_request: AtomicBool::new(false),
             shutdown_ack: AtomicBool::new(false),
+            trace_enabled: AtomicBool::new(false),
+            trace_buf: Mutex::new(Vec::new()),
+            trace_dropped: AtomicU64::new(0),
             started: Instant::now(),
         })
     }

@@ -24,6 +24,17 @@ const ITEMS: Array<{ route: Route; label: string; path: ReactNode; requiresForeg
     )
   },
   {
+    route: 'trajectory',
+    label: '轨迹',
+    path: (
+      <>
+        <path d="M3.5 18.6c2.6-.6 3.4-5.1 5.4-7.3 1.9-2.1 3.6-1.2 5.2 1.1 1.5 2.2 3.1 2.6 4.4.6 1.1-1.7 1.6-3.2 2-4.6" />
+        <circle cx="5.1" cy="16.6" r="1.2" />
+        <circle cx="18.4" cy="13" r="1.2" />
+      </>
+    )
+  },
+  {
     route: 'gamepad',
     label: '手柄使用',
     path: (

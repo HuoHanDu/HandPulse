@@ -337,8 +337,8 @@ unsafe fn read_raw_input(
                         // 设备切换 / 显示器变化可能让绝对原点跳变；单次超过屏幕范围的位移
                         // 只更新原点、不计入移动，避免一次切换凭空多出几公里。
                         // 用欧氏距离而不是逐轴判断，避免对角跳变绕过阈值。
-                        let distance_sq = i64::from(dx) * i64::from(dx)
-                            + i64::from(dy) * i64::from(dy);
+                        let distance_sq =
+                            i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy);
                         if distance_sq <= 8192_i64 * 8192_i64 {
                             send(tx, shared, RawEvent::Move { dx, dy, at });
                         }
@@ -412,16 +412,24 @@ fn token_elevated(process: HANDLE) -> bool {
     }
 }
 
-/// 主屏光标归一化到 32×18 网格。只统计主屏（多显示器暂不覆盖）。
-pub fn cursor_grid() -> Option<(u8, u8)> {
+/// 当前光标位置（虚拟桌面屏幕坐标，可能为负）。
+pub fn cursor_pos() -> Option<(i32, i32)> {
     unsafe {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_err() {
             return None;
         }
+        Some((pt.x, pt.y))
+    }
+}
+
+/// 主屏光标归一化到 32×18 网格。只统计主屏（多显示器暂不覆盖）。
+pub fn cursor_grid() -> Option<(u8, u8)> {
+    let (x, y) = cursor_pos()?;
+    unsafe {
         let w = GetSystemMetrics(SM_CXSCREEN);
         let h = GetSystemMetrics(SM_CYSCREEN);
-        Some(super::aggregator::grid_coords(pt.x, pt.y, w, h))
+        Some(super::aggregator::grid_coords(x, y, w, h))
     }
 }
 
@@ -477,4 +485,3 @@ mod tests {
         );
     }
 }
-

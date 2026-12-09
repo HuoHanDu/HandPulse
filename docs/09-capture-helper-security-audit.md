@@ -82,7 +82,22 @@ cd app
 cargo tree -p handpulse-capture-helper | Select-String "reqwest|tokio|hyper|rusqlite|sqlx|tauri|wry"
 ```
 
-## 6. 剩余风险
+## 8. 0.9.30 鼠标轨迹（可选功能）的安全边界
+
+- **默认关闭**：只有用户在设置页显式开启「记录鼠标轨迹」后，helper 才按 8ms/4px
+  抽稀采样光标屏幕坐标；关闭后不再取点并清空缓冲；
+- **数据内容**：`(ts, x, y)`（时间 + 虚拟桌面光标坐标），属新的敏感数据类别；
+  不记录窗口标题、输入内容、按键序列；
+- **helper 仍不写文件/数据库**：轨迹块通过既有命名管道（`Trace` 消息）交给主程序，
+  由主程序写入本地 SQLite（`trace_chunk` 表，zstd+postcard）；
+- **本地与生命周期**：不联网、不进入分享卡/导出；随 `retentionDays` 清理；
+  「清空全部数据」一并删除；log 不记录坐标；
+- **协议**：0.9.30 升 `PROTOCOL_VERSION=3`（新增 `Trace` / `SetTraceEnabled`），
+  主程序与 helper 必须同版本；
+- **限制**：全屏独占游戏锁光标时只能记录相对设备轨迹（POC 不落盘）；多显示器/DPI
+  变化后回放按当前布局绘制，历史轨迹可能偏移。
+
+## 9. 剩余风险
 
 1. **未签名**：exe 和安装包没有 Authenticode，SmartScreen 会提示；同目录替换理论上可行
    （但安装目录 perMachine，普通用户不可写）。
@@ -95,6 +110,8 @@ cargo tree -p handpulse-capture-helper | Select-String "reqwest|tokio|hyper|rusq
    该文件不进入发布包，属于开发机误报；开发机可对 `app\target` 做**窄排除**（绝不排除安装目录）。
    发布侧仍是阻塞项：主程序 / helper / NSIS 安装包需要 Authenticode 签名，并向 Kaspersky
    OpenTip 等渠道提交误报样本；发布说明需提示可能被行为防护误报。
+6. **轨迹数据敏感（0.9.30）**：位置+时间可推断操作区域，必须保持默认关闭、本地存储、
+   清晰文案与单独清除入口；分享卡与导出不得包含轨迹。
 
 ## 7. 0.9.29 双权限模式的安全结论
 

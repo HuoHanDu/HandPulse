@@ -48,6 +48,8 @@ pub struct EchoSummary {
     pub move_frames: u64,
     /// 移动热力采样数（每 50ms 一次）。
     pub move_samples: u64,
+    /// 收到的轨迹点数（开启轨迹记录时才有）。
+    pub trace_points: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -267,6 +269,19 @@ fn observe(
                 &format!(
                     "SessionSummary keys={} clicks={} chords={}",
                     summary_msg.keys, summary_msg.clicks, summary_msg.chords
+                ),
+            );
+        }
+        HelperMessage::Trace(chunk) => {
+            summary.count(kind);
+            summary.trace_points += chunk.points.len() as u64;
+            log(
+                options,
+                &format!(
+                    "TraceChunk points={} start_ts={} ({}B)",
+                    chunk.points.len(),
+                    chunk.start_ts,
+                    bytes
                 ),
             );
         }

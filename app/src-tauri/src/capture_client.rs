@@ -20,12 +20,12 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Sender, bounded};
 use parking_lot::Mutex;
 
-use handpulse_capture_core::{BucketSink, Device, GamepadState, Shared};
+use handpulse_capture_core::{BucketSink, Device, GamepadState, Shared, TraceSink};
 use handpulse_capture_ipc::{IpcError, PipeConnection, connect, default_endpoint};
 use handpulse_capture_protocol::{
     Ack, ClientHello, ClientMessage, Frame, HelperMessage, PROTOCOL_VERSION, RequestSnapshot,
-    ResetGamepadCounts, ResetSession, SetBucketSeconds, SetForegroundEnabled, SetPaused, Shutdown,
-    check_protocol,
+    ResetGamepadCounts, ResetSession, SetBucketSeconds, SetForegroundEnabled, SetPaused,
+    SetTraceEnabled, Shutdown, check_protocol,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -61,6 +61,10 @@ struct Inner {
     endpoint: String,
     /// 连接失败时按采集模式恢复（启动普通 helper / 触发任务 / 一次 UAC 注册）。
     launch_hook: Option<LaunchHook>,
+    /// 轨迹块出口；未启用轨迹记录时为 None。
+    trace_sink: Option<Arc<dyn TraceSink>>,
+    /// 本地希望 helper 使用的轨迹开关状态；握手时同步给 helper。
+    trace_enabled: AtomicBool,
     /// 当前连接的写线程入口；断线时置空。
     outbox: Mutex<Option<Sender<Frame>>>,
     pending: Mutex<HashMap<u64, Sender<Result<(), String>>>>,
@@ -91,12 +95,23 @@ impl CaptureClient {
         bucket_sink: Option<Arc<dyn BucketSink>>,
         launch_hook: Option<LaunchHook>,
     ) -> Result<Self, String> {
+        Self::new_with_trace(shared, bucket_sink, launch_hook, None)
+    }
+
+    /// 生产构造：同时带恢复回调与轨迹出口。
+    pub fn new_with_trace(
+        shared: Arc<Shared>,
+        bucket_sink: Option<Arc<dyn BucketSink>>,
+        launch_hook: Option<LaunchHook>,
+        trace_sink: Option<Arc<dyn TraceSink>>,
+    ) -> Result<Self, String> {
         let endpoint = default_endpoint().map_err(|e| format!("计算采集组件管道名失败：{e}"))?;
-        Ok(Self::with_endpoint_and_hook(
+        Ok(Self::with_endpoint_hook_trace(
             shared,
             bucket_sink,
             endpoint,
             launch_hook,
+            trace_sink,
         ))
     }
 
@@ -116,12 +131,25 @@ impl CaptureClient {
         endpoint: String,
         launch_hook: Option<LaunchHook>,
     ) -> Self {
+        Self::with_endpoint_hook_trace(shared, bucket_sink, endpoint, launch_hook, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_endpoint_hook_trace(
+        shared: Arc<Shared>,
+        bucket_sink: Option<Arc<dyn BucketSink>>,
+        endpoint: String,
+        launch_hook: Option<LaunchHook>,
+        trace_sink: Option<Arc<dyn TraceSink>>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 shared,
                 bucket_sink,
                 endpoint,
                 launch_hook,
+                trace_sink,
+                trace_enabled: AtomicBool::new(false),
                 outbox: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
@@ -200,6 +228,25 @@ impl CaptureClient {
             ClientMessage::SetBucketSeconds(SetBucketSeconds {
                 request_id,
                 seconds,
+            })
+        })
+    }
+
+    /// 只记录本地期望的轨迹开关（未连接时等握手同步给 helper）。
+    pub fn set_trace_enabled_state(&self, enabled: bool) {
+        self.inner.trace_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// 设置鼠标轨迹记录开关；未连接时只记录，连接后握手自动同步。
+    pub fn set_trace_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.inner.trace_enabled.store(enabled, Ordering::Relaxed);
+        if !self.connected() {
+            return Ok(());
+        }
+        self.inner.request(|request_id| {
+            ClientMessage::SetTraceEnabled(SetTraceEnabled {
+                request_id,
+                enabled,
             })
         })
     }
@@ -362,6 +409,12 @@ impl Inner {
                     Some(format!("采集组件错误（{}）：{}", error.code, error.message));
             }
             Ok(HelperMessage::Pong) | Ok(HelperMessage::Hello(_)) => {}
+            Ok(HelperMessage::Trace(chunk)) => {
+                // 轨迹不是关键数据：写库失败只丢弃这一块，不影响采集。
+                if let Some(sink) = &self.trace_sink {
+                    let _ = sink.send(chunk);
+                }
+            }
             Err(error) => {
                 *self.shared.error.lock() = Some(format!("采集协议错误：{error}"));
                 return false;
@@ -585,6 +638,11 @@ fn handshake(
     }));
     let _ = send(ClientMessage::RequestSnapshot(RequestSnapshot {
         request_id: next_id(),
+    }));
+    // 轨迹开关：每次连接都按主程序本地设置同步一次（helper 重启后状态会丢）。
+    let _ = send(ClientMessage::SetTraceEnabled(SetTraceEnabled {
+        request_id: next_id(),
+        enabled: inner.trace_enabled.load(Ordering::Relaxed),
     }));
 
     inner.mark_connected();
@@ -979,5 +1037,50 @@ mod tests {
             "连接失败时应当通知启动策略"
         );
         client.shutdown();
+    }
+
+    /// 轨迹块必须转发给 trace sink（落库由 Writer 完成），而不是被当成未知消息丢弃。
+    #[test]
+    fn trace_messages_are_forwarded_to_sink() {
+        use handpulse_capture_core::{TraceChunk, TracePoint};
+
+        struct Collect(Arc<Mutex<Vec<TraceChunk>>>);
+        impl TraceSink for Collect {
+            fn send(&self, chunk: TraceChunk) -> bool {
+                self.0.lock().push(chunk);
+                true
+            }
+        }
+
+        let shared = Shared::new(60);
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let client = CaptureClient::with_endpoint_hook_trace(
+            shared,
+            None,
+            unique_endpoint("trace-sink"),
+            None,
+            Some(Arc::new(Collect(got.clone()))),
+        );
+        let chunk = TraceChunk {
+            start_ts: 1_700_000_000_000,
+            points: vec![
+                TracePoint {
+                    ts: 1_700_000_000_000,
+                    x: 10,
+                    y: 20,
+                },
+                TracePoint {
+                    ts: 1_700_000_000_016,
+                    x: 14,
+                    y: 18,
+                },
+            ],
+        };
+        let frame = HelperMessage::Trace(chunk.clone()).encode().unwrap();
+        assert!(client.inner.dispatch(frame), "Trace 帧应被正常处理");
+        let got = got.lock();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].points.len(), 2);
+        assert_eq!(got[0].start_ts, chunk.start_ts);
     }
 }

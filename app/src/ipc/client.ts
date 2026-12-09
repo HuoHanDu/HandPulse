@@ -4,7 +4,7 @@ import type {
   Bucket, CaptureMode, CaptureModeStatus, CapturePrefsView, DetailPage, DetailRowView,
   GridCell, Heatmap, HeatmapChart, HeatType, Histogram, HistogramChart, HistDim, KeyStat,
   KeyboardData, LineSeries, MouseData, MouseStats, PadStats, PatternStats, RangeKey, Settings,
-  StatsData, Summary, AppStat, AppDetail
+  StatsData, Summary, AppStat, AppDetail, TrajectoryView
 } from './types';
 
 /**
@@ -838,5 +838,34 @@ export function setSettings(bucketSeconds: number, retentionDays: number): Promi
 
 export function clearAllData(): Promise<void> {
   return call('clear_all_data', undefined, () => undefined);
+}
+
+/* ---------------- 鼠标轨迹（0.9.30 POC） ---------------- */
+
+/** 轨迹记录开关（默认关闭）。浏览器 dev 回退为关闭。 */
+export function getTraceEnabled(): Promise<boolean> {
+  return call('get_trace_enabled', undefined, () => false);
+}
+
+/** 切换轨迹记录；返回实际生效值（会同步给采集组件）。 */
+export function setTraceEnabled(enabled: boolean): Promise<boolean> {
+  return call('set_trace_enabled', { enabled }, () => enabled);
+}
+
+/** 查询 [startTs, endTs) 内的轨迹点；maxPoints 缺省由后端按 200k 抽稀。 */
+export function getTrajectory(startTs: number, endTs: number, maxPoints?: number): Promise<TrajectoryView> {
+  const args: Record<string, unknown> = { startTs, endTs };
+  if (maxPoints !== undefined) args.maxPoints = maxPoints;
+  return call('get_trajectory', args, () => ({
+    points: [],
+    truncated: false,
+    startTs: null,
+    endTs: null
+  }));
+}
+
+/** 清除全部轨迹数据（不影响其它统计）。 */
+export function clearTrajectory(): Promise<void> {
+  return call('clear_trajectory', undefined, () => undefined);
 }
 

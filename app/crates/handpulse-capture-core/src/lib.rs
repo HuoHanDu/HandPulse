@@ -26,6 +26,7 @@ pub mod runtime;
 pub mod sink;
 pub mod snapshot;
 pub mod state;
+pub mod trace;
 #[cfg(windows)]
 pub mod windows_raw;
 
@@ -41,3 +42,7 @@ pub use snapshot::{
     SessionSummary, Snapshot, TopKey,
 };
 pub use state::Shared;
+pub use trace::{
+    TRACE_BUFFER_CAP, TRACE_MIN_DISTANCE_PX, TRACE_MIN_INTERVAL_MS, TraceChunk, TracePoint,
+    TraceSink, trace_should_sample,
+};

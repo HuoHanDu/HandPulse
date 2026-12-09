@@ -2,7 +2,18 @@ import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useApp } from '../app/store';
 import { useForegroundEnabled, writeForegroundEnabled } from '../app/foregroundSetting';
-import { getAutostartStatus, getSettings, isTauri, openDataDir, setAutostart, setCaptureMode, setSettings } from '../ipc/client';
+import {
+  clearTrajectory,
+  getAutostartStatus,
+  getSettings,
+  getTraceEnabled,
+  isTauri,
+  openDataDir,
+  setAutostart,
+  setCaptureMode,
+  setSettings,
+  setTraceEnabled
+} from '../ipc/client';
 import type { CaptureMode } from '../ipc/types';
 import { clearPageDataCache, usePageData } from '../state/usePageData';
 import { useCaptureStatus } from '../state/useCaptureStatus';
@@ -30,7 +41,48 @@ export function SettingsPage({ active }: Props) {
   const { modeStatus, busy: captureBusy, ensure: ensureCapture, refresh: refreshCaptureMode } = useCaptureStatus();
   const [modeBusy, setModeBusy] = useState(false);
   const [pendingFull, setPendingFull] = useState(false);
+  const [traceOn, setTraceOn] = useState(false);
+  const [traceBusy, setTraceBusy] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+
+  // 轨迹记录开关：默认关闭，状态以后端持久化为准。
+  useEffect(() => {
+    if (!isTauri) return;
+    let alive = true;
+    getTraceEnabled()
+      .then((v) => { if (alive) setTraceOn(v); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
+  const toggleTrace = () => {
+    if (!isTauri || traceBusy) return;
+    const next = !traceOn;
+    setTraceBusy(true);
+    setTraceEnabled(next)
+      .then((actual) => {
+        setTraceOn(actual);
+        toast(actual
+          ? '已开启轨迹记录（实验）：仅存本机，不参与分享卡，随数据保留期清理。'
+          : '已关闭轨迹记录：不再采集新的轨迹，已有数据保留，可在下方清除。');
+        clearPageDataCache();
+      })
+      .catch((err) => toast('轨迹记录设置失败：' + String(err)))
+      .finally(() => setTraceBusy(false));
+  };
+
+  const clearTraceData = () => {
+    if (!isTauri || traceBusy) return;
+    if (!window.confirm('清除全部轨迹数据？删除后不可恢复（不影响其它统计）。')) return;
+    setTraceBusy(true);
+    clearTrajectory()
+      .then(() => {
+        toast('轨迹数据已清除。');
+        clearPageDataCache();
+      })
+      .catch((err) => toast('清除轨迹数据失败：' + String(err)))
+      .finally(() => setTraceBusy(false));
+  };
 
   const importDatabase = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -231,6 +283,39 @@ export function SettingsPage({ active }: Props) {
                     }
                   }}
                 />
+              </div>
+            </div>
+            <div className="pref-row">
+              <div className="pref-label">
+                <div className="pref-name">记录鼠标轨迹（实验）</div>
+                <div className="pref-hint">
+                  会记录光标位置与时间，仅存本机，不参与分享卡；随数据保留期清理；关闭后不再采集。
+                  默认关闭，开启后可在左侧「轨迹」页查看与回放。
+                </div>
+              </div>
+              <div className="pref-ctl">
+                <Switch
+                  id="swTrace"
+                  label="记录鼠标轨迹"
+                  checked={traceOn}
+                  disabled={!isTauri || traceBusy}
+                  onChange={toggleTrace}
+                />
+              </div>
+            </div>
+            <div className="pref-row">
+              <div className="pref-label">
+                <div className="pref-name">清除轨迹数据</div>
+                <div className="pref-hint">只删除已记录的轨迹，不影响按键/点击等其它统计；删除后不可恢复。</div>
+              </div>
+              <div className="pref-ctl">
+                <button
+                  className="tbtn danger"
+                  id="clearTrace"
+                  type="button"
+                  disabled={!isTauri || traceBusy}
+                  onClick={clearTraceData}
+                >清除轨迹数据</button>
               </div>
             </div>
             <div className="pref-row">

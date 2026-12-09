@@ -16,6 +16,7 @@ import { ResizeHandles } from './shell/ResizeHandles';
 import { CloseGuard } from './shell/CloseGuard';
 import { KeyboardPage } from './pages/KeyboardPage';
 import { MousePage } from './pages/MousePage';
+import { TrajectoryPage } from './pages/TrajectoryPage';
 import { GamepadPage } from './pages/GamepadPage';
 import { StatsPage } from './pages/StatsPage';
 import { DataPage } from './pages/DataPage';
@@ -169,6 +170,7 @@ export default function App() {
           <div className="view" id="view">
             <KeyboardPage active={state.route === 'keyboard'} />
             <MousePage active={state.route === 'mouse'} />
+            <TrajectoryPage active={state.route === 'trajectory'} />
             <GamepadPage active={state.route === 'gamepad'} />
             <StatsPage active={state.route === 'stats'} />
             <DataPage active={state.route === 'data'} />

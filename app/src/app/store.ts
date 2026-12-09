@@ -1,7 +1,7 @@
 import { createContext, useContext, type Dispatch } from 'react';
 import type { RangeKey } from '../ipc/types';
 
-export type Route = 'keyboard' | 'mouse' | 'gamepad' | 'stats' | 'data' | 'apps' | 'settings';
+export type Route = 'keyboard' | 'mouse' | 'trajectory' | 'gamepad' | 'stats' | 'data' | 'apps' | 'settings';
 export type Disp = 'all' | 'heat' | 'real';
 export type Layout = 104 | 87;
 export type Layer = 'clicks' | 'move';
@@ -65,7 +65,7 @@ export type Action =
 
 export const initialState: AppState = {
   route: 'keyboard',
-  ranges: { keyboard: 'today', mouse: 'today', gamepad: 'today', stats: 'today', data: 'today', apps: 'today', settings: 'today' },
+  ranges: { keyboard: 'today', mouse: 'today', trajectory: 'today', gamepad: 'today', stats: 'today', data: 'today', apps: 'today', settings: 'today' },
   disp: 'all',
   layout: 104,
   sel: 'A',
@@ -149,6 +149,7 @@ export function useApp() {
 export const TITLES: Record<Route, string> = {
   keyboard: '键盘使用',
   mouse: '鼠标使用',
+  trajectory: '轨迹',
   gamepad: '手柄使用',
   stats: '数据',
   data: '数据浏览',
@@ -159,6 +160,7 @@ export const TITLES: Record<Route, string> = {
 export const SUBS: Record<Route, string> = {
   keyboard: '键位 · A',
   mouse: '点击分布',
+  trajectory: '移动轨迹',
   gamepad: '适配与测试',
   stats: '图表摘要',
   data: '自定义范围',
@@ -169,6 +171,7 @@ export const SUBS: Record<Route, string> = {
 export const RANGE_OPTS: Record<Route, Array<[RangeKey, string]>> = {
   keyboard: [['session', '本次'], ['today', '今日'], ['24h', '24H'], ['week', '7 天']],
   mouse: [['session', '本次'], ['today', '今日'], ['24h', '24H'], ['week', '7 天']],
+  trajectory: [['today', '今日'], ['week', '7 天'], ['month', '30 天']],
   gamepad: [['session', '本次'], ['today', '今日'], ['24h', '24H'], ['week', '7 天']],
   stats: [['today', '今日'], ['24h', '24H'], ['week', '7 天'], ['month', '30 天']],
   data: [['today', '今日'], ['week', '7 天'], ['month', '30 天']],

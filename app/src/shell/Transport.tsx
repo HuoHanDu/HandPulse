@@ -11,7 +11,7 @@ import type { ShareRange } from '../share/loadShareCard';
 
 export function Transport() {
   const { state, dispatch } = useApp();
-  const topRange = state.route === 'keyboard' || state.route === 'mouse' || state.route === 'stats' || state.route === 'apps'
+  const topRange = state.route === 'keyboard' || state.route === 'mouse' || state.route === 'trajectory' || state.route === 'stats' || state.route === 'apps'
     ? state.ranges[state.route]
     : 'today';
   const [summary, setSummary] = useState<Summary | null>(null);

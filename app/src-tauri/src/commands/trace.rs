@@ -1,0 +1,67 @@
+//! 鼠标轨迹 IPC 命令（0.9.30 POC）。
+//!
+//! 命令层只做参数校验与开关同步，编解码 / 查询 / 清理都在 `storage::trace`。
+//! 轨迹开关持久化在 DB meta（`trace_enabled`），切换后同步给 helper；
+//! `get_trajectory` 返回 camelCase 的 [`TrajectoryView`]（前端直接消费）。
+
+use tauri::State;
+
+use crate::capture::CaptureHandle;
+use crate::storage::trace::{self, TrajectoryView};
+use crate::storage::{Db, bump_data_version};
+
+fn get_db(state: &State<'_, CaptureHandle>) -> Result<std::sync::Arc<Db>, String> {
+    state
+        .db
+        .clone()
+        .ok_or_else(|| "数据库不可用，请重启应用或检查数据目录权限".to_string())
+}
+
+/// 轨迹记录是否开启（默认关闭）。
+#[tauri::command]
+pub fn get_trace_enabled(state: State<'_, CaptureHandle>) -> Result<bool, String> {
+    let db = get_db(&state)?;
+    Ok(trace::is_enabled(&db))
+}
+
+/// 开启 / 关闭轨迹记录：先落 meta，再同步给 helper（未连接时等下次握手），返回最终值。
+#[tauri::command]
+pub fn set_trace_enabled(enabled: bool, state: State<'_, CaptureHandle>) -> Result<bool, String> {
+    let db = get_db(&state)?;
+    trace::set_enabled(&db, enabled)?;
+    // DB 已持久化；同步失败（helper 刚断开等）如实上报，设置本身保留。
+    state.sync_trace_enabled(enabled)?;
+    Ok(enabled)
+}
+
+/// 查询 `[start_ts, end_ts]`（epoch 毫秒）内的轨迹点。
+///
+/// `max_points` 缺省 200_000；超出时按等步长抽稀并置 `truncated=true`。
+/// 大范围要流式解码大量 chunk，和 history 命令一样走 `spawn_blocking`，不卡主线程。
+#[tauri::command]
+pub async fn get_trajectory(
+    start_ts: i64,
+    end_ts: i64,
+    max_points: Option<u32>,
+    state: State<'_, CaptureHandle>,
+) -> Result<TrajectoryView, String> {
+    let db = get_db(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.open_read().map_err(|e| format!("打开数据库失败：{e}"))?;
+        trace::query_range(&conn, start_ts, end_ts, max_points).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("查询线程失败：{e}"))?
+}
+
+/// 清空全部轨迹（不影响其它统计与开关）；bump data_version 让前端重新取数。
+#[tauri::command]
+pub fn clear_trajectory(state: State<'_, CaptureHandle>) -> Result<(), String> {
+    let db = get_db(&state)?;
+    let conn = db
+        .open_write()
+        .map_err(|e| format!("打开数据库失败：{e}"))?;
+    trace::clear(&conn).map_err(|e| format!("清理轨迹失败：{e}"))?;
+    bump_data_version(&conn).map_err(|e| format!("更新数据版本失败：{e}"))?;
+    Ok(())
+}

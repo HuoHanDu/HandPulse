@@ -25,7 +25,7 @@ pub use handpulse_capture_core::SessionSummary;
 pub use handpulse_capture_core::Shared;
 #[cfg(windows)]
 pub use handpulse_capture_core::windows_raw;
-pub use handpulse_capture_core::{BucketSink, LiveSink, PersistBucket};
+pub use handpulse_capture_core::{BucketSink, LiveSink, PersistBucket, TraceChunk, TraceSink};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,6 +59,17 @@ pub struct ChannelLiveSink(Channel<LiveFrame>);
 impl LiveSink for ChannelLiveSink {
     fn send(&self, frame: LiveFrame) -> bool {
         self.0.send(frame).is_ok()
+    }
+}
+
+/// 轨迹块出口：交给现有 Writer 线程落库（与数据桶同一条通道，避免额外线程）。
+struct WriterTraceSink {
+    tx: Sender<WriteMsg>,
+}
+
+impl TraceSink for WriterTraceSink {
+    fn send(&self, chunk: TraceChunk) -> bool {
+        self.tx.try_send(WriteMsg::Trace(chunk)).is_ok()
     }
 }
 
@@ -133,6 +144,16 @@ impl CaptureHandle {
 
         let bucket_sink: Option<Arc<dyn BucketSink>> =
             writer_tx.map(|tx| Arc::new(WriterBucketSink { tx }) as Arc<dyn BucketSink>);
+        // 轨迹出口复用 Writer 通道；未开启轨迹时 helper 不会发 Trace 帧。
+        let trace_sink: Option<Arc<dyn TraceSink>> = self
+            .writer_tx
+            .lock()
+            .clone()
+            .map(|tx| Arc::new(WriterTraceSink { tx }) as Arc<dyn TraceSink>);
+        let trace_enabled = self
+            .db
+            .as_ref()
+            .is_some_and(|db| crate::storage::trace::is_enabled(db));
 
         let mode = self.resolved_mode();
         let helper = std::env::current_exe()
@@ -182,14 +203,21 @@ impl CaptureHandle {
             Arc::new(move |event| policy.on_event(event))
         };
 
-        match CaptureClient::new_with_hook(self.shared.clone(), bucket_sink, Some(hook)) {
+        match CaptureClient::new_with_trace(
+            self.shared.clone(),
+            bucket_sink,
+            Some(hook),
+            trace_sink,
+        ) {
             Ok(client) => {
                 let client = Arc::new(client);
+                // 轨迹开关在握手时同步给 helper；先记录本地期望状态。
+                client.set_trace_enabled_state(trace_enabled);
                 client.start();
                 *self.client.lock() = Some(client);
                 let task = crate::autostart::capture_task_exists().unwrap_or(false);
                 crate::diag::log(format!(
-                    "capture start mode={mode:?} task_registered={task} boot_uac={allow_boot_uac}"
+                    "capture start mode={mode:?} task_registered={task} boot_uac={allow_boot_uac} trace={trace_enabled}"
                 ));
             }
             Err(err) => {
@@ -288,6 +316,14 @@ impl CaptureHandle {
     /// 启动/修复采集组件：按当前模式唤醒（用户主动操作，允许一次 UAC）。
     pub fn ensure_capture(&self) -> Result<(), String> {
         crate::capture_mode::ensure_capture(self)
+    }
+
+    /// 把鼠标轨迹开关同步给采集组件（设置页切换时调用；未连接时等下次握手）。
+    pub fn sync_trace_enabled(&self, enabled: bool) -> Result<(), String> {
+        if let Some(client) = self.client.lock().clone() {
+            return client.set_trace_enabled(enabled);
+        }
+        Ok(())
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<(), String> {

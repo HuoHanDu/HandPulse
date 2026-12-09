@@ -3,6 +3,7 @@
 pub mod payload;
 pub mod query;
 pub mod schema;
+pub mod trace;
 pub mod writer;
 
 use std::path::{Path, PathBuf};
@@ -133,10 +134,17 @@ pub fn user_version(conn: &Connection) -> Result<u32> {
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?)
 }
 
+/// 保留期 cutoff（epoch 秒）：`purge_tx` 与轨迹清理共用同一口径。
+pub fn retention_cutoff_ts(retention_days: u32) -> i64 {
+    let days = retention_days.max(1) as i64;
+    let now = chrono::Local::now();
+    (now - chrono::Duration::days(days)).timestamp()
+}
+
 pub fn purge_tx(conn: &Connection, retention_days: u32) -> Result<()> {
     let days = retention_days.max(1) as i64;
     let now = chrono::Local::now();
-    let cutoff_ts = (now - chrono::Duration::days(days)).timestamp();
+    let cutoff_ts = retention_cutoff_ts(retention_days);
     let cutoff_day = (now.date_naive() - chrono::Duration::days(days))
         .format("%Y-%m-%d")
         .to_string();

@@ -5,7 +5,7 @@
 
 use handpulse_capture_core::{
     CaptureStats, CurrentBucket, GamepadState, LiveFrame, PersistBucket, SessionSnapshot,
-    SessionSummary,
+    SessionSummary, TraceChunk,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -124,6 +124,14 @@ pub struct ResetGamepadCounts {
     pub request_id: u64,
 }
 
+/// 0.9.30：开启/关闭鼠标轨迹记录（main → helper，带 Ack）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetTraceEnabled {
+    pub request_id: u64,
+    pub enabled: bool,
+}
+
 /// Helper → Main。
 #[derive(Clone, Debug)]
 pub enum HelperMessage {
@@ -141,6 +149,8 @@ pub enum HelperMessage {
     CurrentBucket(Box<CurrentBucket>),
     /// Phase 3：会话摘要（约 1Hz）。
     Summary(SessionSummary),
+    /// 0.9.30：鼠标轨迹块（只在用户开启轨迹记录时发送）。
+    Trace(TraceChunk),
 }
 
 impl HelperMessage {
@@ -157,6 +167,7 @@ impl HelperMessage {
             Self::Gamepad(_) => Kind::GamepadState,
             Self::CurrentBucket(_) => Kind::CurrentBucket,
             Self::Summary(_) => Kind::SessionSummary,
+            Self::Trace(_) => Kind::Trace,
         }
     }
 
@@ -173,6 +184,7 @@ impl HelperMessage {
             Self::Gamepad(m) => encode_payload(Kind::GamepadState, m),
             Self::CurrentBucket(m) => encode_payload(Kind::CurrentBucket, m),
             Self::Summary(m) => encode_payload(Kind::SessionSummary, m),
+            Self::Trace(m) => encode_payload(Kind::Trace, m),
         }
     }
 
@@ -198,6 +210,7 @@ impl HelperMessage {
             Kind::GamepadState => Ok(Self::Gamepad(decode_payload(&frame)?)),
             Kind::CurrentBucket => Ok(Self::CurrentBucket(decode_payload(&frame)?)),
             Kind::SessionSummary => Ok(Self::Summary(decode_payload(&frame)?)),
+            Kind::Trace => Ok(Self::Trace(decode_payload(&frame)?)),
             other => Err(ProtocolError::UnexpectedKind(other)),
         }
     }
@@ -216,6 +229,8 @@ pub enum ClientMessage {
     Ping,
     /// Phase 3：清零手柄会话计数。
     ResetGamepadCounts(ResetGamepadCounts),
+    /// 0.9.30：开启/关闭鼠标轨迹记录。
+    SetTraceEnabled(SetTraceEnabled),
 }
 
 impl ClientMessage {
@@ -230,6 +245,7 @@ impl ClientMessage {
             Self::Shutdown(_) => Kind::Shutdown,
             Self::Ping => Kind::Ping,
             Self::ResetGamepadCounts(_) => Kind::ResetGamepadCounts,
+            Self::SetTraceEnabled(_) => Kind::SetTraceEnabled,
         }
     }
 
@@ -244,6 +260,7 @@ impl ClientMessage {
             Self::Shutdown(m) => encode_payload(Kind::Shutdown, m),
             Self::Ping => Frame::new(Kind::Ping, Vec::new()),
             Self::ResetGamepadCounts(m) => encode_payload(Kind::ResetGamepadCounts, m),
+            Self::SetTraceEnabled(m) => encode_payload(Kind::SetTraceEnabled, m),
         }
     }
 
@@ -267,6 +284,7 @@ impl ClientMessage {
                 }
             }
             Kind::ResetGamepadCounts => Ok(Self::ResetGamepadCounts(decode_payload(&frame)?)),
+            Kind::SetTraceEnabled => Ok(Self::SetTraceEnabled(decode_payload(&frame)?)),
             other => Err(ProtocolError::UnexpectedKind(other)),
         }
     }
@@ -287,7 +305,8 @@ mod tests {
     use super::*;
     use handpulse_capture_core::{
         CaptureStats, CurrentBucket, Device, GamepadState, KbPayload, LiveAppUsage, LiveFrame,
-        MousePayload, PersistBucket, SessionKey, SessionSnapshot, SessionSummary, TopKey, encode,
+        MousePayload, PersistBucket, SessionKey, SessionSnapshot, SessionSummary, TopKey,
+        TracePoint, encode,
     };
 
     fn stats() -> CaptureStats {
@@ -416,6 +435,24 @@ mod tests {
         }
     }
 
+    fn trace_chunk() -> TraceChunk {
+        TraceChunk {
+            start_ts: 1_700_000_000_000,
+            points: vec![
+                TracePoint {
+                    ts: 1_700_000_000_000,
+                    x: 100,
+                    y: 200,
+                },
+                TracePoint {
+                    ts: 1_700_000_000_016,
+                    x: 104,
+                    y: 198,
+                },
+            ],
+        }
+    }
+
     fn assert_roundtrip(msg: HelperMessage) {
         let frame = msg.encode().unwrap();
         let decoded = HelperMessage::decode(Frame::from_wire(&frame.encode()).unwrap()).unwrap();
@@ -452,6 +489,7 @@ mod tests {
         assert_roundtrip(HelperMessage::Gamepad(gamepad()));
         assert_roundtrip(HelperMessage::CurrentBucket(Box::new(current_bucket())));
         assert_roundtrip(HelperMessage::Summary(summary()));
+        assert_roundtrip(HelperMessage::Trace(trace_chunk()));
     }
 
     #[test]
@@ -481,6 +519,10 @@ mod tests {
         assert_client_roundtrip(ClientMessage::Ping);
         assert_client_roundtrip(ClientMessage::ResetGamepadCounts(ResetGamepadCounts {
             request_id: 9,
+        }));
+        assert_client_roundtrip(ClientMessage::SetTraceEnabled(SetTraceEnabled {
+            request_id: 10,
+            enabled: true,
         }));
     }
 

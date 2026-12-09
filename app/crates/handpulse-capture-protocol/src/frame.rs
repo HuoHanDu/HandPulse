@@ -5,7 +5,9 @@
 
 pub const MAGIC: [u8; 4] = *b"HPCP";
 /// 协议版本；握手时双方还要在 Hello 里再确认一次。
-pub const PROTOCOL_VERSION: u16 = 2;
+///
+/// 0.9.30：新增 `Trace` / `SetTraceEnabled`（鼠标轨迹 POC），升到 3。
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const HEADER_LEN: usize = 12;
 /// 单帧 payload 上限（4 MB）。
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
@@ -35,6 +37,9 @@ pub enum Kind {
     CurrentBucket = 18,
     SessionSummary = 19,
     ResetGamepadCounts = 20,
+    // 0.9.30 鼠标轨迹 POC 追加（只追加、不改号）
+    Trace = 21,
+    SetTraceEnabled = 22,
 }
 
 impl std::fmt::Display for Kind {
@@ -70,6 +75,8 @@ impl Kind {
             18 => Self::CurrentBucket,
             19 => Self::SessionSummary,
             20 => Self::ResetGamepadCounts,
+            21 => Self::Trace,
+            22 => Self::SetTraceEnabled,
             _ => return None,
         })
     }
@@ -97,6 +104,8 @@ impl Kind {
             Self::CurrentBucket => "CurrentBucket",
             Self::SessionSummary => "SessionSummary",
             Self::ResetGamepadCounts => "ResetGamepadCounts",
+            Self::Trace => "Trace",
+            Self::SetTraceEnabled => "SetTraceEnabled",
         }
     }
 }

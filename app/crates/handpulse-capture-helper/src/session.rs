@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use handpulse_capture_core::{BucketSink, LiveSink, Shared};
+use handpulse_capture_core::{BucketSink, LiveSink, Shared, TraceChunk};
 use handpulse_capture_ipc::{FrameReader, IpcError, PipeServer, default_endpoint};
 use handpulse_capture_protocol::Frame;
 use handpulse_capture_protocol::{
@@ -221,6 +221,8 @@ pub fn run_helper(options: &HelperOptions) -> Result<HelperOutcome, HelperError>
     wait_for_flag(&shared.shutdown_ack, Duration::from_millis(800));
     ticker.stop();
     capture.stop();
+    // 退出前把缓冲里的最后一批轨迹点送出去（失败就丢弃，不阻塞退出）。
+    flush_trace(&outbound, &shared);
     let frames_sent = outbound.shutdown();
     let buckets_dropped = shared.dropped.load(Ordering::Relaxed);
     let live_frames_dropped = live_sink.dropped();
@@ -278,6 +280,16 @@ fn control_loop(
                 handpulse_capture_core::gamepad::reset_counts();
                 outbound.send(HelperMessage::Ack(Ack::ok(message.request_id)))?;
             }
+            ClientMessage::SetTraceEnabled(message) => {
+                shared
+                    .trace_enabled
+                    .store(message.enabled, Ordering::Relaxed);
+                if !message.enabled {
+                    shared.trace_buf.lock().clear();
+                }
+                diag::log(format!("trace enabled={}", message.enabled));
+                outbound.send(HelperMessage::Ack(Ack::ok(message.request_id)))?;
+            }
             ClientMessage::SetBucketSeconds(message) => {
                 if message.seconds == 0 || message.seconds > 86_400 {
                     outbound.send(HelperMessage::Ack(Ack::failed(
@@ -333,6 +345,24 @@ fn send_state(outbound: &Outbound, shared: &Shared) -> Result<(), HelperError> {
     Ok(())
 }
 
+/// 把 Shared 缓冲里的轨迹点打包成一块发出去（失败不报错）。
+fn flush_trace(outbound: &Outbound, shared: &Shared) {
+    if !shared.trace_enabled.load(Ordering::Relaxed) {
+        shared.trace_buf.lock().clear();
+        return;
+    }
+    let points = {
+        let mut buf = shared.trace_buf.lock();
+        if buf.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *buf)
+    };
+    if let Some(chunk) = TraceChunk::from_points(points) {
+        let _ = outbound.try_send(HelperMessage::Trace(chunk));
+    }
+}
+
 fn reject(outbound: &Outbound, code: &str, message: &str) {
     let _ = outbound.send(HelperMessage::Error(WireError {
         code: code.to_string(),
@@ -386,8 +416,32 @@ impl StateTicker {
             .name("hp-helper-state".into())
             .spawn(move || {
                 let mut last_state = Instant::now();
+                let mut last_trace = Instant::now();
                 while !thread_stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(100));
+
+                    // 鼠标轨迹：每 500ms 把缓冲打包成一块发出；未开启时丢弃缓冲。
+                    if last_trace.elapsed() >= Duration::from_millis(500) {
+                        last_trace = Instant::now();
+                        if shared.trace_enabled.load(Ordering::Relaxed) {
+                            let points = {
+                                let mut buf = shared.trace_buf.lock();
+                                if buf.is_empty() {
+                                    None
+                                } else {
+                                    Some(std::mem::take(&mut *buf))
+                                }
+                            };
+                            if let Some(points) = points
+                                && let Some(chunk) = TraceChunk::from_points(points)
+                                && let Ok(frame) = HelperMessage::Trace(chunk).encode()
+                            {
+                                let _ = tx.try_send(frame);
+                            }
+                        } else {
+                            shared.trace_buf.lock().clear();
+                        }
+                    }
 
                     // 手柄实时状态（XInput 轮询很便宜，10Hz 足够 UI 平滑）。
                     #[cfg(windows)]

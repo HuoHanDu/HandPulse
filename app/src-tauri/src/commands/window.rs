@@ -303,4 +303,3 @@ fn set_autostart_blocking(app: tauri::AppHandle, enabled: bool) -> Result<bool, 
 fn set_autostart_blocking(_app: tauri::AppHandle, _enabled: bool) -> Result<bool, String> {
     Err("仅 Windows 支持开机自启".into())
 }
-

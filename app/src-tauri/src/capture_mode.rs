@@ -425,11 +425,7 @@ pub fn prefs_view(handle: &CaptureHandle) -> CapturePrefsView {
 /// - standard → full：普通 helper 必须换成管理员 helper；
 /// - full → standard：管理员 helper 必须降级，避免设置显示普通采集但实际仍是管理员采集；
 /// - 启动时不会调用这里，因此不会误杀登录任务已经拉起的 admin helper。
-fn needs_mode_switch(
-    connected: bool,
-    target: CaptureMode,
-    helper_elevated: Option<bool>,
-) -> bool {
+fn needs_mode_switch(connected: bool, target: CaptureMode, helper_elevated: Option<bool>) -> bool {
     if !connected {
         return false;
     }
@@ -654,6 +650,3 @@ mod tests {
         assert!(!policy.uac_attempted.load(Ordering::Relaxed));
     }
 }
-
-
-

@@ -10,10 +10,13 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use super::payload::{Device, KbPayload, MousePayload, PadPayload, PersistBucket, decode, encode};
-use super::{bump_data_version, purge_tx, read_meta_u64};
+use super::trace;
+use super::{bump_data_version, purge_tx, read_meta_u64, retention_cutoff_ts};
 
 pub enum WriteMsg {
     Bucket(Box<PersistBucket>),
+    /// 鼠标轨迹块（0.9.30 POC）；落库失败只记 storage_error，不影响采集。
+    Trace(handpulse_capture_core::TraceChunk),
     Clear(Sender<Result<(), String>>),
     Purge,
     Shutdown(Sender<()>),
@@ -40,12 +43,19 @@ pub fn spawn(
             let _ = conn.pragma_update(None, "synchronous", "NORMAL");
             let _ = conn.pragma_update(None, "foreign_keys", "ON");
             if let Ok(ret) = read_meta_u64(&conn, "retention_days") {
-                let _ = purge_tx(&conn, ret.unwrap_or(30) as u32);
+                let _ = purge_all(&conn, ret.unwrap_or(30) as u32);
             }
             run(conn, rx, storage_error);
         })
         .expect("spawn hp-writer");
     (tx, handle)
+}
+
+/// 保留期清理：现有桶/聚合 + 轨迹（同一 cutoff 口径）。
+fn purge_all(conn: &Connection, retention_days: u32) -> Result<()> {
+    purge_tx(conn, retention_days)?;
+    trace::purge_before(conn, retention_cutoff_ts(retention_days))?;
+    Ok(())
 }
 
 fn run(mut conn: Connection, rx: Receiver<WriteMsg>, storage_error: Arc<Mutex<Option<String>>>) {
@@ -57,6 +67,11 @@ fn run(mut conn: Connection, rx: Receiver<WriteMsg>, storage_error: Arc<Mutex<Op
                     *storage_error.lock() = Some(format!("写入数据库失败：{err}"));
                 }
             }
+            Ok(WriteMsg::Trace(chunk)) => {
+                if let Err(err) = trace::insert_chunk(&conn, &chunk) {
+                    *storage_error.lock() = Some(format!("写入轨迹失败：{err}"));
+                }
+            }
             Ok(WriteMsg::Clear(ack)) => {
                 let res = clear_conn(&mut conn).map_err(|e| e.to_string());
                 let _ = ack.send(res);
@@ -66,7 +81,7 @@ fn run(mut conn: Connection, rx: Receiver<WriteMsg>, storage_error: Arc<Mutex<Op
                     .ok()
                     .flatten()
                     .unwrap_or(30) as u32;
-                if let Err(err) = purge_tx(&conn, ret) {
+                if let Err(err) = purge_all(&conn, ret) {
                     *storage_error.lock() = Some(format!("清理旧数据失败：{err}"));
                 }
                 last_purge = Instant::now();
@@ -83,7 +98,7 @@ fn run(mut conn: Connection, rx: Receiver<WriteMsg>, storage_error: Arc<Mutex<Op
                         .ok()
                         .flatten()
                         .unwrap_or(30) as u32;
-                    if let Err(err) = purge_tx(&conn, ret) {
+                    if let Err(err) = purge_all(&conn, ret) {
                         *storage_error.lock() = Some(format!("清理旧数据失败：{err}"));
                     }
                     last_purge = Instant::now();
@@ -108,6 +123,8 @@ pub fn clear_conn(conn: &mut Connection) -> Result<()> {
          DELETE FROM agg_mouse_day;
          DELETE FROM pad_bucket;",
     )?;
+    // 轨迹与其它统计一起清空（用户可在「轨迹」页单独清除，见 trace::clear）。
+    trace::clear(&tx)?;
     bump_data_version(&tx)?;
     tx.commit()?;
     conn.execute_batch("VACUUM;")?;
@@ -555,9 +572,17 @@ mod tests {
             [],
         )
         .unwrap();
+        c.execute(
+            "INSERT INTO trace_chunk(start_ts,end_ts,points) VALUES(1,2,x'00')",
+            [],
+        )
+        .unwrap();
         clear_conn(&mut c).unwrap();
         let n: i64 = c
             .query_row("SELECT COUNT(*) FROM bucket", [], |r| r.get(0))
+            .unwrap();
+        let traces: i64 = c
+            .query_row("SELECT COUNT(*) FROM trace_chunk", [], |r| r.get(0))
             .unwrap();
         let keys: i64 = c
             .query_row("SELECT COUNT(*) FROM key_def", [], |r| r.get(0))
@@ -569,6 +594,39 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!((n, keys, meta.as_str()), (0, 104, "10"));
+        assert_eq!((n, traces, keys, meta.as_str()), (0, 0, 104, "10"));
+    }
+
+    #[test]
+    fn purge_all_removes_old_traces_too() {
+        let c = test_conn();
+        // retention_days=7：30 天前的块被删，现在的保留。
+        let now = Local::now().timestamp();
+        let old = now - 30 * 24 * 3600;
+        for chunk in [
+            handpulse_capture_core::TraceChunk {
+                start_ts: old,
+                points: vec![handpulse_capture_core::TracePoint {
+                    ts: old,
+                    x: 1,
+                    y: 2,
+                }],
+            },
+            handpulse_capture_core::TraceChunk {
+                start_ts: now,
+                points: vec![handpulse_capture_core::TracePoint {
+                    ts: now,
+                    x: 3,
+                    y: 4,
+                }],
+            },
+        ] {
+            trace::insert_chunk(&c, &chunk).unwrap();
+        }
+        purge_all(&c, 7).unwrap();
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM trace_chunk", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
     }
 }

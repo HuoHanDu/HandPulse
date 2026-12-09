@@ -96,7 +96,7 @@ fn run() -> Result<ExitCode, String> {
             };
             let summary = run_echo_client(&options).map_err(|e| e.to_string())?;
             say!(
-                "[echo] helper v{} elevated={}，共收到 {} 帧、{} 个数据桶、{} 个 ack；移动 {:.1}px / {} 帧 / {} 个热力采样",
+                "[echo] helper v{} elevated={}，共收到 {} 帧、{} 个数据桶、{} 个 ack；移动 {:.1}px / {} 帧 / {} 个热力采样；轨迹 {} 点",
                 summary.helper_version,
                 summary.helper_elevated,
                 summary.frames.values().sum::<u64>(),
@@ -104,7 +104,8 @@ fn run() -> Result<ExitCode, String> {
                 summary.acks,
                 summary.move_px,
                 summary.move_frames,
-                summary.move_samples
+                summary.move_samples,
+                summary.trace_points
             );
             for (kind, count) in &summary.frames {
                 say!("[echo]   {kind}: {count}");

@@ -3,7 +3,10 @@
 use anyhow::{Context, Result, anyhow};
 use rusqlite::Connection;
 
-pub const SCHEMA_VERSION: u32 = 1;
+use super::set_meta;
+
+/// 2 = 0.9.30 鼠标轨迹（`trace_chunk`）。
+pub const SCHEMA_VERSION: u32 = 2;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE bucket (
@@ -98,6 +101,32 @@ CREATE TABLE IF NOT EXISTS agg_mouse_day (
 );
 "#;
 
+/// v2：鼠标轨迹块。`points` 是 zstd(postcard(Vec<TracePoint>))，
+/// `start_ts` 既是主键也是范围索引；`end_ts` 用于保留期清理。
+const MIGRATION_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS trace_chunk (
+  start_ts INTEGER PRIMARY KEY,
+  end_ts   INTEGER NOT NULL,
+  points   BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trace_chunk_ts ON trace_chunk(start_ts);
+"#;
+
+/// 老库补表（幂等）：v1 早期版本缺 `agg_mouse_day` / `move_grid_day`。
+const MIGRATION_REPAIR: &str = r#"
+CREATE TABLE IF NOT EXISTS agg_mouse_day (
+  day TEXT PRIMARY KEY,
+  left INTEGER NOT NULL, right INTEGER NOT NULL, middle INTEGER NOT NULL,
+  side1 INTEGER NOT NULL, side2 INTEGER NOT NULL,
+  wheel_up INTEGER NOT NULL, wheel_down INTEGER NOT NULL,
+  peak_speed REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS move_grid_day (
+  day TEXT NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL,
+  count INTEGER NOT NULL, PRIMARY KEY(day,x,y)
+);
+"#;
+
 #[derive(serde::Deserialize)]
 struct KeySeed {
     id: u16,
@@ -106,42 +135,26 @@ struct KeySeed {
 
 pub fn migrate(conn: &mut Connection) -> Result<()> {
     let v: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    match v {
-        0 => {
-            let tx = conn.transaction()?;
-            tx.execute_batch(MIGRATION_V1)?;
-            seed_key_def(&tx)?;
-            seed_meta(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
-        }
-        1 => {
-            // 兼容早期空库：缺 key_def/meta 时补齐，不改 user_version
-            let tx = conn.transaction()?;
-            seed_key_def(&tx)?;
-            seed_meta(&tx)?;
-            tx.commit()?;
-        }
-        higher => {
-            return Err(anyhow!(
-                "数据库 schema 版本 {higher} 高于当前程序支持的 {SCHEMA_VERSION}，请升级 HandPulse"
-            ));
-        }
+    if v > SCHEMA_VERSION {
+        return Err(anyhow!(
+            "数据库 schema 版本 {v} 高于当前程序支持的 {SCHEMA_VERSION}，请升级 HandPulse"
+        ));
     }
-    // v1 旧库补表（幂等）
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS agg_mouse_day (
-           day TEXT PRIMARY KEY,
-           left INTEGER NOT NULL, right INTEGER NOT NULL, middle INTEGER NOT NULL,
-           side1 INTEGER NOT NULL, side2 INTEGER NOT NULL,
-           wheel_up INTEGER NOT NULL, wheel_down INTEGER NOT NULL,
-           peak_speed REAL NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS move_grid_day (
-           day TEXT NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL,
-           count INTEGER NOT NULL, PRIMARY KEY(day,x,y)
-         );",
-    )?;
+    // 0 → 1 建全表；1 / 2 只做幂等补齐。两条路径都落在同一个事务里，重复执行无副作用，
+    // 现有表与数据都不动（只 CREATE IF NOT EXISTS）。
+    let tx = conn.transaction()?;
+    if v == 0 {
+        tx.execute_batch(MIGRATION_V1)?;
+    }
+    tx.execute_batch(MIGRATION_REPAIR)?;
+    tx.execute_batch(MIGRATION_V2)?;
+    seed_key_def(&tx)?;
+    seed_meta(&tx)?;
+    // 老库的 meta.schema_version 是 1，跟随实际版本更新（read_settings 用 user_version，
+    // 这里只是保持 meta 自描述一致）。
+    set_meta(&tx, "schema_version", &SCHEMA_VERSION.to_string())?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -180,15 +193,42 @@ mod tests {
         Connection::open_in_memory().unwrap()
     }
 
+    fn user_version(c: &Connection) -> u32 {
+        c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap()
+    }
+
+    fn has_table(c: &Connection, name: &str) -> bool {
+        c.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            [name],
+            |r| r.get::<_, u32>(0),
+        )
+        .unwrap()
+            > 0
+    }
+
+    fn has_index(c: &Connection, name: &str) -> bool {
+        c.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+            [name],
+            |r| r.get::<_, u32>(0),
+        )
+        .unwrap()
+            > 0
+    }
+
+    fn meta_value(c: &Connection, key: &str) -> String {
+        c.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+            .unwrap()
+    }
+
     #[test]
     fn migrate_empty_v0_and_reopen() {
         let mut c = mem();
         migrate(&mut c).unwrap();
-        assert_eq!(
-            c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-                .unwrap(),
-            1
-        );
+        assert_eq!(user_version(&c), SCHEMA_VERSION);
+        assert_eq!(user_version(&c), 2);
         let keys: u32 = c
             .query_row("SELECT COUNT(*) FROM key_def", [], |r| r.get(0))
             .unwrap();
@@ -197,19 +237,86 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM pad_bucket", [], |r| r.get(0))
             .unwrap();
         assert_eq!(pad, 0);
+        // v2 的轨迹表与索引
+        assert!(has_table(&c, "trace_chunk"));
+        assert!(has_index(&c, "idx_trace_chunk_ts"));
+        assert_eq!(meta_value(&c, "schema_version"), "2");
         // 再次迁移 no-op
         migrate(&mut c).unwrap();
-        assert_eq!(
-            c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-                .unwrap(),
-            1
-        );
+        assert_eq!(user_version(&c), 2);
+        assert!(has_table(&c, "trace_chunk"));
+    }
+
+    #[test]
+    fn migrate_v1_to_v2_keeps_data_and_is_idempotent() {
+        // 手工搭一个 0.9.29 的 v1 库：v1 结构 + 种子 + 一条现有数据。
+        let mut c = mem();
+        c.execute_batch(MIGRATION_V1).unwrap();
+        seed_key_def(&c).unwrap();
+        seed_meta(&c).unwrap();
+        c.execute_batch(
+            "INSERT INTO meta(key,value) VALUES('schema_version','1')
+               ON CONFLICT(key) DO UPDATE SET value='1';
+             INSERT INTO bucket(ts,granularity,device,actions,payload)
+               VALUES(123,60,'kb',7,x'00');",
+        )
+        .unwrap();
+        c.pragma_update(None, "user_version", 1).unwrap();
+        assert!(!has_table(&c, "trace_chunk"));
+
+        migrate(&mut c).unwrap();
+        assert_eq!(user_version(&c), 2);
+        assert!(has_table(&c, "trace_chunk"));
+        assert!(has_index(&c, "idx_trace_chunk_ts"));
+        assert_eq!(meta_value(&c, "schema_version"), "2");
+        // 现有数据不丢
+        let (actions, payload): (i64, Vec<u8>) = c
+            .query_row("SELECT actions,payload FROM bucket WHERE ts=123", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((actions, payload), (7, vec![0]));
+        let keys: u32 = c
+            .query_row("SELECT COUNT(*) FROM key_def", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(keys, 104);
+        // 写进 v1 库升级后的 trace_chunk 可用
+        c.execute(
+            "INSERT INTO trace_chunk(start_ts,end_ts,points) VALUES(1,2,x'00')",
+            [],
+        )
+        .unwrap();
+
+        // 重复迁移幂等：版本、数据、轨迹行都不变
+        migrate(&mut c).unwrap();
+        assert_eq!(user_version(&c), 2);
+        let trace_rows: u32 = c
+            .query_row("SELECT COUNT(*) FROM trace_chunk", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(trace_rows, 1);
+    }
+
+    #[test]
+    fn migrate_repairs_v1_missing_aux_tables() {
+        // 更早的 v1 库可能缺 agg_mouse_day / move_grid_day：迁移时补齐且不动数据。
+        let mut c = mem();
+        c.execute_batch(MIGRATION_V1).unwrap();
+        seed_key_def(&c).unwrap();
+        seed_meta(&c).unwrap();
+        c.execute_batch("DROP TABLE agg_mouse_day; DROP TABLE move_grid_day;")
+            .unwrap();
+        c.pragma_update(None, "user_version", 1).unwrap();
+        migrate(&mut c).unwrap();
+        assert!(has_table(&c, "agg_mouse_day"));
+        assert!(has_table(&c, "move_grid_day"));
+        assert_eq!(user_version(&c), 2);
     }
 
     #[test]
     fn migrate_rejects_newer_version() {
         let mut c = mem();
-        c.pragma_update(None, "user_version", 2).unwrap();
+        c.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
         let err = migrate(&mut c).unwrap_err().to_string();
         assert!(err.contains("高于当前程序支持"));
     }
@@ -218,21 +325,7 @@ mod tests {
     fn meta_defaults() {
         let mut c = mem();
         migrate(&mut c).unwrap();
-        let ret: String = c
-            .query_row(
-                "SELECT value FROM meta WHERE key='retention_days'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(ret, "30");
-        let gran: String = c
-            .query_row(
-                "SELECT value FROM meta WHERE key='bucket_seconds'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(gran, "60");
+        assert_eq!(meta_value(&c, "retention_days"), "30");
+        assert_eq!(meta_value(&c, "bucket_seconds"), "60");
     }
 }

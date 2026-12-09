@@ -52,6 +52,14 @@ impl Outbound {
         self.tx.send(frame).map_err(|_| HelperError::ClientGone)
     }
 
+    /// 非关键数据（轨迹块）：队列满就丢弃，绝不阻塞采集/状态线程。
+    pub fn try_send(&self, message: HelperMessage) -> bool {
+        match message.encode() {
+            Ok(frame) => self.tx.try_send(frame).is_ok(),
+            Err(_) => false,
+        }
+    }
+
     /// 停止写线程并尽量排空队列；返回成功写出的帧数。
     pub fn shutdown(mut self) -> u64 {
         self.stop.store(true, Ordering::Relaxed);

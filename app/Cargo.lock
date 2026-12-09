@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "handpulse"
-version = "0.9.29"
+version = "0.9.30"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1315,6 +1315,7 @@ dependencies = [
  "handpulse-capture-ipc",
  "handpulse-capture-protocol",
  "parking_lot",
+ "postcard",
  "rfd",
  "rusqlite",
  "serde",
@@ -1330,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "handpulse-capture-core"
-version = "0.9.29"
+version = "0.9.30"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1345,7 +1346,7 @@ dependencies = [
 
 [[package]]
 name = "handpulse-capture-helper"
-version = "0.9.29"
+version = "0.9.30"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -1358,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "handpulse-capture-ipc"
-version = "0.9.29"
+version = "0.9.30"
 dependencies = [
  "handpulse-capture-protocol",
  "thiserror 2.0.21",
@@ -1367,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "handpulse-capture-protocol"
-version = "0.9.29"
+version = "0.9.30"
 dependencies = [
  "handpulse-capture-core",
  "postcard",

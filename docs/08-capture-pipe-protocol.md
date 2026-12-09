@@ -54,7 +54,7 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
 | 字段 | 长度 | 说明 |
 |---|---|---|
 | magic | 4 B | `"HPCP"` |
-| version | u16 | 帧协议版本，当前 `1` |
+| version | u16 | 帧协议版本，当前 `3`（0.9.30 起；0.9.29 为 `2`） |
 | kind | u16 | 消息类型，见 §5 |
 | length | u32 | payload 字节数，≤ 4 MB |
 | payload | length B | postcard 序列化的消息体 |
@@ -79,6 +79,7 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
 | 17 | `GamepadState` | `GamepadState` | 手柄实时状态，约 10Hz（Phase 3） |
 | 18 | `CurrentBucket` | `CurrentBucket` | 当前未关闭桶，约 1Hz；主程序 `today` 查询依赖它（Phase 3） |
 | 19 | `SessionSummary` | `SessionSummary` | 会话摘要，约 1Hz（Phase 3） |
+| 21 | `Trace` | `TraceChunk {start_ts, points:[{ts,x,y}]}` | 鼠标轨迹块，约 2Hz；仅用户开启「记录鼠标轨迹」时发送（0.9.30） |
 
 ### 5.2 Main → Helper
 
@@ -93,6 +94,7 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
 | 14 | `Shutdown` | `{request_id}` | 关桶、flush、退出 |
 | 15 | `Ping` | 空 | 心跳，建议 2s |
 | 20 | `ResetGamepadCounts` | `{request_id}` | 清零手柄会话计数（Phase 3） |
+| 22 | `SetTraceEnabled` | `{request_id, enabled}` | 开启/关闭鼠标轨迹记录（0.9.30）；握手后按本地设置同步 |
 
 控制命令一律带 `request_id`，helper 处理完回 `Ack`；`RequestSnapshot` / `ResetSession`
 的回复顺序是「Snapshot → Stats → Ack」，保证主程序看到的状态与 ack 一致。
@@ -149,7 +151,8 @@ helper                                   main
 
 ## 9. 版本与兼容
 
-- `PROTOCOL_VERSION = 1`，同时出现在帧头和两个 Hello 里；
+- `PROTOCOL_VERSION = 3`（0.9.30 起；0.9.29 及更早为 `2`），同时出现在帧头和两个 Hello 里；
+- 0.9.30 追加 `Trace`(21) / `SetTraceEnabled`(22) 并升版本：主程序与 helper 必须同版本；
 - `kind` 数值只会追加，不改号、不复用；
 - 结构体字段只增不减（serde 带 `default` 的字段才是可选的；postcard 按序编码，
   因此**新增字段必须追加在末尾并双方同时升级**）；

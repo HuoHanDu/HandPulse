@@ -21,6 +21,7 @@ use super::snapshot::{
     TopKey,
 };
 use super::state::Shared;
+use super::trace::{TRACE_BUFFER_CAP, TracePoint, trace_should_sample};
 use super::{MouseBtn, RawEvent, now_ms};
 use crate::payload::{
     AppUsage, CurrentBucket, Device, KbPayload, MousePayload, PadPayload, PersistBucket, encode,
@@ -312,6 +313,16 @@ pub struct Aggregator {
     last_key_at: Option<Instant>,
     last_input_at: Option<Instant>,
     last_move_sample: Option<Instant>,
+    /// 上一次进入热力图的格子（0.9.30 起用于线段栅格化）。
+    last_move_cell: Option<(u8, u8)>,
+    /// 上一次进入前台应用网格的格子与所属应用。
+    last_app_move_cell: Option<(u8, u8)>,
+    last_app_move_app: Option<String>,
+    /// 轨迹记录开关与采样状态（由 `run` 从 Shared 同步）。
+    trace_enabled: bool,
+    trace_shared: Option<Arc<Shared>>,
+    trace_last_ts: Option<i64>,
+    trace_last_pos: Option<(i32, i32)>,
     speed_window_start: Instant,
     speed_window_px: f64,
     streak_start: Option<Instant>,
@@ -333,6 +344,37 @@ pub fn grid_coords(x: i32, y: i32, width: i32, height: i32) -> (u8, u8) {
         .floor()
         .clamp(0.0, (GRID_H - 1) as f64) as u8;
     (gx, gy)
+}
+
+/// 32×18 网格上从 `a` 到 `b` 的直线经过的格子（含两端，Bresenham）。
+///
+/// 0.9.30 起移动热力图用它把相邻两个 50ms 采样点连成线：快速移动不再只有
+/// 零星几个格子有数，而是整条路径都计入（语义：路径经过该格子的次数）。
+pub fn grid_line(a: (u8, u8), b: (u8, u8)) -> Vec<(u8, u8)> {
+    let (mut x0, mut y0) = (a.0 as i32, a.1 as i32);
+    let (x1, y1) = (b.0 as i32, b.1 as i32);
+    let dx = (x1 - x0).abs();
+    let dy = -(y1 - y0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let mut out = Vec::with_capacity((dx.max(-dy) + 1) as usize);
+    loop {
+        out.push((x0 as u8, y0 as u8));
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+    out
 }
 
 fn align_ts(granularity: u32) -> i64 {
@@ -417,6 +459,13 @@ impl Aggregator {
             last_key_at: None,
             last_input_at: None,
             last_move_sample: None,
+            last_move_cell: None,
+            last_app_move_cell: None,
+            last_app_move_app: None,
+            trace_enabled: false,
+            trace_shared: None,
+            trace_last_ts: None,
+            trace_last_pos: None,
             speed_window_start: now,
             speed_window_px: 0.0,
             streak_start: None,
@@ -432,6 +481,10 @@ impl Aggregator {
         if paused && !self.paused {
             self.pressed.clear();
             self.recent.clear();
+            // 暂停会跨过一段未知轨迹：恢复后不要用旧格子连线。
+            self.last_move_cell = None;
+            self.last_app_move_cell = None;
+            self.last_app_move_app = None;
         }
         self.paused = paused;
     }
@@ -590,6 +643,34 @@ impl Aggregator {
             usage.px += dist;
             self.frame.apps.entry(app).or_default().px += dist;
         }
+    }
+
+    /// 轨迹记录：开启时按 8ms / 4px 抽稀取光标位置，写入 Shared 缓冲。
+    ///
+    /// 缓冲由 helper 会话循环抽空并通过管道发给主程序；这里只负责采样，
+    /// 不碰文件/数据库（docs/09 约束）。
+    fn record_trace_point(&mut self) {
+        if !self.trace_enabled {
+            return;
+        }
+        let Some(shared) = self.trace_shared.clone() else {
+            return;
+        };
+        let Some((x, y)) = mouse_cursor_pos() else {
+            return;
+        };
+        let now_ts = now_ms() as i64;
+        if !trace_should_sample(self.trace_last_ts, self.trace_last_pos, now_ts, (x, y)) {
+            return;
+        }
+        self.trace_last_ts = Some(now_ts);
+        self.trace_last_pos = Some((x, y));
+        let mut buf = shared.trace_buf.lock();
+        if buf.len() >= TRACE_BUFFER_CAP {
+            buf.remove(0);
+            shared.trace_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        buf.push(TracePoint { ts: now_ts, x, y });
     }
 
     fn record_app_duration(&mut self, now: Instant) {
@@ -759,20 +840,44 @@ impl Aggregator {
                 self.bucket.move_px += dist;
                 self.frame.move_px += dist;
                 self.record_app_move(dist);
-                // 移动热力采样：50ms 一次，避免高频鼠标事件里频繁 GetCursorPos
+                // 移动热力采样：50ms 一次，避免高频鼠标事件里频繁 GetCursorPos。
+                // 0.9.30 起相邻采样点之间补线（线段栅格化），快速移动不再断点。
                 if self.last_move_sample.is_none_or(|last| {
                     at.saturating_duration_since(last) >= Duration::from_millis(50)
                 }) && let Some((gx, gy)) = cursor_grid()
                 {
-                    let cell = gy as usize * GRID_W + gx as usize;
-                    self.move_grid[cell] += 1;
-                    self.bucket.move_grid[cell] += 1;
-                    self.frame.move_grid.push((gx, gy));
+                    let current = (gx, gy);
+                    let cells = match self.last_move_cell {
+                        Some(prev) if prev != current => grid_line(prev, current),
+                        _ => vec![current],
+                    };
+                    for (cx, cy) in &cells {
+                        let cell = *cy as usize * GRID_W + *cx as usize;
+                        self.move_grid[cell] += 1;
+                        self.bucket.move_grid[cell] += 1;
+                        self.frame.move_grid.push((*cx, *cy));
+                    }
+                    self.last_move_cell = Some(current);
                     self.last_move_sample = Some(at);
+
+                    // 前台应用网格同样补线，但只在同一个应用内连：切应用时只记单格。
                     if let Some((agx, agy)) = foreground_client_grid() {
-                        self.record_app_move_grid(agx, agy);
+                        let app = foreground_app_name();
+                        let same_app = app.is_some() && app == self.last_app_move_app;
+                        let app_cells = match (same_app, self.last_app_move_cell) {
+                            (true, Some(prev)) if prev != (agx, agy) => grid_line(prev, (agx, agy)),
+                            _ => vec![(agx, agy)],
+                        };
+                        for (cx, cy) in app_cells {
+                            self.record_app_move_grid(cx, cy);
+                        }
+                        self.last_app_move_cell = Some((agx, agy));
+                        self.last_app_move_app = app;
                     }
                 }
+
+                // 轨迹记录（用户显式开启时）：抽稀采光标位置，交给 helper 会话发送。
+                self.record_trace_point();
             }
             RawEvent::AbsoluteMove { .. } => {
                 self.mouse_events += 1;
@@ -1104,6 +1209,7 @@ pub fn run(
 ) {
     let granularity = shared.bucket_seconds.load(Ordering::Relaxed);
     let mut agg = Aggregator::new(keymap, sink, granularity);
+    agg.trace_shared = Some(shared.clone());
     loop {
         if shared.shutdown_request.load(Ordering::Relaxed) {
             agg.close_bucket(&shared);
@@ -1112,6 +1218,16 @@ pub fn run(
             break;
         }
         agg.set_paused(shared.paused.load(Ordering::Relaxed));
+        // 轨迹开关：关闭时丢弃缓冲与抽稀状态，重新开启会从下一个点开始。
+        let trace_enabled = shared.trace_enabled.load(Ordering::Relaxed);
+        if trace_enabled != agg.trace_enabled {
+            agg.trace_enabled = trace_enabled;
+            if !trace_enabled {
+                agg.trace_last_ts = None;
+                agg.trace_last_pos = None;
+                shared.trace_buf.lock().clear();
+            }
+        }
         if shared.reset_request.swap(false, Ordering::Relaxed) {
             // 先把当前桶落盘，再重置会话，避免未满桶数据丢失
             agg.close_bucket(&shared);
@@ -1156,6 +1272,26 @@ pub fn run(
 #[cfg(windows)]
 fn cursor_grid() -> Option<(u8, u8)> {
     super::windows_raw::cursor_grid()
+}
+
+#[cfg(windows)]
+fn mouse_cursor_pos() -> Option<(i32, i32)> {
+    super::windows_raw::cursor_pos()
+}
+
+#[cfg(not(windows))]
+fn mouse_cursor_pos() -> Option<(i32, i32)> {
+    None
+}
+
+#[cfg(windows)]
+fn foreground_app_name() -> Option<String> {
+    foreground::current_app()
+}
+
+#[cfg(not(windows))]
+fn foreground_app_name() -> Option<String> {
+    None
 }
 
 #[cfg(not(windows))]
@@ -1614,5 +1750,35 @@ mod tests {
             agg.bucket.pair_gap.get(&(((pair as u64) << 3) | 2)),
             Some(&1)
         );
+    }
+
+    #[test]
+    fn grid_line_includes_both_ends() {
+        let line = grid_line((2, 3), (7, 3));
+        assert_eq!(line.first(), Some(&(2, 3)));
+        assert_eq!(line.last(), Some(&(7, 3)));
+        assert_eq!(line.len(), 6, "水平线应覆盖 2..=7 共 6 格");
+    }
+
+    #[test]
+    fn grid_line_handles_diagonal_and_reverse() {
+        let line = grid_line((0, 0), (5, 5));
+        assert_eq!(line.len(), 6, "45° 对角线逐格");
+        assert!(line.contains(&(3, 3)));
+        let reverse = grid_line((5, 5), (0, 0));
+        assert_eq!(reverse.first(), Some(&(5, 5)));
+        assert_eq!(reverse.last(), Some(&(0, 0)));
+    }
+
+    #[test]
+    fn grid_line_single_point() {
+        assert_eq!(grid_line((4, 4), (4, 4)), vec![(4, 4)]);
+    }
+
+    #[test]
+    fn grid_line_spans_screen_width() {
+        // 快速横扫：起点和终点之间必须补齐中间格子（0.9.30 热力图断点修复）。
+        let line = grid_line((0, 9), (31, 9));
+        assert_eq!(line.len(), 32);
     }
 }

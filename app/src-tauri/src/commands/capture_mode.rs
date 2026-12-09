@@ -18,9 +18,7 @@ where
 }
 
 #[tauri::command]
-pub async fn get_capture_mode_status(
-    app: tauri::AppHandle,
-) -> Result<CaptureModeStatus, String> {
+pub async fn get_capture_mode_status(app: tauri::AppHandle) -> Result<CaptureModeStatus, String> {
     // 该状态会查询计划任务（schtasks /Query /XML）和前台窗口权限；
     // 不能占用 Tauri IPC 线程，否则 2 秒轮询会周期性卡 UI。
     tauri::async_runtime::spawn_blocking(move || {

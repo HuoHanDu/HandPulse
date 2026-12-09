@@ -319,3 +319,24 @@ export interface PadStats {
   buttons: PadButtonStat[];
 }
 
+/* ------------------------------------------------------------------ */
+/* 鼠标轨迹（0.9.30 POC，默认关闭，仅本机）                              */
+/* ------------------------------------------------------------------ */
+
+/** 轨迹采样点：虚拟桌面屏幕坐标（可能为负）+ epoch 毫秒。 */
+export interface TracePoint {
+  ts: number;
+  x: number;
+  y: number;
+}
+
+/** `get_trajectory` 的返回结构（camelCase，与 Rust TrajectoryView 对齐）。 */
+export interface TrajectoryView {
+  /** 已按 ts 升序 */
+  points: TracePoint[];
+  /** 因 max_points 降采样 */
+  truncated: boolean;
+  startTs: number | null;
+  endTs: number | null;
+}
+
