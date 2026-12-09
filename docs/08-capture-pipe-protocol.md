@@ -161,19 +161,21 @@ helper                                   main
 handpulse-capture-helper [--helper] [--simulate] [--pipe <name>]
                          [--client-timeout <secs>] [--hello-timeout <secs>]
 handpulse-capture-helper --echo-test [--duration <secs>] [--quiet] [--pipe <name>]
-handpulse-capture-helper --configure-autostart | --remove-autostart
+handpulse-capture-helper --register-capture-task | --configure-autostart | --remove-autostart
 ```
 
 - `--simulate`：脚本事件代替真实键鼠（端到端测试/手动演示，不写库、不联网）；
 - `--echo-test`：测试客户端，连上 helper 打印帧统计（Phase 3 会被 `CaptureClient` 取代）；
-- `--configure-autostart`：注册 `HandPulse-Capture` 计划任务并清理旧任务（一次 UAC）；
+- `--register-capture-task`（0.9.29）：注册**按需任务**（无 `LogonTrigger`）并立即触发一次（一次 UAC）；
+- `--configure-autostart`：注册**登录任务**（带 `LogonTrigger`）并清理旧任务（一次 UAC）；
 - `--remove-autostart`：删除采集组件任务与旧任务（一次 UAC）。
 
 退出码：`0` 正常；`1` 其他错误；`2` 已有实例在运行；`3` 等客户端 / 等 Hello 超时。
 
-权限：**release 的 helper 带 `requireAdministrator` 清单**（直接双击也会提权）；debug 构建
-不带清单（否则 `cargo test` 的 bin 测试进程会因 os error 740 起不来），开发时的提权由
-主程序的 `runas` / 计划任务完成。
+权限（0.9.29 起）：helper 清单是 **asInvoker**，是否以管理员权限运行由**启动方式**决定——
+普通 `CreateProcess` 启动 = 普通权限采集（standard 模式，不弹 UAC）；计划任务
+`HandPulse-Capture`（`RunLevel=HighestAvailable`）启动 = 管理员采集（full 模式，不弹 UAC）。
+debug / release 行为一致。详见 [docs/12](12-capture-privilege-modes.md) §2。
 
 ## 11. Phase 3 客户端行为（主程序侧）
 
@@ -252,14 +254,12 @@ Phase 4 待办：helper 加 `requireAdministrator` 清单、主程序 `asInvoker
 | 进程 | 清单 | 启动方式 | 说明 |
 |---|---|---|---|
 | `handpulse.exe` | asInvoker（无管理员清单） | HKCU Run、手动双击 | UI / 数据库 / 更新，不再提权 |
-| `handpulse-capture-helper.exe` | release：`requireAdministrator`；debug：无清单 | 计划任务 / `runas` | 只做采集与管道，不联网、不写库 |
+| `handpulse-capture-helper.exe` | **asInvoker**（0.9.29 起，debug/release 一致） | 计划任务（full）/ 普通 CreateProcess（standard） | 只做采集与管道，不联网、不写库 |
 
-主程序 `build.rs` 不再给 release 加管理员清单；helper `build.rs` 用
-`/MANIFEST:EMBED` + `/MANIFESTUAC:level='requireAdministrator'` 嵌入（只对 release）。
-
-> 为什么不用 `/MANIFESTINPUT`：link.exe 自动生成的片段里已有
-> `requestedExecutionLevel level="asInvoker"`，两份清单合并会报
-> `c1010001: Values of attribute "level" not equal`。
+helper 是否管理员由启动方式决定：计划任务 `RunLevel=HighestAvailable` → 管理员采集；
+主程序普通 `CreateProcess` → 普通权限采集。helper 的 `build.rs` 只保留
+`/MANIFEST:EMBED`（link.exe 默认清单即 `asInvoker`），不再嵌 `requireAdministrator`。
+采集模式与偏好见 [docs/12](12-capture-privilege-modes.md)。
 
 ### 15.2 启动项
 
@@ -268,20 +268,22 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Run
   名称：HandPulse
   值：  "<install>\handpulse.exe" --autostart        （普通权限）
 
-计划任务：HandPulse-Capture
-  触发器：当前用户登录
-  运行级别：HighestAvailable（管理员）
+计划任务：HandPulse-Capture（同一任务两种形态，RunLevel 恒 HighestAvailable）
+  按需任务：无触发器        —— 完整采集但未开自启，主程序启动时 /Run 触发
+  登录任务：当前用户登录触发 —— 完整采集 + 开机自启，登录后静默启动管理员 helper
   动作：  "<install>\handpulse-capture-helper.exe" --helper
   其他：  多实例 IgnoreNew、无执行时限（PT0S）、失败 1 分钟后重试 3 次
 ```
 
-- 首次开启（设置页开关或手动）会调用 `handpulse-capture-helper.exe --configure-autostart`，
-  弹**一次** UAC 注册任务；之后登录自启不再弹 UAC；
+- 注册/修改任务都由 helper 自己执行（因此各弹**一次** UAC）：
+  `--register-capture-task`（按需任务）、`--configure-autostart`（登录任务）、
+  `--remove-autostart`（删除任务）；主程序 asInvoker 只做 `schtasks /Query`、`/Run`；
+- 完整采集 + 不开自启：只注册按需任务，主程序启动/重连时 `/Run` 触发，不弹 UAC；
+- 完整采集 + 开自启：任务改为带 `LogonTrigger`，登录后静默启动管理员 helper；
+- 普通采集：主程序直接普通权限启动 helper，不注册最高权限任务、不弹 UAC；
+- 关闭自启：删 HKCU Run；若任务带 `LogonTrigger`，helper 一次 UAC 改回按需任务；
 - 注册时删除旧任务 `HandPulse-Autostart`（旧版“整程序管理员启动”）；helper 每次以管理员
-  启动时也会顺手清理一次；
-- 主程序启动时执行 `schtasks /Run /TN HandPulse-Capture` 唤醒采集组件；`CaptureClient`
-  连接失败时每 10s 重试触发一次（helper 崩溃/任务未启动的恢复路径）；
-- 关闭自启：删 HKCU Run + 调 helper `--remove-autostart`（一次 UAC）删任务。
+  启动时也会顺手清理一次。
 
 ### 15.3 退出与异常（Phase 4 行为）
 

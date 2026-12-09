@@ -1,9 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { HP } from '../mock/mock';
 import type {
-  Bucket, DetailPage, DetailRowView, GridCell, Heatmap, HeatmapChart, HeatType,
-  Histogram, HistogramChart, HistDim, KeyStat, KeyboardData, LineSeries, MouseData,
-  MouseStats, PadStats, PatternStats, RangeKey, Settings, StatsData, Summary, AppStat, AppDetail
+  Bucket, CaptureMode, CaptureModeStatus, CapturePrefsView, DetailPage, DetailRowView,
+  GridCell, Heatmap, HeatmapChart, HeatType, Histogram, HistogramChart, HistDim, KeyStat,
+  KeyboardData, LineSeries, MouseData, MouseStats, PadStats, PatternStats, RangeKey, Settings,
+  StatsData, Summary, AppStat, AppDetail
 } from './types';
 
 /**
@@ -759,6 +760,70 @@ export function getAutostartStatus(): Promise<boolean> {
 
 export function setAutostart(enabled: boolean): Promise<boolean> {
   return call('set_autostart', { enabled }, () => enabled);
+}
+
+/* ---------------- 采集权限模式 ---------------- */
+
+/** 首次/重新征询时的选择；`later` 只在本次进程内按普通采集运行，不写入配置。 */
+export type CaptureModeChoice = CaptureMode | 'later';
+
+/** 浏览器 dev 的合理 fallback：普通采集、无需征询、未连接。 */
+function mockCaptureModeStatus(patch: Partial<CaptureModeStatus> = {}): CaptureModeStatus {
+  return {
+    captureMode: 'standard',
+    effectiveMode: 'standard',
+    helperConnected: false,
+    helperElevated: null,
+    taskRegistered: false,
+    taskLogonEnabled: false,
+    autostartEnabled: false,
+    starting: false,
+    needsConsent: false,
+    corrupt: false,
+    foregroundElevated: false,
+    uipiSuspected: false,
+    error: null,
+    ...patch
+  };
+}
+
+export function getCaptureModeStatus(): Promise<CaptureModeStatus> {
+  return call('get_capture_mode_status', undefined, () => mockCaptureModeStatus());
+}
+
+export function getCapturePrefs(): Promise<CapturePrefsView> {
+  return call('get_capture_prefs', undefined, () => ({
+    captureMode: 'standard',
+    consentSchema: 1,
+    needsConsent: false,
+    corrupt: false
+  }));
+}
+
+export function setCapturePrefs(mode: CaptureModeChoice): Promise<CaptureModeStatus> {
+  return call('set_capture_prefs', { mode }, () =>
+    mockCaptureModeStatus({
+      captureMode: mode === 'later' ? null : mode,
+      effectiveMode: mode === 'full' ? 'full' : 'standard'
+    })
+  );
+}
+
+export function setCaptureMode(mode: CaptureMode): Promise<CaptureModeStatus> {
+  return call('set_capture_mode', { mode }, () =>
+    mockCaptureModeStatus({ captureMode: mode, effectiveMode: mode })
+  );
+}
+
+export function elevateCapture(): Promise<CaptureModeStatus> {
+  return call('elevate_capture', undefined, () =>
+    mockCaptureModeStatus({
+      captureMode: 'full',
+      effectiveMode: 'full',
+      helperConnected: true,
+      helperElevated: true
+    })
+  );
 }
 
 export function setSettings(bucketSeconds: number, retentionDays: number): Promise<Settings> {

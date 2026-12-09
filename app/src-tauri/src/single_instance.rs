@@ -12,7 +12,11 @@ fn instance() -> &'static Mutex<Option<usize>> {
 }
 
 /// 交出单实例锁，让提权重启的新进程可以正常启动。
+///
+/// 0.9.29 起主程序不再需要“整程序提权重启”（采集权限由 helper 启动方式决定），
+/// 因此该函数暂时没有调用方；保留实现供未来维护/调试命令使用。
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn release() {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     if let Ok(mut slot) = instance().lock()

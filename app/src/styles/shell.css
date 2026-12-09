@@ -211,3 +211,70 @@ body[data-route="mouse"] .tape, body[data-route="stats"] .tape, body[data-route=
   .capture-banner-copy span{white-space:normal}
   .capture-banner-actions{margin-left:38px}
 }
+
+/* ---------- 采集模式：顶部状态 dot ---------- */
+.live-dot.is-starting{background:#f59e0b}
+.live-dot.is-starting::after{border-color:rgba(245,158,11,.5);animation-duration:1.1s}
+.live-dot.is-standard{background:#6fa6ff}
+.live-dot.is-standard::after{border-color:rgba(111,166,255,.42)}
+
+/* 刚启动 / 刚切换模式：启动中提示（无可操作按钮，避免重复点击） */
+.capture-banner.is-starting{background:#0d1420;border-bottom-color:#1e2f45;color:#9fb6cf}
+.capture-banner.is-starting .capture-banner-icon{background:#1f6feb;color:#eaf2ff}
+.capture-banner.is-starting .capture-banner-copy b{color:#d7e6f7}
+.capture-banner.is-starting .capture-banner-copy span{color:#93a9c2}
+
+/* 普通采集 + 前台管理员窗口：信息态提示条（和未连接的黄色警告区分） */
+.capture-banner.is-mode{background:#081221;border-bottom-color:#183253;color:#a8c8ee}
+.capture-banner.is-mode .capture-banner-icon{background:#2997ff;color:#001320}
+.capture-banner.is-mode .capture-banner-copy b{color:#cfe4ff}
+.capture-banner.is-mode .capture-banner-copy span{color:#8fb2d6}
+.capture-banner.is-mode .capture-banner-primary{background:#2997ff;border-color:#2997ff;color:#001320}
+.capture-banner.is-mode .capture-banner-primary:hover{filter:brightness(1.08)}
+
+/* ---------- 首次采集模式选择弹窗 ---------- */
+.capture-mode-dialog{
+  position:fixed;inset:0;z-index:55;display:flex;align-items:center;justify-content:center;
+  padding:24px;background:rgba(0,0,0,.82);backdrop-filter:blur(10px);
+}
+.capture-mode-panel{
+  width:min(560px,100%);max-height:calc(100vh - 48px);overflow-y:auto;
+  padding:26px 26px 20px;border-radius:20px;border:1px solid rgba(255,255,255,.14);
+  background:#0d0d0f;box-shadow:0 40px 100px rgba(0,0,0,.7);
+}
+.capture-mode-title{margin:0;font-size:20px;font-weight:600;letter-spacing:-.02em;color:#f5f5f7}
+.capture-mode-lead{margin-top:6px;font-size:13px;line-height:1.6;color:#8e8e93}
+.capture-mode-corrupt{
+  margin-top:14px;padding:9px 12px;border-radius:10px;font-size:12px;line-height:1.5;
+  border:1px solid rgba(245,158,11,.35);background:#151108;color:#e7c47a;
+}
+.capture-mode-options{display:flex;flex-direction:column;gap:10px;margin-top:18px}
+.capture-mode-option{
+  display:flex;align-items:flex-start;gap:12px;width:100%;text-align:left;
+  padding:14px 16px;border-radius:14px;border:1px solid rgba(255,255,255,.10);
+  background:#111113;transition:background .15s ease,border-color .15s ease;
+}
+.capture-mode-option:hover:not(:disabled){background:#17171a;border-color:rgba(255,255,255,.26)}
+.capture-mode-option.is-primary{border-color:rgba(41,151,255,.38);background:#0b1520}
+.capture-mode-option.is-primary:hover:not(:disabled){border-color:rgba(41,151,255,.7);background:#0d1a29}
+.capture-mode-option:disabled{opacity:.55;cursor:default}
+.capture-mode-option-mark{
+  position:relative;flex:0 0 16px;width:16px;height:16px;margin-top:2px;border-radius:50%;
+  border:1px solid rgba(255,255,255,.30);
+}
+.capture-mode-option.is-primary .capture-mode-option-mark{border-color:#2997ff}
+.capture-mode-option.is-primary .capture-mode-option-mark::after{
+  content:'';position:absolute;inset:3px;border-radius:50%;background:#2997ff;
+}
+.capture-mode-option-copy{display:flex;flex-direction:column;min-width:0}
+.capture-mode-option-title{font-size:15px;font-weight:600;letter-spacing:-.01em;color:#f5f5f7}
+.capture-mode-option-desc{margin-top:3px;font-size:13px;line-height:1.55;color:#a1a1a6}
+.capture-mode-foot{margin-top:14px;font-size:12px;line-height:1.55;color:#6f6f74}
+
+/* 分段的禁用态（设置页切换采集模式时） */
+.seg button:disabled{opacity:.45;cursor:not-allowed}
+
+@media (max-width:900px){
+  .capture-mode-dialog{padding:14px}
+  .capture-mode-panel{padding:20px 18px 16px;border-radius:16px}
+}

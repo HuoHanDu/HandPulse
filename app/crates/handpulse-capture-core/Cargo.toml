@@ -1,6 +1,6 @@
 [package]
 name = "handpulse-capture-core"
-version = "0.9.28"
+version = "0.9.29"
 edition = "2024"
 description = "HandPulse 采集核心：Raw Input / 低级钩子 / 前台识别 / 手柄 / 聚合（不依赖 Tauri）"
 

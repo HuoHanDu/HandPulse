@@ -42,6 +42,12 @@ pub struct EchoSummary {
     pub frames: BTreeMap<String, u64>,
     pub buckets: Vec<BucketSummary>,
     pub acks: u64,
+    /// LiveFrame 累加的移动距离（px），用于确认 Raw Input 的移动采集是否工作。
+    pub move_px: f64,
+    /// 带移动增量的 LiveFrame 数。
+    pub move_frames: u64,
+    /// 移动热力采样数（每 50ms 一次）。
+    pub move_samples: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -157,14 +163,23 @@ fn observe(
     match HelperMessage::decode(frame)? {
         HelperMessage::Live(live) => {
             summary.count(kind);
+            let moved = live.dx != 0 || live.dy != 0;
+            if moved {
+                summary.move_frames += 1;
+                summary.move_px += ((live.dx as f64).powi(2) + (live.dy as f64).powi(2)).sqrt();
+            }
+            summary.move_samples += live.move_grid.len() as u64;
             log(
                 options,
                 &format!(
-                    "LiveFrame seq={} keys={} clicks={} apps={} ({}B)",
+                    "LiveFrame seq={} keys={} clicks={} apps={} dx={} dy={} moveGrid={} ({}B)",
                     live.seq,
                     live.keys.len(),
                     live.clicks.iter().sum::<u32>(),
                     live.apps.len(),
+                    live.dx,
+                    live.dy,
+                    live.move_grid.len(),
                     bytes
                 ),
             );

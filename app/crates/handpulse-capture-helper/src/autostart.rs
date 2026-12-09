@@ -1,8 +1,17 @@
-//! 计划任务注册：`HandPulse-Capture`（登录触发、管理员权限）。
+//! 计划任务注册：`HandPulse-Capture`（`RunLevel` 恒为 `HighestAvailable`，两种形态）。
 //!
-//! 只有 `--configure-autostart` / `--remove-autostart` 会走到这里；helper 带
-//! `requireAdministrator` 清单，所以这两个模式会弹一次 UAC，这正是设计要的
-//! “首次配置只提权一次”。主程序全程 asInvoker。
+//! helper 自身是 asInvoker 清单，**是否以管理员权限运行由启动方式决定**：
+//! - 普通 `CreateProcess` 启动 → 普通权限采集（主程序 standard 模式）；
+//! - 本模块注册的计划任务启动 → 管理员采集（主程序 full 模式；由任务计划程序静默启动）。
+//!
+//! 同一个任务名有两种形态（docs/12 §4）：
+//! - **按需任务**：无 `LogonTrigger`，主程序启动时用 `schtasks /Run` 触发；
+//! - **登录任务**：带当前用户 SID 的 `LogonTrigger`，登录 Windows 后静默启动。
+//!
+//! 会走到这里的只有三个 CLI 模式，且都是「注册/修改任务」这类需要管理员权限的动作，
+//! 因此各自弹一次 UAC：`--register-capture-task`（按需任务）、
+//! `--configure-autostart`（登录任务）、`--remove-autostart`（删除任务）。
+//! 主程序全程 asInvoker，只做 `schtasks /Query`、`/Run`。
 
 use std::path::Path;
 
@@ -12,8 +21,23 @@ use crate::HelperError;
 pub const CAPTURE_TASK: &str = "HandPulse-Capture";
 /// 旧版「整个 HandPulse 以管理员启动」的计划任务，注册新任务时顺手清理。
 pub const LEGACY_TASK: &str = "HandPulse-Autostart";
+/// 注册**按需任务**（无 LogonTrigger）并立即触发一次。
+///
+/// 主程序按这个字符串调用（docs/12 §4），不要改。
+pub const REGISTER_ARG: &str = "--register-capture-task";
+/// 注册**登录任务**（带 LogonTrigger）并立即触发一次。
+pub const AUTOSTART_ARG: &str = "--configure-autostart";
+/// 删除采集组件任务与旧任务。
+pub const REMOVE_ARG: &str = "--remove-autostart";
 
-pub fn task_xml(exe: &str, user: &str) -> String {
+/// 生成 `HandPulse-Capture` 任务定义（UTF-16 写入磁盘后交给 `schtasks /Create`）。
+///
+/// - `with_logon = true`：登录任务，保留 `LogonTrigger`；
+/// - `with_logon = false`：按需任务，`<Triggers />` 为空（**不能**残留 `LogonTrigger`，
+///   否则关闭开机自启后任务仍会在登录时把管理员 helper 拉起来）；
+/// - `RunLevel` 恒为 `HighestAvailable`：任务启动的 helper 才是管理员采集；
+/// - `Command` 固定为 helper 自身路径、`Arguments` 固定为 `--helper`（安全审计要求）。
+pub fn task_xml(exe: &str, user: &str, with_logon: bool) -> String {
     let workdir = Path::new(exe)
         .parent()
         .map(|p| p.to_string_lossy().to_string())
@@ -21,19 +45,33 @@ pub fn task_xml(exe: &str, user: &str) -> String {
     let exe = xml_escape(exe);
     let user = xml_escape(user);
     let workdir = xml_escape(&workdir);
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>HandPulse 采集组件：登录后以管理员权限启动</Description>
-    <URI>\{task}</URI>
-  </RegistrationInfo>
-  <Triggers>
+    let (triggers, description) = if with_logon {
+        (
+            format!(
+                r#"<Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
       <UserId>{user}</UserId>
     </LogonTrigger>
-  </Triggers>
+  </Triggers>"#
+            ),
+            "HandPulse 采集组件：登录后以管理员权限启动",
+        )
+    } else {
+        // 按需任务：没有登录触发器，只由主程序 `schtasks /Run` 触发。
+        (
+            "<Triggers />".to_string(),
+            "HandPulse 采集组件：按需以管理员权限启动",
+        )
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>{description}</Description>
+    <URI>\{task}</URI>
+  </RegistrationInfo>
+  {triggers}
   <Principals>
     <Principal id="Author">
       <UserId>{user}</UserId>
@@ -74,6 +112,8 @@ pub fn task_xml(exe: &str, user: &str) -> String {
 </Task>
 "#,
         task = CAPTURE_TASK,
+        description = description,
+        triggers = triggers,
         user = user,
         exe = exe,
         workdir = workdir,
@@ -113,8 +153,14 @@ fn xml_escape(value: &str) -> String {
 }
 
 /// 注册/更新采集组件任务、清理旧任务并立即启动一次。
+///
+/// - `with_logon = false`：按需任务（`--register-capture-task`，完整采集但不开自启）；
+/// - `with_logon = true`：登录任务（`--configure-autostart`，完整采集 + 开机自启）。
+///
+/// 两种形态走完全相同的流程（写 UTF-16 XML → `schtasks /Create /F` → 清理 LEGACY_TASK →
+/// 收紧任务 ACL → `/Run` 触发一次），因此这里合并为一个函数，避免两条路径的行为漂移。
 #[cfg(windows)]
-pub fn configure() -> Result<(), HelperError> {
+pub fn register_task(with_logon: bool) -> Result<(), HelperError> {
     let exe = std::env::current_exe()
         .map_err(|e| HelperError::Internal(format!("无法定位采集组件路径：{e}")))?;
     // UserId 优先用 SID：中文计算机名/用户名在 GBK 控制台输出里会被 UTF-8 解码破坏，
@@ -123,9 +169,15 @@ pub fn configure() -> Result<(), HelperError> {
     let user = current_user_sid()
         .map(Ok)
         .unwrap_or_else(current_user_name)?;
-    let xml = task_xml(&exe.to_string_lossy(), &user);
+    let xml = task_xml(&exe.to_string_lossy(), &user, with_logon);
+    // 日志沿用各自的 CLI 名字，方便按模式排查（登录任务仍是 "configure-autostart"）。
+    let mode = if with_logon {
+        "configure-autostart"
+    } else {
+        "register-capture-task"
+    };
     crate::diag::log(format!(
-        "configure-autostart exe={} user={user}",
+        "{mode} with_logon={with_logon} exe={} user={user}",
         exe.display()
     ));
     let xml_path =
@@ -180,7 +232,7 @@ pub fn cleanup_legacy_task() {
 pub fn cleanup_legacy_task() {}
 
 #[cfg(not(windows))]
-pub fn configure() -> Result<(), HelperError> {
+pub fn register_task(_with_logon: bool) -> Result<(), HelperError> {
     Err(HelperError::Internal("仅 Windows 支持计划任务".into()))
 }
 
@@ -348,12 +400,11 @@ fn write_utf16_file(path: &Path, text: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    const HELPER_EXE: &str = r"C:\Program Files\HandPulse & Co\handpulse-capture-helper.exe";
+
     #[test]
     fn task_xml_contains_helper_command_and_admin() {
-        let xml = task_xml(
-            r"C:\Program Files\HandPulse & Co\handpulse-capture-helper.exe",
-            r"DOMAIN\user",
-        );
+        let xml = task_xml(HELPER_EXE, r"DOMAIN\user", true);
         assert!(xml.contains(&format!("<URI>\\{CAPTURE_TASK}</URI>")));
         assert!(xml.contains(
             r"<Command>C:\Program Files\HandPulse &amp; Co\handpulse-capture-helper.exe</Command>"
@@ -362,12 +413,71 @@ mod tests {
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(xml.contains("<RestartOnFailure>"));
+        assert!(xml.contains("<AllowStartOnDemand>true</AllowStartOnDemand>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
         assert!(xml.contains(r"<UserId>DOMAIN\user</UserId>"));
         assert!(
             xml.contains(
                 r"<WorkingDirectory>C:\Program Files\HandPulse &amp; Co</WorkingDirectory>"
             )
         );
+    }
+
+    #[test]
+    fn logon_task_xml_has_logon_trigger() {
+        let xml = task_xml(HELPER_EXE, r"S-1-5-21-1-2-3-1001", true);
+        assert!(
+            xml.contains("<LogonTrigger>"),
+            "登录任务必须有 LogonTrigger：\n{xml}"
+        );
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+    }
+
+    #[test]
+    fn on_demand_task_xml_has_no_logon_trigger() {
+        // 按需任务：关闭开机自启后任务仍在，但**不能**被登录拉起。
+        let xml = task_xml(HELPER_EXE, r"S-1-5-21-1-2-3-1001", false);
+        assert!(
+            !xml.contains("LogonTrigger"),
+            "按需任务不能残留 LogonTrigger：\n{xml}"
+        );
+        assert!(xml.contains("<Triggers />"), "按需任务应是空 Triggers");
+        // 其余行为保持：管理员权限、helper 路径、固定 --helper。
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains(
+            r"<Command>C:\Program Files\HandPulse &amp; Co\handpulse-capture-helper.exe</Command>"
+        ));
+        assert!(xml.contains("<Arguments>--helper</Arguments>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<RestartOnFailure>"));
+        assert!(xml.contains("<AllowStartOnDemand>true</AllowStartOnDemand>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        assert!(xml.contains(&format!("<URI>\\{CAPTURE_TASK}</URI>")));
+    }
+
+    #[test]
+    fn task_xml_two_forms_only_differ_in_trigger_and_description() {
+        // 两种形态共用同一套 Principals/Settings/Actions，避免行为漂移。
+        fn from_principals(xml: &str) -> &str {
+            let index = xml
+                .find("<Principals>")
+                .expect("任务 XML 应当有 Principals");
+            &xml[index..]
+        }
+        let logon = task_xml(HELPER_EXE, "S-1-5-21-1-2-3-1001", true);
+        let on_demand = task_xml(HELPER_EXE, "S-1-5-21-1-2-3-1001", false);
+        assert_eq!(from_principals(&logon), from_principals(&on_demand));
+    }
+
+    #[test]
+    fn cli_args_match_docs_contract() {
+        // 主程序按这些字符串调用 helper（docs/12 §4），改动会破坏契约。
+        assert_eq!(REGISTER_ARG, "--register-capture-task");
+        assert_eq!(AUTOSTART_ARG, "--configure-autostart");
+        assert_eq!(REMOVE_ARG, "--remove-autostart");
+        assert_eq!(CAPTURE_TASK, "HandPulse-Capture");
+        assert_eq!(LEGACY_TASK, "HandPulse-Autostart");
     }
 
     #[test]
@@ -414,7 +524,11 @@ mod tests {
     fn task_xml_accepts_sid_user_id() {
         // 中文计算机名场景：UserId 用 SID（纯 ASCII），避免 GBK/UTF-8 解码问题。
         let sid = "S-1-5-21-1443674884-1244615347-3849628151-1001";
-        let xml = task_xml(r"C:\Tools\HandPulse\handpulse-capture-helper.exe", sid);
+        let xml = task_xml(
+            r"C:\Tools\HandPulse\handpulse-capture-helper.exe",
+            sid,
+            true,
+        );
         assert!(xml.contains(&format!("<UserId>{sid}</UserId>")));
         assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));

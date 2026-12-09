@@ -109,6 +109,34 @@ export interface CaptureStats {
   storageError: string | null;
 }
 
+/** 采集组件权限模式：full = 管理员采集，standard = 普通采集。 */
+export type CaptureMode = 'full' | 'standard';
+
+/** `get_capture_mode_status` 的返回结构（camelCase，与 Rust CaptureModeStatus 对齐）。 */
+export interface CaptureModeStatus {
+  captureMode: CaptureMode | null;
+  effectiveMode: CaptureMode;
+  helperConnected: boolean;
+  helperElevated: boolean | null;
+  taskRegistered: boolean;
+  taskLogonEnabled: boolean;
+  autostartEnabled: boolean;
+  starting: boolean;
+  needsConsent: boolean;
+  corrupt: boolean;
+  foregroundElevated: boolean;
+  uipiSuspected: boolean;
+  error: string | null;
+}
+
+/** `get_capture_prefs` 的返回结构：原始提取后的采集偏好视图。 */
+export interface CapturePrefsView {
+  captureMode: CaptureMode | null;
+  consentSchema: number;
+  needsConsent: boolean;
+  corrupt: boolean;
+}
+
 export interface TopKey {
   label: string;
   count: number;

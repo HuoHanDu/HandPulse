@@ -1,6 +1,6 @@
 [package]
 name = "handpulse-capture-helper"
-version = "0.9.28"
+version = "0.9.29"
 edition = "2024"
 description = "HandPulse 采集组件：Raw Input / 钩子 / 前台识别 / 聚合 + 命名管道（不链接 Tauri）"
 
@@ -13,8 +13,9 @@ name = "handpulse-capture-helper"
 path = "src/main.rs"
 
 # 约束（docs/07 §8.4 / §11）：
-# - 不链接 tauri / wry / reqwest，不打开 SQLite，不执行外部命令；
-# - 管理员清单在 Phase 4 加，Phase 2 先以普通权限跑通管道与端到端测试。
+# - 不链接 tauri / wry / reqwest，不打开 SQLite，不执行任意外部命令；
+# - 清单为 asInvoker（0.9.29 起，见 build.rs）：是否管理员由启动方式决定，
+#   普通启动 → 普通权限采集；计划任务（HighestAvailable）启动 → 管理员采集。
 
 [dependencies]
 handpulse-capture-core = { path = "../handpulse-capture-core" }
