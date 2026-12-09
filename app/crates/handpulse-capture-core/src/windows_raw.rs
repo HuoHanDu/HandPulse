@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -22,7 +23,8 @@ use windows::Win32::UI::Input::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
     GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, HWND_MESSAGE, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_INPUT,
+    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_INPUT,
     WM_INPUT_DEVICE_CHANGE,
 };
 use windows::core::w;
@@ -118,7 +120,75 @@ fn register(hwnd: HWND) -> Result<(), String> {
         RegisterRawInputDevices(&devices, std::mem::size_of::<RAWINPUTDEVICE>() as u32)
             .map_err(|e| format!("RegisterRawInputDevices 失败：{e}"))?;
     }
+    // 重新注册（首次 / 显示器变更 / 设备变更）后绝对坐标原点作废，避免第一帧出现大跳变。
+    reset_absolute_origin();
     Ok(())
+}
+
+/// 绝对坐标鼠标（远程桌面 / 触摸板 / 数位板）的上一次屏幕位置。
+///
+/// 只在 Raw Input 单线程里使用，互斥量开销可以忽略；保留互斥量是为了让
+/// `absolute_move_delta` 之类的纯函数易于测试、也避免静态可变全局。
+fn last_absolute_cursor() -> &'static Mutex<Option<(i32, i32)>> {
+    static SLOT: OnceLock<Mutex<Option<(i32, i32)>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn reset_absolute_origin() {
+    *last_absolute_cursor()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = None;
+}
+
+/// 绝对坐标所覆盖的屏幕范围：(left, top, width, height)。
+fn screen_bounds(virtual_desktop: bool) -> (i32, i32, i32, i32) {
+    unsafe {
+        if virtual_desktop {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        } else {
+            (
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN),
+            )
+        }
+    }
+}
+
+/// 纯函数：把 0..65535 的绝对坐标映射到屏幕像素。
+///
+/// 分母用 65536 而不是 65535：65535 是坐标上界（含），除以 65535 会让最大值落到
+/// width（越界一个像素），除以 65536 则最大值落在 width-1。
+pub fn absolute_screen_pos(x: i32, y: i32, bounds: (i32, i32, i32, i32)) -> (i32, i32) {
+    let (left, top, width, height) = bounds;
+    let width = width.max(1) as i64;
+    let height = height.max(1) as i64;
+    let x = (x.clamp(0, 65535) as i64 * width / 65536) as i32;
+    let y = (y.clamp(0, 65535) as i64 * height / 65536) as i32;
+    (left + x, top + y)
+}
+
+/// 纯函数：由「上一次绝对位置 + 当前绝对位置」得到移动增量。
+///
+/// 返回 `(新的上一次位置, 可选增量)`；第一次采样只记录原点，不产生增量。
+#[allow(clippy::type_complexity)]
+pub fn absolute_move_delta(
+    prev: Option<(i32, i32)>,
+    current: (i32, i32),
+) -> (Option<(i32, i32)>, Option<(i32, i32)>) {
+    match prev {
+        Some((prev_x, prev_y)) => {
+            let delta = (current.0 - prev_x, current.1 - prev_y);
+            (Some(current), (delta != (0, 0)).then_some(delta))
+        }
+        None => (Some(current), None),
+    }
 }
 
 unsafe fn read_raw_input(
@@ -247,21 +317,43 @@ unsafe fn read_raw_input(
             }
             let absolute =
                 (mouse.usFlags.0 & (MOUSE_MOVE_ABSOLUTE.0 | MOUSE_VIRTUAL_DESKTOP.0)) != 0;
-            if mouse.lLastX != 0 || mouse.lLastY != 0 {
-                if absolute {
-                    // RDP/绘图板/虚拟桌面：lLastX/lLastY 是绝对坐标，不能当增量用
+            if absolute {
+                // 远程桌面 / 触摸板 / 数位板 / 虚拟桌面：lLastX/lLastY 是 0..65535 的绝对坐标，
+                // 不能当增量用。以前直接丢成 AbsoluteMove（“移动统计不到”），现在映射到屏幕
+                // 坐标后与上一次位置相减，还原成正常的移动事件。
+                let virtual_desktop = (mouse.usFlags.0 & MOUSE_VIRTUAL_DESKTOP.0) != 0;
+                let bounds = screen_bounds(virtual_desktop);
+                if bounds.2 <= 0 || bounds.3 <= 0 {
                     send(tx, shared, RawEvent::AbsoluteMove { at });
                 } else {
-                    send(
-                        tx,
-                        shared,
-                        RawEvent::Move {
-                            dx: mouse.lLastX,
-                            dy: mouse.lLastY,
-                            at,
-                        },
-                    );
+                    let current = absolute_screen_pos(mouse.lLastX, mouse.lLastY, bounds);
+                    let mut slot = last_absolute_cursor()
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    let (next, delta) = absolute_move_delta(*slot, current);
+                    *slot = next;
+                    drop(slot);
+                    if let Some((dx, dy)) = delta {
+                        // 设备切换 / 显示器变化可能让绝对原点跳变；单次超过屏幕范围的位移
+                        // 只更新原点、不计入移动，避免一次切换凭空多出几公里。
+                        if dx.abs() <= 8192 && dy.abs() <= 8192 {
+                            send(tx, shared, RawEvent::Move { dx, dy, at });
+                        }
+                    }
                 }
+            } else if mouse.lLastX != 0 || mouse.lLastY != 0 {
+                // 用的是普通（相对）鼠标：绝对坐标原点作废，避免下次切回触摸板时
+                // 把「相对鼠标移动过的距离」再算一遍（重复计数）。
+                reset_absolute_origin();
+                send(
+                    tx,
+                    shared,
+                    RawEvent::Move {
+                        dx: mouse.lLastX,
+                        dy: mouse.lLastY,
+                        at,
+                    },
+                );
             }
         }
     }
@@ -334,4 +426,51 @@ pub fn cursor_grid() -> Option<(u8, u8)> {
 #[allow(dead_code)]
 fn _default_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_screen_pos_maps_primary_screen() {
+        let bounds = (0, 0, 1920, 1080);
+        assert_eq!(absolute_screen_pos(0, 0, bounds), (0, 0));
+        assert_eq!(absolute_screen_pos(65535, 65535, bounds), (1919, 1079));
+        assert_eq!(absolute_screen_pos(32767, 32767, bounds), (959, 539));
+        // 越界值被夹回范围，不能产生负坐标/越界。
+        assert_eq!(absolute_screen_pos(-10, 70000, bounds), (0, 1079));
+    }
+
+    #[test]
+    fn absolute_screen_pos_offsets_virtual_desktop() {
+        // 多显示器：虚拟桌面原点可能为负（左侧副屏）。
+        let bounds = (-1920, 0, 3840, 1080);
+        assert_eq!(absolute_screen_pos(0, 0, bounds), (-1920, 0));
+        assert_eq!(absolute_screen_pos(32767, 32767, bounds), (-1, 539));
+    }
+
+    #[test]
+    fn absolute_move_delta_first_sample_sets_origin_only() {
+        assert_eq!(
+            absolute_move_delta(None, (100, 200)),
+            (Some((100, 200)), None)
+        );
+    }
+
+    #[test]
+    fn absolute_move_delta_computes_increment() {
+        assert_eq!(
+            absolute_move_delta(Some((100, 200)), (130, 180)),
+            (Some((130, 180)), Some((30, -20)))
+        );
+    }
+
+    #[test]
+    fn absolute_move_delta_ignores_noop() {
+        assert_eq!(
+            absolute_move_delta(Some((5, 5)), (5, 5)),
+            (Some((5, 5)), None)
+        );
+    }
 }

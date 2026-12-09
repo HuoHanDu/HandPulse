@@ -262,7 +262,7 @@ interface CaptureModeStatus {
 
 | 检查 | 结果 |
 |---|---|
-| `cargo test --workspace` | **140 passed / 0 failed**（主程序 68、core 20、helper 15+6+8、ipc 4+6、protocol 13） |
+| `cargo test --workspace` | **145 passed / 0 failed**（主程序 68、core 25、helper 15+6+8、ipc 4+6、protocol 13） |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean，0 warning |
 | `cargo fmt --all -- --check` | clean |
 | `cd app && npm run build` | tsc 0 error，vite ✓ built |
@@ -289,3 +289,23 @@ interface CaptureModeStatus {
 3. **full → standard 不主动降级**：管理员 helper 运行中时按规范复用并显示「完整采集」，
    下次启动主程序才真正回到普通采集。
 4. **标准用户**：无法提权 helper，只能使用普通采集（与 0.9.28 文档一致）。
+
+### 10.5 追加修复：绝对坐标鼠标的移动统计
+
+现象（真机回归发现）：0.9.29 装好后「鼠标使用」的移动距离/热力图恒为 0，但点击正常。
+数据库分钟级证据：`clicks>0`、`grid cells>0`（光标位置可读），`move_px=0`、`mgrid=0`；
+同一时段用 `SendInput` 注入的**相对**移动却被正常记录（3498px）——说明 Raw Input 正常，
+是该设备的移动事件带 `MOUSE_MOVE_ABSOLUTE`（触摸板 / 远程桌面 / 数位板 / 虚拟桌面），
+旧代码把它整包当作 `AbsoluteMove` 丢弃（0.9.28 及更早同样存在，不是 0.9.29 引入）。
+
+修复：
+
+- 绝对坐标（0..65535）按主屏/虚拟桌面范围映射成屏幕像素，与上一次绝对位置相减还原成
+  `Move` 增量；移动距离与 50ms 移动热力采样恢复正常；
+- 相对鼠标事件出现时清空绝对原点，避免「切回触摸板」把相对移动再算一遍；
+- 单次位移超过 8192px 视为设备/显示器切换跳变，只更新原点、不计入移动；
+- `AbsoluteMove` 仅保留给无法换算（屏幕范围非法）的兜底，`absolute_skipped` 正常运行时应为 0；
+- 单元测试覆盖主屏/虚拟桌面映射、首次采样、增量与无效位移。
+
+真机复测方法：用触摸板移动鼠标 → 鼠标页「移动」距离/热力图应增长；右侧检查器
+「绝对坐标跳过」应不再增长。
