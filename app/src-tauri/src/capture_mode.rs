@@ -294,8 +294,13 @@ impl LaunchPolicy {
             );
         }
         let helper = self.helper_path()?;
-        crate::diag::log("launch policy: register capture task via UAC");
-        let result = autostart::register_task_via_helper(helper, false);
+        // 如果用户已经开启「开机自启」，切到完整采集时注册的任务必须带 LogonTrigger；
+        // 否则 full + autostart 会长期停留在按需任务，登录时不会自动启动。
+        let with_logon = crate::autostart::hkcu_run_present().unwrap_or(false);
+        crate::diag::log(format!(
+            "launch policy: register capture task via UAC with_logon={with_logon}"
+        ));
+        let result = autostart::register_task_via_helper(helper, with_logon);
         invalidate_task_cache();
         // 用户取消 UAC：写回 standard，避免下次启动继续按 full 反复请求提权。
         // 之后客户端会退回普通 helper，重新进入「启动中」而不是停在「未连接」。
@@ -415,6 +420,24 @@ pub fn prefs_view(handle: &CaptureHandle) -> CapturePrefsView {
 // 模式切换
 // ---------------------------------------------------------------------------
 
+/// 用户显式切换模式时是否需要停掉旧 helper。
+///
+/// - standard → full：普通 helper 必须换成管理员 helper；
+/// - full → standard：管理员 helper 必须降级，避免设置显示普通采集但实际仍是管理员采集；
+/// - 启动时不会调用这里，因此不会误杀登录任务已经拉起的 admin helper。
+fn needs_mode_switch(
+    connected: bool,
+    target: CaptureMode,
+    helper_elevated: Option<bool>,
+) -> bool {
+    if !connected {
+        return false;
+    }
+    match target {
+        CaptureMode::Full => helper_elevated != Some(true),
+        CaptureMode::Standard => helper_elevated == Some(true),
+    }
+}
 /// 应用一次模式选择。
 ///
 /// - `persist = false` 用于「稍后决定」：本次按普通采集，不写配置；
@@ -444,10 +467,9 @@ pub fn apply_mode(
     policy.clear_error();
     invalidate_task_cache();
 
-    // 已连接但权限不匹配（standard helper 需要升级为管理员）：先停掉旧 helper。
-    // 反向（管理员 helper + standard）按规范直接复用，不主动降级，也不闪「启动中」。
-    let need_switch =
-        handle.connected() && mode == CaptureMode::Full && handle.helper_elevated() != Some(true);
+    // 用户显式切换模式时，权限不一致就先停掉旧 helper，再由重连线程按新模式启动。
+    // 注意：启动时如果 standard 配置遇到已在运行的管理员 helper，不经过这里，仍会复用。
+    let need_switch = needs_mode_switch(handle.connected(), mode, handle.helper_elevated());
     if need_switch {
         policy.mark_starting();
         handle.stop_helper();
@@ -514,6 +536,16 @@ pub fn ensure_capture(handle: &CaptureHandle) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::capture_prefs::{CapturePrefsState, PrefsLoad};
+
+    #[test]
+    fn explicit_switch_restarts_helper_in_both_directions() {
+        assert!(!needs_mode_switch(false, CaptureMode::Full, Some(false)));
+        assert!(needs_mode_switch(true, CaptureMode::Full, Some(false)));
+        assert!(!needs_mode_switch(true, CaptureMode::Full, Some(true)));
+        assert!(needs_mode_switch(true, CaptureMode::Standard, Some(true)));
+        assert!(!needs_mode_switch(true, CaptureMode::Standard, Some(false)));
+        assert!(!needs_mode_switch(true, CaptureMode::Standard, None));
+    }
 
     #[test]
     fn effective_mode_follows_helper_elevation() {
@@ -622,3 +654,6 @@ mod tests {
         assert!(!policy.uac_attempted.load(Ordering::Relaxed));
     }
 }
+
+
+

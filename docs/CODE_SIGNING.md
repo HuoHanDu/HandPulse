@@ -15,6 +15,55 @@
 
 那么只需要 Tauri updater 的 minisign 密钥，**不需要买 Windows 代码签名证书**。安装包会显示“未知发布者”，SmartScreen 可能拦一次，但不影响更新机制本身。
 
+## 有没有免费方法
+
+有，但要看发布方式，而且“免费签名”和“SmartScreen 立刻不拦”是两件事。
+
+### 1. SignPath Foundation（开源项目，最现实的免费路线）
+
+- 面向符合条件的开源项目，免费提供 SignPath.io 和代码签名证书；
+- 证书签发给 **SignPath Foundation**，所以发布者显示为 SignPath Foundation，不是个人/公司；
+- 要求大致包括：公开仓库、OSI 认可的开源许可证、项目已发布、持续维护、无专有组件、
+  团队启用 MFA、公开代码签名政策、每次发布人工批准签名；
+- 申请入口：<https://signpath.org/>
+- 资格条款：<https://signpath.org/terms>
+
+HandPulse 是 Apache-2.0、公开仓库，理论上符合方向；但需要按 Foundation 要求补齐
+Code signing policy、作者/审查者/签名批准者角色，并等待审核。免费不等于自动通过。
+
+### 2. Microsoft Store（免费开发者账号，微软代签 MSIX）
+
+- 2026 年新流程下，个人开发者注册 Microsoft Store 开发者账号免费；
+- 提交 MSIX 后由 Microsoft 重新签名，不需要自己买证书；
+- 但当前 HandPulse 发布的是 NSIS `.exe`，不是 MSIX；要走这条路需要额外做 MSIX 打包、
+  Store 审核和上架，不能直接签现在的 NSIS 安装包；
+- 官方说明：<https://learn.microsoft.com/en-us/windows/apps/publish/partner-center/open-a-developer-account>
+
+### 3. 自签名证书（免费，但只适合内部/测试）
+
+- 用 `New-SelfSignedCertificate` 或 `signtool` 生成自签名证书；
+- 免费，但其他电脑默认不信任，必须手动安装根证书；
+- 不能解决公开发布时的“未知发布者”或 SmartScreen 拦截；
+- 只适合公司内网、测试机、开发验证。
+
+### 4. 不是免费，但比 OV/EV 便宜
+
+- **Certum Open Source Code Signing**：开源项目专用，2026 年官方标价约
+  €25（仅代码）/ €49（云签名）/ €69（含读卡器和卡）；
+  <https://shop.certum.eu/open-source-code-signing.html>
+- **Azure Artifact Signing（原 Trusted Signing）**：约 $10/月起，需要 Azure 订阅和身份验证，
+  不是免费；适合已经使用 Azure 的团队；
+  <https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing>
+- 普通 OV/EV 证书仍然是每年几千元到上万元，且需要组织资料和硬件/云签名。
+
+### 结论
+
+- **纯免费、能公开发布、被 Windows 信任的路线**：目前基本只有
+  **SignPath Foundation（开源项目）** 和 **Microsoft Store（MSIX）**；
+- **自签名**免费但不能用于公开分发；
+- **Certum 开源证书**是最便宜的低成本路线，但不是免费；
+- 即使拿到证书，SmartScreen 信誉仍需下载量积累，不会立刻“全绿”。
+
 ## 需要买的时候买哪种
 
 ### OV 代码签名证书

@@ -270,14 +270,17 @@ fn set_autostart_blocking(app: tauri::AppHandle, enabled: bool) -> Result<bool, 
     let exe = std::env::current_exe().map_err(|e| format!("无法定位 HandPulse 程序路径：{e}"))?;
     let mode = app.state::<CaptureHandle>().resolved_mode();
     if enabled {
-        // 1) 主程序登录启动项（普通权限）
-        crate::autostart::set_hkcu_run(&exe)?;
-        // 2) 完整采集才需要采集组件的登录任务；logon 状态已一致时不弹 UAC。
+        // 完整采集：先确保登录任务成功（可能弹 UAC），再写 HKCU Run。
+        // 反过来的话，用户取消 UAC 时 HKCU Run 已经写入，开关会显示失败但下次仍自启。
         if mode == CaptureMode::Full {
             let helper = crate::autostart::helper_exe(&exe)?;
             crate::autostart::ensure_task_logon(&helper, true)?;
             crate::capture_mode::invalidate_task_cache();
-            // 3) 立即拉一次采集组件；失败不影响开关，客户端会自动重试。
+        }
+        // 主程序登录启动项（普通权限）
+        crate::autostart::set_hkcu_run(&exe)?;
+        if mode == CaptureMode::Full {
+            // 立即拉一次采集组件；失败不影响开关，客户端会自动重试。
             let _ = crate::autostart::run_capture_task();
         }
         Ok(crate::autostart::hkcu_run_present()?)
@@ -300,3 +303,4 @@ fn set_autostart_blocking(app: tauri::AppHandle, enabled: bool) -> Result<bool, 
 fn set_autostart_blocking(_app: tauri::AppHandle, _enabled: bool) -> Result<bool, String> {
     Err("仅 Windows 支持开机自启".into())
 }
+

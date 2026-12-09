@@ -336,7 +336,10 @@ unsafe fn read_raw_input(
                     if let Some((dx, dy)) = delta {
                         // 设备切换 / 显示器变化可能让绝对原点跳变；单次超过屏幕范围的位移
                         // 只更新原点、不计入移动，避免一次切换凭空多出几公里。
-                        if dx.abs() <= 8192 && dy.abs() <= 8192 {
+                        // 用欧氏距离而不是逐轴判断，避免对角跳变绕过阈值。
+                        let distance_sq = i64::from(dx) * i64::from(dx)
+                            + i64::from(dy) * i64::from(dy);
+                        if distance_sq <= 8192_i64 * 8192_i64 {
                             send(tx, shared, RawEvent::Move { dx, dy, at });
                         }
                     }
@@ -474,3 +477,4 @@ mod tests {
         );
     }
 }
+

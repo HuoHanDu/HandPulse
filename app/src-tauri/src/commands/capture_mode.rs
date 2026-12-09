@@ -18,8 +18,17 @@ where
 }
 
 #[tauri::command]
-pub fn get_capture_mode_status(state: State<'_, CaptureHandle>) -> CaptureModeStatus {
-    crate::capture_mode::capture_status(&state)
+pub async fn get_capture_mode_status(
+    app: tauri::AppHandle,
+) -> Result<CaptureModeStatus, String> {
+    // 该状态会查询计划任务（schtasks /Query /XML）和前台窗口权限；
+    // 不能占用 Tauri IPC 线程，否则 2 秒轮询会周期性卡 UI。
+    tauri::async_runtime::spawn_blocking(move || {
+        let handle = app.state::<CaptureHandle>();
+        crate::capture_mode::capture_status(&handle)
+    })
+    .await
+    .map_err(|err| format!("查询采集模式状态失败：{err}"))
 }
 
 #[tauri::command]

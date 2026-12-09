@@ -16,6 +16,11 @@ npm run tauri dev
 
 ## 管理员权限
 
-正式 `release` 构建会嵌入 `requireAdministrator` 清单，双击启动时由 Windows 弹 UAC；开发构建（`tauri dev` / debug）不要求管理员，方便迭代。
+0.9.29 起，主程序和 helper 都是 `asInvoker`，**不会因为启动程序本身弹 UAC**：
 
-这样正式版可以读取以管理员运行的游戏/前台进程，代价是每次启动都要确认 UAC。
+- 普通采集：主程序直接启动普通权限 helper，不弹 UAC；
+- 完整采集：由最高权限计划任务 `HandPulse-Capture` 启动管理员 helper，首次配置时弹一次 UAC；
+- 开发构建（`tauri dev` / debug）同样不会因为 exe 清单要求管理员。
+
+因此“正式版每次启动都 UAC”的旧说明已经过时。
+

@@ -117,8 +117,8 @@ Tauri `app_data_dir()`；权限继承用户配置目录，仅当前用户可写�
 ```
 
 - 选择「完整采集」时若用户取消 UAC：写回 `standard`，提示「已取消管理员授权，保持普通采集」；
-- 管理员 helper 已在运行时即使 `captureMode = standard` 也直接复用，UI 显示「完整采集」
-  （规范允许，避免无谓地杀掉高权限进程）；
+- 启动时如果 `captureMode = standard` 但已有登录任务拉起的管理员 helper，直接复用，UI 显示「完整采集」；
+  用户**显式**切换回普通采集时，会停掉管理员 helper 并降级为普通权限；
 - 「正在启动」= 已发起任务/进程启动且尚未连接，超时（约 8 秒）后回到「采集未连接」。
 
 ### 5.1 模式切换
@@ -142,7 +142,7 @@ full → standard：
 
 ```ts
 interface CaptureModeStatus {
-  captureMode: 'full' | 'standard' | null; // 当前生效偏好（含本次“稍后决定”）
+  captureMode: 'full' | 'standard'; // 当前生效偏好（含本次“稍后决定”）
   effectiveMode: 'full' | 'standard';      // 实际：管理员 helper 已连接 = full
   helperConnected: boolean;
   helperElevated: boolean | null;
@@ -286,8 +286,8 @@ interface CaptureModeStatus {
    发布前必须签名主程序/helper/安装包并提交误报，发布说明提示用户；不要用“加白安装目录”当方案。
 2. **按需任务 XML 的 schtasks 接受度**：`<Triggers />` 空触发器已通过 XML 解析器与单元测试，
    但仍需一次真机 UAC 注册确认。
-3. **full → standard 不主动降级**：管理员 helper 运行中时按规范复用并显示「完整采集」，
-   下次启动主程序才真正回到普通采集。
+3. **full → standard**：用户显式切换时停掉管理员 helper 并启动普通 helper；启动时若管理员 helper
+   已由登录任务拉起，则直接复用并显示「完整采集」，下次启动主程序才真正回到普通采集。
 4. **标准用户**：无法提权 helper，只能使用普通采集（与 0.9.28 文档一致）。
 
 ### 10.5 追加修复：绝对坐标鼠标的移动统计
@@ -309,3 +309,4 @@ interface CaptureModeStatus {
 
 真机复测方法：用触摸板移动鼠标 → 鼠标页「移动」距离/热力图应增长；右侧检查器
 「绝对坐标跳过」应不再增长。
+

@@ -29,6 +29,7 @@ export function SettingsPage({ active }: Props) {
   const foregroundEnabled = useForegroundEnabled();
   const { modeStatus, busy: captureBusy, ensure: ensureCapture, refresh: refreshCaptureMode } = useCaptureStatus();
   const [modeBusy, setModeBusy] = useState(false);
+  const [pendingFull, setPendingFull] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
 
   const importDatabase = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -77,12 +78,23 @@ export function SettingsPage({ active }: Props) {
       .finally(() => setAutostartBusy(false));
   };
 
+  // UAC 取消是异步的：轮询到 error 后再提示，避免被同步返回的 status 掩盖。
+  useEffect(() => {
+    if (!pendingFull) return;
+    if (modeStatus?.captureMode === 'standard' && modeStatus?.error) {
+      toast('已取消管理员授权，保持普通采集。');
+      setPendingFull(false);
+    } else if (modeStatus?.effectiveMode === 'full') {
+      setPendingFull(false);
+    }
+  }, [pendingFull, modeStatus?.captureMode, modeStatus?.effectiveMode, modeStatus?.error]);
   // 状态显示以「实际生效模式」为准；偏好与实际的差异用 hint 解释（见下方）。
   const captureModeValue: CaptureMode = modeStatus?.effectiveMode ?? modeStatus?.captureMode ?? 'standard';
   const switchCaptureMode = (mode: CaptureMode) => {
     if (!isTauri || modeBusy) return;
     if (modeStatus?.captureMode === mode && modeStatus?.effectiveMode === mode) return;
     setModeBusy(true);
+    if (mode === 'full') setPendingFull(true);
     setCaptureMode(mode)
       .then((status) => {
         // Rust 的启动/UAC 是异步的：命令先返回，失败原因会出现在 status.error 或后续轮询里。
@@ -165,7 +177,7 @@ export function SettingsPage({ active }: Props) {
                 <div className="pref-hint">
                   完整采集需要管理员权限，可采集管理员窗口与全屏游戏，首次切换需要一次 UAC；普通采集不弹 UAC，管理员窗口中的输入无法记录。
                 </div>
-                {modeStatus && modeStatus.captureMode && modeStatus.captureMode !== modeStatus.effectiveMode ? (
+                {modeStatus && modeStatus.captureMode !== modeStatus.effectiveMode ? (
                   <div className="pref-hint">
                     {modeStatus.effectiveMode === 'full'
                       ? '管理员采集组件正在运行，当前按完整采集工作；下次启动主程序生效。'
@@ -424,6 +436,7 @@ export function SettingsPage({ active }: Props) {
     </section>
   );
 }
+
 
 
 

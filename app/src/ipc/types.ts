@@ -114,7 +114,7 @@ export type CaptureMode = 'full' | 'standard';
 
 /** `get_capture_mode_status` 的返回结构（camelCase，与 Rust CaptureModeStatus 对齐）。 */
 export interface CaptureModeStatus {
-  captureMode: CaptureMode | null;
+  captureMode: CaptureMode;
   effectiveMode: CaptureMode;
   helperConnected: boolean;
   helperElevated: boolean | null;

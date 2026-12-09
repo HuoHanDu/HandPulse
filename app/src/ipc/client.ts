@@ -803,7 +803,7 @@ export function getCapturePrefs(): Promise<CapturePrefsView> {
 export function setCapturePrefs(mode: CaptureModeChoice): Promise<CaptureModeStatus> {
   return call('set_capture_prefs', { mode }, () =>
     mockCaptureModeStatus({
-      captureMode: mode === 'later' ? null : mode,
+      captureMode: mode === 'later' ? 'standard' : mode,
       effectiveMode: mode === 'full' ? 'full' : 'standard'
     })
   );

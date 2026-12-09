@@ -43,6 +43,7 @@ interface Props {
 export function CaptureModeDialog({ modeStatus, busy, applyMode }: Props) {
   const { dispatch } = useApp();
   const [pending, setPending] = useState<CaptureModeChoice | null>(null);
+  const [pendingFull, setPendingFull] = useState(false);
   const [dismissed, setDismissed] = useState(false);
   const needsConsent = Boolean(modeStatus?.needsConsent);
 
@@ -51,6 +52,20 @@ export function CaptureModeDialog({ modeStatus, busy, applyMode }: Props) {
   useEffect(() => {
     if (!needsConsent) setDismissed(false);
   }, [needsConsent]);
+
+  // 完整采集的 UAC 是异步的：命令先返回，取消会稍后体现在轮询 error 里。
+  // 这里监听后续状态，避免用户只看到“已选择完整采集”，实际却被静默改回普通采集。
+  useEffect(() => {
+    if (!pendingFull) return;
+    const canceled = modeStatus?.captureMode === 'standard'
+      && Boolean(modeStatus?.error);
+    if (canceled) {
+      dispatch({ type: 'toast', message: '已取消管理员授权，保持普通采集。' });
+      setPendingFull(false);
+    } else if (modeStatus?.effectiveMode === 'full') {
+      setPendingFull(false);
+    }
+  }, [pendingFull, modeStatus?.captureMode, modeStatus?.effectiveMode, modeStatus?.error, dispatch]);
 
   if (!isTauri || !needsConsent || dismissed) return null;
 
@@ -68,6 +83,7 @@ export function CaptureModeDialog({ modeStatus, busy, applyMode }: Props) {
           } else if (status.error) {
             toast('已选择完整采集，但启动失败：' + status.error);
           } else {
+            setPendingFull(true);
             toast('已选择完整采集；如弹出 UAC 请点“是”。');
           }
         } else if (choice === 'standard') {
@@ -129,3 +145,4 @@ export function CaptureModeDialog({ modeStatus, busy, applyMode }: Props) {
     </div>
   );
 }
+
