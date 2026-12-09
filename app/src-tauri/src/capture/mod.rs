@@ -145,6 +145,8 @@ impl CaptureHandle {
         let autostart_launch = std::env::args().any(|arg| arg == "--autostart");
         let allow_boot_uac = !autostart_launch && !prefs.needs_consent && !prefs.corrupt;
         policy.set_allow_uac(allow_boot_uac);
+        // 应用启动即进入「正在启动」窗口：先显示「启动中」，超过阈值仍未连上才显示「未连接」。
+        policy.mark_starting();
         // 用户在 UAC 弹窗里点“否”：按文档写回 standard，避免下次启动继续把他当 full 用户
         // 反复询问/提权（配置损坏或取消授权都只能让程序更少提权）。
         {
@@ -177,7 +179,7 @@ impl CaptureHandle {
 
         let hook: crate::capture_client::LaunchHook = {
             let policy = policy.clone();
-            Arc::new(move || policy.on_connect_failure())
+            Arc::new(move |event| policy.on_event(event))
         };
 
         match CaptureClient::new_with_hook(self.shared.clone(), bucket_sink, Some(hook)) {

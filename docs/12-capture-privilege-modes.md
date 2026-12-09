@@ -167,6 +167,17 @@ interface CaptureModeStatus {
 5. 完整采集（管理员）
 6. 普通采集
 
+「正在启动」的进入/退出规则（0.9.29 实测反馈后修正）：
+
+- **进入**：应用启动、切换采集模式、用户点「启动/修复采集组件」时立即进入；
+  helper 掉线/被切换（一次真实会话结束）也会重新进入；
+- **保持**：启动动作执行期间（包括等待 UAC 弹窗的那几十秒）一直保持「正在启动」，
+  不会因为超过阈值提前变成「未连接」；
+- **退出**：连接成功 → 立即显示「完整采集 / 普通采集」；启动动作失败或成功后
+  超过启动阈值（8 秒）仍未连上 → 落回「采集未连接 / 采集异常」；
+- 提示条同样区分三态：`采集组件启动中`（无可操作按钮）→ 阈值后 `采集组件未连接`
+  （带「启动采集组件」按钮）。
+
 提示条：
 
 - 未连接 → 「采集组件未连接」+「启动采集组件」（`ensure_capture`）+「开机自启设置」；
@@ -251,7 +262,7 @@ interface CaptureModeStatus {
 
 | 检查 | 结果 |
 |---|---|
-| `cargo test --workspace` | **136 passed / 0 failed**（主程序 64、core 20、helper 15+6+8、ipc 4+6、protocol 13） |
+| `cargo test --workspace` | **140 passed / 0 failed**（主程序 68、core 20、helper 15+6+8、ipc 4+6、protocol 13） |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean，0 warning |
 | `cargo fmt --all -- --check` | clean |
 | `cd app && npm run build` | tsc 0 error，vite ✓ built |

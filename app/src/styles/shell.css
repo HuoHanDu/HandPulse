@@ -218,6 +218,12 @@ body[data-route="mouse"] .tape, body[data-route="stats"] .tape, body[data-route=
 .live-dot.is-standard{background:#6fa6ff}
 .live-dot.is-standard::after{border-color:rgba(111,166,255,.42)}
 
+/* 刚启动 / 刚切换模式：启动中提示（无可操作按钮，避免重复点击） */
+.capture-banner.is-starting{background:#0d1420;border-bottom-color:#1e2f45;color:#9fb6cf}
+.capture-banner.is-starting .capture-banner-icon{background:#1f6feb;color:#eaf2ff}
+.capture-banner.is-starting .capture-banner-copy b{color:#d7e6f7}
+.capture-banner.is-starting .capture-banner-copy span{color:#93a9c2}
+
 /* 普通采集 + 前台管理员窗口：信息态提示条（和未连接的黄色警告区分） */
 .capture-banner.is-mode{background:#081221;border-bottom-color:#183253;color:#a8c8ee}
 .capture-banner.is-mode .capture-banner-icon{background:#2997ff;color:#001320}

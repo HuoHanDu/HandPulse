@@ -103,7 +103,8 @@ export function useCaptureStatus(pollMs = 2000) {
   const error = requestError || capture?.error || modeStatus?.error || null;
   const disconnected = Boolean(error) || (capture !== null && !capture.running);
   const connected = Boolean(capture?.running && !error);
-  const starting = Boolean(modeStatus?.starting);
+  // 首次状态还没返回时也先按「启动中」显示，避免窗口刚打开时闪一下「采集未连接」。
+  const starting = Boolean(modeStatus?.starting) || (isTauri && modeStatus === null);
   const effectiveMode: CaptureMode | null = modeStatus?.effectiveMode ?? null;
   return {
     capture,

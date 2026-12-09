@@ -42,11 +42,11 @@ const SHUTDOWN_FLUSH_WAIT: Duration = Duration::from_millis(1500);
 /// 桶去重窗口；按 `(ts, device)`，每次新连接清空。
 const DEDUPE_CAP: usize = 4096;
 
-/// 连接失败时的恢复回调：由 `capture_mode::LaunchPolicy` 实现。
+/// 连接状态事件：由 `capture_mode::LaunchPolicy` 消费。
 ///
 /// 回调在客户端重连线程里执行（可能包含一次 UAC 或 `schtasks` 调用），
 /// 因此**不能**阻塞 UI / IPC 命令线程；策略内部自带节流。
-pub type LaunchHook = Arc<dyn Fn() + Send + Sync>;
+pub type LaunchHook = Arc<dyn Fn(crate::capture_mode::LaunchEvent) + Send + Sync>;
 
 /// 主程序侧客户端；`CaptureHandle` 在 helper 模式下持有它。
 pub struct CaptureClient {
@@ -239,6 +239,12 @@ impl CaptureClient {
 }
 
 impl Inner {
+    fn notify(&self, event: crate::capture_mode::LaunchEvent) {
+        if let Some(hook) = &self.launch_hook {
+            hook(event);
+        }
+    }
+
     fn set_outbox(&self, sender: Option<Sender<Frame>>) {
         *self.outbox.lock() = sender;
     }
@@ -440,9 +446,7 @@ fn run(inner: Arc<Inner>) {
                 // 按当前采集模式恢复（策略内部节流）：普通模式直接起普通 helper，
                 // 完整模式触发计划任务 / 必要时一次 UAC 注册按需任务。UAC 只在这里的
                 // 后台线程里出现，不阻塞 UI 与 IPC 命令。
-                if let Some(hook) = &inner.launch_hook {
-                    hook();
-                }
+                inner.notify(crate::capture_mode::LaunchEvent::ConnectFailed);
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(RECONNECT_MAX);
             }
@@ -512,6 +516,11 @@ fn session(inner: &Arc<Inner>, connection: PipeConnection) {
     }
     // 让 connected 立刻变 false：重连循环/退出等待都依赖它。
     inner.mark_disconnected();
+    // 一次真实会话结束（helper 崩溃/被杀/模式切换）：重新打开「启动中」窗口，
+    // 避免 UI 先闪「采集未连接」再变成「正在启动」。主动退出（stop）不通知。
+    if !inner.stop.load(Ordering::Relaxed) {
+        inner.notify(crate::capture_mode::LaunchEvent::Disconnected);
+    }
 }
 
 fn handshake(
@@ -579,6 +588,7 @@ fn handshake(
     }));
 
     inner.mark_connected();
+    inner.notify(crate::capture_mode::LaunchEvent::Connected);
     true
 }
 
@@ -946,5 +956,28 @@ mod tests {
         assert!(seen.insert(160, Device::Kb), "下一分钟是新桶");
         seen.clear();
         assert!(seen.insert(100, Device::Kb), "新连接后重新计数");
+    }
+
+    /// 重连线程必须把「连接失败」事件交给启动策略，否则 UI 不会进入「启动中」，
+    /// helper 也不会被自动拉起（0.9.29 启动中状态依赖这个事件）。
+    #[test]
+    fn launch_hook_receives_connect_failure() {
+        let shared = Shared::new(60);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let client = CaptureClient::with_endpoint_and_hook(
+            shared,
+            None,
+            unique_endpoint("hook-events"),
+            Some(Arc::new(move |event| sink.lock().push(event))),
+        );
+        client.start();
+        assert!(
+            wait_until(Duration::from_secs(5), || events
+                .lock()
+                .contains(&crate::capture_mode::LaunchEvent::ConnectFailed)),
+            "连接失败时应当通知启动策略"
+        );
+        client.shutdown();
     }
 }

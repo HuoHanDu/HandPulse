@@ -315,7 +315,7 @@ export function Inspector() {
               <p className="insp-p" style={{ padding: '0 0 6px' }}>
                 {capture.error
                   ? `采集组件未连接：${capture.error}`
-                  : '采集组件未运行。点「启动采集组件」会按当前采集模式启动；完整采集可能需要一次 UAC，普通采集不会弹出 UAC。'}
+                  : '采集组件未连接或正在启动。点「启动采集组件」会按当前采集模式启动；完整采集可能需要一次 UAC，普通采集不会弹出 UAC。'}
                 {capture.appElevated ? ' 主程序当前以管理员身份运行，修复入口仍可用。' : ''}
               </p>
               <button

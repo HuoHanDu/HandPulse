@@ -9,7 +9,7 @@ import { useCaptureStatus } from '../state/useCaptureStatus';
  */
 export function CaptureStatusBanner() {
   const { dispatch } = useApp();
-  const { connected, disconnected, modeStatus, busy, ensure, elevate } = useCaptureStatus();
+  const { connected, disconnected, modeStatus, starting, busy, ensure, elevate } = useCaptureStatus();
   if (!isTauri) return null;
   // 首次采集模式选择窗口优先；它自己会说明当前按普通采集运行。
   if (modeStatus?.needsConsent) return null;
@@ -27,12 +27,29 @@ export function CaptureStatusBanner() {
   };
 
   const helperConnected = modeStatus ? modeStatus.helperConnected : connected;
+  // 刚启动 / 刚切换模式 / helper 刚掉线：先显示「启动中」，超过阈值才落回「未连接」。
+  const startingUp = Boolean(starting) && !helperConnected;
   const uipiWarning = !disconnected
     && helperConnected
     && modeStatus?.effectiveMode === 'standard'
     && Boolean(modeStatus?.uipiSuspected);
 
-  if (!disconnected && !uipiWarning) return null;
+  if (!disconnected && !uipiWarning && !startingUp) return null;
+
+  if (startingUp) {
+    return (
+      <div className="capture-banner is-starting" role="status" aria-live="polite">
+        <div className="capture-banner-icon">…</div>
+        <div className="capture-banner-copy">
+          <b>采集组件启动中</b>
+          <span>
+            正在按当前采集模式启动，通常几秒内完成；若超过启动阈值仍未连接，才会提示「采集未连接」。
+            完整采集首次注册任务时可能弹出 UAC，请在弹窗中确认。
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   if (uipiWarning) {
     return (

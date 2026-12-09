@@ -108,13 +108,36 @@ pub fn effective_mode(connected: bool, helper_elevated: Option<bool>) -> Capture
     }
 }
 
+/// 客户端连接状态事件：由 `CaptureClient` 在重连线程里通知启动策略。
+///
+/// - `ConnectFailed`：一次连接尝试失败 → 按模式触发恢复动作；
+/// - `Connected`：握手成功 → 清掉启动错误；
+/// - `Disconnected`：一次会话结束（helper 崩溃/被杀/切换）→ 重新打开「启动中」窗口。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchEvent {
+    ConnectFailed,
+    Connected,
+    Disconnected,
+}
+
 /// 启动策略：连接失败时决定「触发任务 / UAC 注册 / 普通启动」，并记录「正在启动」与最近错误。
+///
+/// 「正在启动」的判定（UI 用）：
+/// - 显式动作（应用启动 / 切换模式 / 点启动修复）立即打开一个 [`STARTING_TTL`] 窗口；
+/// - 启动动作执行期间（尤其是等 UAC 弹窗）由 `launching` 标记一直保持「启动中」；
+/// - 动作成功后再给一个窗口等连接建立；
+/// - 超过窗口仍未连上 → 回到「未连接/异常」，不会无限显示启动中。
 pub struct LaunchPolicy {
     helper: Option<PathBuf>,
     mode: Mutex<CaptureMode>,
     allow_uac: AtomicBool,
     uac_attempted: AtomicBool,
-    last_launch: Mutex<Option<Instant>>,
+    /// 启动动作正在运行（可能阻塞在 UAC 上）。
+    launching: AtomicBool,
+    /// 「启动中」窗口起点（UI 用）。
+    last_starting: Mutex<Option<Instant>>,
+    /// 上一次真正发起启动的时间（节流用，避免崩溃循环刷进程/任务）。
+    last_spawn: Mutex<Option<Instant>>,
     last_error: Mutex<Option<String>>,
     /// 用户取消 UAC 时的回调（写回 standard 偏好，见 docs/12 §5）。
     on_uac_cancelled: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -127,7 +150,9 @@ impl LaunchPolicy {
             mode: Mutex::new(mode),
             allow_uac: AtomicBool::new(false),
             uac_attempted: AtomicBool::new(false),
-            last_launch: Mutex::new(None),
+            launching: AtomicBool::new(false),
+            last_starting: Mutex::new(None),
+            last_spawn: Mutex::new(None),
             last_error: Mutex::new(None),
             on_uac_cancelled: Mutex::new(None),
         }
@@ -162,18 +187,27 @@ impl LaunchPolicy {
         *self.last_error.lock() = None;
     }
 
-    /// 是否处于「已发起启动、尚未连上」的窗口内。
+    /// 显式打开「启动中」窗口（应用启动 / 切换模式 / 用户点启动修复时调用）。
+    pub fn mark_starting(&self) {
+        *self.last_starting.lock() = Some(Instant::now());
+    }
+
+    /// 是否处于「正在启动、尚未连上」的状态。
     pub fn starting(&self, connected: bool) -> bool {
-        !connected
-            && self
-                .last_launch
-                .lock()
-                .is_some_and(|at| at.elapsed() < STARTING_TTL)
+        if connected {
+            return false;
+        }
+        if self.launching.load(Ordering::Relaxed) {
+            return true;
+        }
+        self.last_starting
+            .lock()
+            .is_some_and(|at| at.elapsed() < STARTING_TTL)
     }
 
     /// 记录一次启动发起；节流，返回 false 表示本次跳过。
     fn begin_launch(&self) -> bool {
-        let mut last = self.last_launch.lock();
+        let mut last = self.last_spawn.lock();
         let now = Instant::now();
         if last.is_some_and(|at| now.duration_since(at) < LAUNCH_INTERVAL) {
             return false;
@@ -182,16 +216,27 @@ impl LaunchPolicy {
         true
     }
 
-    /// `CaptureClient` 每次连接失败时调用（后台线程）。
-    pub fn on_connect_failure(&self) {
-        if !self.begin_launch() {
-            return;
-        }
-        match self.try_launch() {
-            Ok(()) => self.clear_error(),
-            Err(err) => {
-                crate::diag::log(format!("launch policy: {err}"));
-                *self.last_error.lock() = Some(err);
+    /// `CaptureClient` 连接事件（后台重连线程）。
+    pub fn on_event(&self, event: LaunchEvent) {
+        match event {
+            LaunchEvent::Connected => {
+                self.clear_error();
+            }
+            LaunchEvent::Disconnected => {
+                // helper 崩溃/被杀/切换：重新给一个「启动中」窗口再显示未连接。
+                self.mark_starting();
+            }
+            LaunchEvent::ConnectFailed => {
+                if !self.begin_launch() {
+                    return;
+                }
+                match self.try_launch() {
+                    Ok(()) => self.clear_error(),
+                    Err(err) => {
+                        crate::diag::log(format!("launch policy: {err}"));
+                        *self.last_error.lock() = Some(err);
+                    }
+                }
             }
         }
     }
@@ -203,6 +248,17 @@ impl LaunchPolicy {
     }
 
     fn try_launch(&self) -> Result<(), String> {
+        self.launching.store(true, Ordering::Relaxed);
+        let result = self.do_launch();
+        self.launching.store(false, Ordering::Relaxed);
+        // 只有动作成功才重开连接等待窗口；失败就不再延长「启动中」，让 UI 落回未连接/异常。
+        if result.is_ok() {
+            self.mark_starting();
+        }
+        result
+    }
+
+    fn do_launch(&self) -> Result<(), String> {
         let task_registered = autostart::capture_task_exists().unwrap_or(false);
         let plan = plan_launch(
             self.mode(),
@@ -242,11 +298,13 @@ impl LaunchPolicy {
         let result = autostart::register_task_via_helper(helper, false);
         invalidate_task_cache();
         // 用户取消 UAC：写回 standard，避免下次启动继续按 full 反复请求提权。
+        // 之后客户端会退回普通 helper，重新进入「启动中」而不是停在「未连接」。
         if result.as_ref().err().is_some_and(|err| is_uac_cancel(err)) {
             let callback = self.on_uac_cancelled.lock().clone();
             if let Some(callback) = callback {
                 callback();
             }
+            self.mark_starting();
         }
         result
     }
@@ -387,9 +445,15 @@ pub fn apply_mode(
     invalidate_task_cache();
 
     // 已连接但权限不匹配（standard helper 需要升级为管理员）：先停掉旧 helper。
-    // 反向（管理员 helper + standard）按规范直接复用，不主动降级。
-    if handle.connected() && mode == CaptureMode::Full && handle.helper_elevated() != Some(true) {
+    // 反向（管理员 helper + standard）按规范直接复用，不主动降级，也不闪「启动中」。
+    let need_switch =
+        handle.connected() && mode == CaptureMode::Full && handle.helper_elevated() != Some(true);
+    if need_switch {
+        policy.mark_starting();
         handle.stop_helper();
+    } else if !handle.connected() {
+        // 用户刚做了选择/切换：立即进入「正在启动」，不要先闪一下「采集未连接」。
+        policy.mark_starting();
     }
     // 未连接时不用命令线程自己拉起：客户端的重连循环会在下一次失败回调里按新模式启动，
     // 这样 UAC 不会阻塞 IPC 命令线程。
@@ -433,9 +497,15 @@ pub fn ensure_capture(handle: &CaptureHandle) -> Result<(), String> {
     policy.set_allow_uac(true);
     policy.clear_error();
     invalidate_task_cache();
-    if handle.connected() && mode == CaptureMode::Full && handle.helper_elevated() != Some(true) {
+    let need_switch =
+        handle.connected() && mode == CaptureMode::Full && handle.helper_elevated() != Some(true);
+    if need_switch {
+        policy.mark_starting();
         // 当前是普通 helper：停掉后由客户端按完整模式恢复。
         handle.stop_helper();
+    } else if !handle.connected() {
+        // 用户主动点「启动/修复」：立即显示「正在启动」。
+        policy.mark_starting();
     }
     Ok(())
 }
@@ -498,12 +568,37 @@ mod tests {
     }
 
     #[test]
-    fn launch_policy_throttles_and_tracks_starting() {
+    fn mark_starting_opens_bounded_window() {
         let policy = LaunchPolicy::new(None, CaptureMode::Standard);
-        assert!(!policy.starting(false), "还没发起启动");
+        assert!(!policy.starting(false), "应用启动/切换前不应显示启动中");
+        policy.mark_starting();
+        assert!(policy.starting(false), "显式启动动作后应立即显示启动中");
+        assert!(!policy.starting(true), "已连接就不再显示启动中");
+    }
+
+    #[test]
+    fn launching_flag_keeps_starting_while_uac_blocks() {
+        let policy = LaunchPolicy::new(None, CaptureMode::Full);
+        // 模拟 `register_via_uac` 阻塞在 UAC 弹窗上：即便超过 STARTING_TTL，
+        // 只要启动动作还没结束，也必须保持「启动中」，不能提前显示「未连接」。
+        policy.launching.store(true, Ordering::Relaxed);
+        assert!(policy.starting(false));
+        policy.launching.store(false, Ordering::Relaxed);
+        assert!(!policy.starting(false), "动作结束且窗口过期后才落回未连接");
+    }
+
+    #[test]
+    fn disconnected_event_reopens_starting_window() {
+        let policy = LaunchPolicy::new(None, CaptureMode::Standard);
+        assert!(!policy.starting(false));
+        policy.on_event(LaunchEvent::Disconnected);
+        assert!(policy.starting(false), "helper 掉线/切换后应先显示启动中");
+    }
+
+    #[test]
+    fn launch_attempts_are_throttled() {
+        let policy = LaunchPolicy::new(None, CaptureMode::Standard);
         assert!(policy.begin_launch(), "第一次应当放行");
-        assert!(policy.starting(false), "发起后应显示正在启动");
-        assert!(!policy.starting(true), "已连接就不再显示正在启动");
         assert!(!policy.begin_launch(), "节流窗口内不重复拉起");
     }
 
