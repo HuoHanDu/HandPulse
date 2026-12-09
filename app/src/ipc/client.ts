@@ -852,7 +852,7 @@ export function setTraceEnabled(enabled: boolean): Promise<boolean> {
   return call('set_trace_enabled', { enabled }, () => enabled);
 }
 
-/** 查询 [startTs, endTs) 内的轨迹点；maxPoints 缺省由后端按 200k 抽稀。 */
+/** 查询 [startTs, endTs]（闭区间）内的轨迹点；maxPoints 缺省由后端按 200k 抽稀。 */
 export function getTrajectory(startTs: number, endTs: number, maxPoints?: number): Promise<TrajectoryView> {
   const args: Record<string, unknown> = { startTs, endTs };
   if (maxPoints !== undefined) args.maxPoints = maxPoints;
