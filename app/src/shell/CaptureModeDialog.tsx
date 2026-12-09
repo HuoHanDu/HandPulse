@@ -80,8 +80,6 @@ export function CaptureModeDialog({ modeStatus, busy, applyMode }: Props) {
           // Rust 启动策略是异步的：命令先返回，UAC 取消会体现在后续 error 里。
           if (status.captureMode !== 'full') {
             toast('已取消管理员授权，保持普通采集。');
-          } else if (status.error) {
-            toast('已选择完整采集，但启动失败：' + status.error);
           } else {
             setPendingFull(true);
             toast('已选择完整采集；如弹出 UAC 请点“是”。');
@@ -145,4 +143,5 @@ export function CaptureModeDialog({ modeStatus, busy, applyMode }: Props) {
     </div>
   );
 }
+
 

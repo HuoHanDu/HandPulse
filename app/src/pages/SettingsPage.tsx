@@ -100,8 +100,6 @@ export function SettingsPage({ active }: Props) {
         // Rust 的启动/UAC 是异步的：命令先返回，失败原因会出现在 status.error 或后续轮询里。
         if (mode === 'full' && status.captureMode !== 'full') {
           toast('已取消管理员授权，保持普通采集。');
-        } else if (status.error) {
-          toast('已切换到' + (mode === 'full' ? '完整采集' : '普通采集') + '，但采集组件启动失败：' + status.error);
         } else if (status.effectiveMode !== mode) {
           toast(mode === 'standard'
             ? '已保存为普通采集；管理员采集组件仍在运行，本次按完整采集工作，下次启动主程序生效。'
@@ -436,6 +434,7 @@ export function SettingsPage({ active }: Props) {
     </section>
   );
 }
+
 
 
 

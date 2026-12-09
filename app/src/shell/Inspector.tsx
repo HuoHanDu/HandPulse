@@ -298,7 +298,7 @@ export function Inspector() {
                     : '暂无'
                 } />
                 <Kv label="前台权限" value={capture.uipiSuspected ? '更高（可能被 UIPI 拦截）' : '正常'} />
-                <Kv label="HandPulse 权限" value={capture.appElevated ? '管理员' : '普通用户'} />
+                <Kv label="采集权限" value={capture.appElevated ? '管理员' : '普通用户'} />
                 <Kv label="丢弃" value={nf(capture.dropped)} />
                 <Kv label="延迟 P95 / P99" value={capture.latencyP95Ms + ' / ' + capture.latencyP99Ms + ' ms'} />
                 <Kv label="未映射" value={nf(capture.unmapped)} />
@@ -316,7 +316,7 @@ export function Inspector() {
                 {capture.error
                   ? `采集组件未连接：${capture.error}`
                   : '采集组件未连接或正在启动。点「启动采集组件」会按当前采集模式启动；完整采集可能需要一次 UAC，普通采集不会弹出 UAC。'}
-                {capture.appElevated ? ' 主程序当前以管理员身份运行，修复入口仍可用。' : ''}
+                {capture.appElevated ? ' 采集组件当前以管理员身份运行，修复入口仍可用。' : ''}
               </p>
               <button
                 className="tbtn"
@@ -373,6 +373,7 @@ export function Inspector() {
     </aside>
   );
 }
+
 
 
 
