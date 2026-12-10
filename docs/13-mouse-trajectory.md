@@ -219,12 +219,12 @@ interface TrajectoryView {
 
 ### 8.3 自动测试
 
-`cargo test --workspace`：**170 passed / 0 failed**
+`cargo test --workspace`：**172 passed / 0 failed**
 
 - core 36：`grid_line` 4 项、`trace_should_sample`/`TraceChunk` 5 项、开启/默认关闭时 aggregator 采样入缓冲 2 项，其余原有；
 - protocol 13：新增 `Trace` / `SetTraceEnabled` 往返；
 - helper 15 + e2e 7（新增开启轨迹后收到 Trace 帧）+ ipc 6 + 其它；
-- src-tauri 81：schema v1→v2 迁移/补表、trace 编解码/范围/跨 chunk/降采样/retention/clear/开关、
+- src-tauri 83：schema v1→v2 迁移/补表、trace 编解码/范围/跨 chunk/降采样/retention/clear/开关、`sinceTs` 增量查询、`get_monitor_layout` 布局自检、
   writer 清空含轨迹、client Trace 转发到 sink；
 - `cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo fmt --all` 干净；
 - `npm run build`（tsc + vite）通过。
@@ -238,3 +238,29 @@ interface TrajectoryView {
 5. 普通 / 完整采集两种模式下各验证一次。
 
 
+
+
+## 9. 0.9.31 修复（用户实测反馈）
+
+问题：
+
+1. 轨迹画布可拖拽缩放，但看不到屏幕大小/边界，容易拖丢；
+2. 页面不实时、卡顿：右侧「实时帧/秒」会掉到 9，轨迹不会自动刷新。
+
+修复：
+
+- **屏幕边界**：新增 `get_monitor_layout`（`EnumDisplayMonitors` + 虚拟桌面指标，返回虚拟桌面与每台显示器矩形）。
+  画布绘制虚拟桌面外框、每块显示器矩形（主屏高亮）、尺寸标注，屏幕外区域压暗；
+  fit 使用「屏幕范围 ∪ 轨迹包围盒」，新增「适配内容 / 适配屏幕」；拖拽/缩放 clamp，屏幕范围至少保留
+  12%（最多 80px）可见。
+- **准实时刷新**：页面可见、轨迹开启、未回放时每 **1s** 增量拉取（`sinceTs` = 最后一点 ts），append 后
+  不重置缩放；空增量只更新时间，不覆盖 span；`visibilitychange` 隐藏暂停、恢复立即补拉；
+  状态显示「实时 · 刚刚/N 秒前」，回放时显示「回放中 · 暂停实时刷新」。
+- **卡顿**：
+  - 初始查询上限 60k 点；绘制超过 20k 段按 stride 抽稀；点数 ≤1500 才画点；相同视图/进度跳过重绘；
+  - 回放 progress 提交限制 ~30fps（33ms）；
+  - 采集端 `GetCursorPos` 前先过 8ms 时间闸门（1kHz 鼠标下从每事件一次降到 ~125 次/秒）；
+  - 增量查询只解码 `end_ts > sinceTs` 的 chunk。
+- 自动测试：新增 `sinceTs` 增量查询、显示器布局自检；workspace 172 passed。
+
+已知限制不变：全屏独占游戏锁光标、多屏/DPI 变化后历史回放可能偏移；轨迹页的「实时」是 1s 级准实时。

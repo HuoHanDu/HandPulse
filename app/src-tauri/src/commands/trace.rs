@@ -43,12 +43,13 @@ pub async fn get_trajectory(
     start_ts: i64,
     end_ts: i64,
     max_points: Option<u32>,
+    since_ts: Option<i64>,
     state: State<'_, CaptureHandle>,
 ) -> Result<TrajectoryView, String> {
     let db = get_db(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.open_read().map_err(|e| format!("打开数据库失败：{e}"))?;
-        trace::query_range(&conn, start_ts, end_ts, max_points).map_err(|e| e.to_string())
+        trace::query_range(&conn, start_ts, end_ts, max_points, since_ts).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("查询线程失败：{e}"))?

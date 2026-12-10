@@ -340,3 +340,21 @@ export interface TrajectoryView {
   endTs: number | null;
 }
 
+/** 单个显示器在虚拟桌面中的矩形（物理像素，可能为负）。 */
+export interface MonitorRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  primary: boolean;
+}
+
+/** `get_monitor_layout` 的返回结构（camelCase，与 Rust MonitorLayout 对齐）。 */
+export interface MonitorLayout {
+  virtualX: number;
+  virtualY: number;
+  virtualWidth: number;
+  virtualHeight: number;
+  monitors: MonitorRect[];
+}
+

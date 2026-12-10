@@ -1,6 +1,6 @@
 [package]
 name = "handpulse"
-version = "0.9.30"
+version = "0.9.31"
 description = "HandPulse — local keyboard and mouse usage analytics"
 authors = ["HandPulse"]
 edition = "2024"

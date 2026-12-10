@@ -4,7 +4,7 @@ import type {
   Bucket, CaptureMode, CaptureModeStatus, CapturePrefsView, DetailPage, DetailRowView,
   GridCell, Heatmap, HeatmapChart, HeatType, Histogram, HistogramChart, HistDim, KeyStat,
   KeyboardData, LineSeries, MouseData, MouseStats, PadStats, PatternStats, RangeKey, Settings,
-  StatsData, Summary, AppStat, AppDetail, TrajectoryView
+  StatsData, Summary, AppStat, AppDetail, TrajectoryView, MonitorLayout
 } from './types';
 
 /**
@@ -852,15 +852,33 @@ export function setTraceEnabled(enabled: boolean): Promise<boolean> {
   return call('set_trace_enabled', { enabled }, () => enabled);
 }
 
-/** 查询 [startTs, endTs]（闭区间）内的轨迹点；maxPoints 缺省由后端按 200k 抽稀。 */
-export function getTrajectory(startTs: number, endTs: number, maxPoints?: number): Promise<TrajectoryView> {
+/** 查询 [startTs, endTs]（闭区间）内的轨迹点；maxPoints 缺省由后端按 200k 抽稀。
+ *  `sinceTs` 用于增量刷新：只返回 ts > sinceTs 的点。 */
+export function getTrajectory(
+  startTs: number,
+  endTs: number,
+  maxPoints?: number,
+  sinceTs?: number
+): Promise<TrajectoryView> {
   const args: Record<string, unknown> = { startTs, endTs };
   if (maxPoints !== undefined) args.maxPoints = maxPoints;
+  if (sinceTs !== undefined) args.sinceTs = sinceTs;
   return call('get_trajectory', args, () => ({
     points: [],
     truncated: false,
     startTs: null,
     endTs: null
+  }));
+}
+
+/** 虚拟桌面与显示器布局（用于轨迹画布画屏幕边界）。浏览器 dev 回退为 1920×1080 单屏。 */
+export function getMonitorLayout(): Promise<MonitorLayout> {
+  return call('get_monitor_layout', undefined, () => ({
+    virtualX: 0,
+    virtualY: 0,
+    virtualWidth: 1920,
+    virtualHeight: 1080,
+    monitors: [{ x: 0, y: 0, width: 1920, height: 1080, primary: true }]
   }));
 }
 

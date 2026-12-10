@@ -115,6 +115,7 @@ pub fn run() {
             commands::trace::set_trace_enabled,
             commands::trace::get_trajectory,
             commands::trace::clear_trajectory,
+            commands::display::get_monitor_layout,
             commands::history::get_summary,
             commands::history::get_key_stats,
             commands::history::get_app_stats,

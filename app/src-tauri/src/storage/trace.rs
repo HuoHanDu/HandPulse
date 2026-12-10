@@ -61,6 +61,8 @@ pub struct TrajectoryView {
 ///
 /// - 只解码与范围重叠的 chunk（`end_ts >= start AND start_ts <= end`），一次只持有一个
 ///   chunk 的 BLOB，避免 30 天范围把整库读进内存；
+/// - `since_ts` 非空时只返回 `ts > since_ts` 的点（前端增量刷新），并跳过整块早于 since
+///   的 chunk；
 /// - 点上界 `max_points`（默认 [`DEFAULT_MAX_POINTS`]）用**流式等步长抽稀**实现：
 ///   双倍步长压缩 + 末尾精确收敛，内存始终约为 `2 * max_points` 个点；
 /// - 返回点按 ts 升序，`start_ts` / `end_ts` 是实际返回点的首尾。
@@ -69,6 +71,7 @@ pub fn query_range(
     start_ts: i64,
     end_ts: i64,
     max_points: Option<u32>,
+    since_ts: Option<i64>,
 ) -> Result<TrajectoryView> {
     if end_ts < start_ts {
         return Ok(TrajectoryView::default());
@@ -77,10 +80,10 @@ pub fn query_range(
 
     let mut stmt = conn.prepare_cached(
         "SELECT points FROM trace_chunk
-         WHERE end_ts >= ?1 AND start_ts <= ?2
+         WHERE end_ts >= ?1 AND start_ts <= ?2 AND (?3 IS NULL OR end_ts > ?3)
          ORDER BY start_ts",
     )?;
-    let mut rows = stmt.query([start_ts, end_ts])?;
+    let mut rows = stmt.query(rusqlite::params![start_ts, end_ts, since_ts])?;
 
     // 流式降采样状态：stride 是当前抽样步长，next_index 是下一个要保留的全局序号。
     let mut points: Vec<TracePoint> = Vec::new();
@@ -92,6 +95,9 @@ pub fn query_range(
         let blob: Vec<u8> = row.get(0)?;
         for p in decode_chunk(&blob)? {
             if p.ts < start_ts || p.ts > end_ts {
+                continue;
+            }
+            if since_ts.is_some_and(|since| p.ts <= since) {
                 continue;
             }
             if seen == next_index {
@@ -231,7 +237,7 @@ mod tests {
         assert_eq!(end, 1040);
 
         // 跨 chunk + 边界（1020 / 1030 都在范围内）
-        let v = query_range(&c, 1000, 1035, None).unwrap();
+        let v = query_range(&c, 1000, 1035, None, None).unwrap();
         let ts: Vec<i64> = v.points.iter().map(|p| p.ts).collect();
         assert_eq!(ts, vec![1000, 1010, 1020, 1030]);
         assert!(!v.truncated);
@@ -239,18 +245,23 @@ mod tests {
         assert_eq!(v.end_ts, Some(1030));
 
         // 只落在中间一段
-        let v = query_range(&c, 1015, 1045, None).unwrap();
+        let v = query_range(&c, 1015, 1045, None, None).unwrap();
         let ts: Vec<i64> = v.points.iter().map(|p| p.ts).collect();
         assert_eq!(ts, vec![1020, 1030, 1040]);
 
         // 范围没有点 → 空视图
-        let v = query_range(&c, 2005, 2100, None).unwrap();
+        let v = query_range(&c, 2005, 2100, None, None).unwrap();
         assert!(v.points.is_empty());
         assert_eq!(v.start_ts, None);
         assert_eq!(v.end_ts, None);
 
         // start > end 直接空
-        assert!(query_range(&c, 2000, 1000, None).unwrap().points.is_empty());
+        assert!(
+            query_range(&c, 2000, 1000, None, None)
+                .unwrap()
+                .points
+                .is_empty()
+        );
     }
 
     #[test]
@@ -262,7 +273,41 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM trace_chunk", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
-        assert_eq!(query_range(&c, 1000, 1100, None).unwrap().points.len(), 3);
+        assert_eq!(
+            query_range(&c, 1000, 1100, None, None)
+                .unwrap()
+                .points
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn query_since_only_returns_newer_points() {
+        let c = mem();
+        insert_chunk(&c, &chunk(1000, &[1000, 1010, 1020])).unwrap();
+        insert_chunk(&c, &chunk(1030, &[1030, 1040])).unwrap();
+
+        let v = query_range(&c, 1000, 1045, None, Some(1015)).unwrap();
+        let ts: Vec<i64> = v.points.iter().map(|p| p.ts).collect();
+        assert_eq!(ts, vec![1020, 1030, 1040], "since 只取严格更新的点");
+        assert_eq!((v.start_ts, v.end_ts), (Some(1020), Some(1040)));
+
+        // since 正好等于最后一点 → 没有新点
+        assert!(
+            query_range(&c, 1000, 1045, None, Some(1040))
+                .unwrap()
+                .points
+                .is_empty()
+        );
+        // since 早于范围 → 等价全量
+        assert_eq!(
+            query_range(&c, 1000, 1045, None, Some(0))
+                .unwrap()
+                .points
+                .len(),
+            5
+        );
     }
 
     #[test]
@@ -272,13 +317,13 @@ mod tests {
         insert_chunk(&c, &chunk(1, &ts)).unwrap();
 
         // 不超上限：全量、不截断
-        let v = query_range(&c, 1, 100, Some(200)).unwrap();
+        let v = query_range(&c, 1, 100, Some(200), None).unwrap();
         assert_eq!(v.points.len(), 100);
         assert!(!v.truncated);
         assert_eq!((v.start_ts, v.end_ts), (Some(1), Some(100)));
 
         // 超上限：等步长抽稀，点数不超过 max_points，首点保留
-        let v = query_range(&c, 1, 100, Some(10)).unwrap();
+        let v = query_range(&c, 1, 100, Some(10), None).unwrap();
         assert!(v.points.len() <= 10, "len={}", v.points.len());
         assert!(v.truncated);
         assert_eq!(v.start_ts, Some(1));
@@ -293,12 +338,12 @@ mod tests {
         assert_eq!(v.end_ts, out.last().copied());
 
         // max_points = 0 按 1 处理，不 panic
-        let v = query_range(&c, 1, 100, Some(0)).unwrap();
+        let v = query_range(&c, 1, 100, Some(0), None).unwrap();
         assert_eq!(v.points.len(), 1);
         assert!(v.truncated);
 
         // 默认上限不截断小数据
-        let v = query_range(&c, 1, 100, None).unwrap();
+        let v = query_range(&c, 1, 100, None, None).unwrap();
         assert_eq!(v.points.len(), 100);
         assert!(!v.truncated);
     }
@@ -312,7 +357,7 @@ mod tests {
 
         // 部分清理：整块早于 cutoff 才删（1000 块 end=1010 < 1500）
         assert_eq!(purge_before(&c, 1500).unwrap(), 1);
-        let ts: Vec<i64> = query_range(&c, 0, 9999, None)
+        let ts: Vec<i64> = query_range(&c, 0, 9999, None, None)
             .unwrap()
             .points
             .iter()
@@ -325,7 +370,12 @@ mod tests {
 
         // 全部清理
         assert_eq!(purge_before(&c, i64::MAX).unwrap(), 2);
-        assert!(query_range(&c, 0, 9999, None).unwrap().points.is_empty());
+        assert!(
+            query_range(&c, 0, 9999, None, None)
+                .unwrap()
+                .points
+                .is_empty()
+        );
     }
 
     #[test]

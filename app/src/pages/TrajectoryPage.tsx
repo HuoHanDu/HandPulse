@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useApp } from '../app/store';
-import { getTraceEnabled, getTrajectory } from '../ipc/client';
-import type { RangeKey, TracePoint, TrajectoryView } from '../ipc/types';
+import { getMonitorLayout, getTraceEnabled, getTrajectory } from '../ipc/client';
+import type { MonitorLayout, RangeKey, TracePoint, TrajectoryView } from '../ipc/types';
 import { TrajectoryCanvas, visibleCount } from '../components/TrajectoryCanvas';
 
 /**
@@ -9,6 +9,9 @@ import { TrajectoryCanvas, visibleCount } from '../components/TrajectoryCanvas';
  *
  * 数据来自 `get_trajectory`（轨迹记录默认关闭，开启后才采集）；页面本身只读，
  * 开关与清除入口在设置页「采集」组。轨迹不进入分享卡、不改现有统计口径。
+ *
+ * 实时性：首次/范围切换/dataVersion 变化时全量拉取；页面可见、已开启且未回放时
+ * 每 2s 用 sinceTs 增量拉取并 append（不重置缩放）。回放时暂停轮询，进度按 ~30fps 推进。
  */
 
 interface Props {
@@ -18,6 +21,12 @@ interface Props {
 const EMPTY_POINTS: TracePoint[] = [];
 /** 回放全程时长（毫秒），按真实时间比例推进。 */
 const PLAYBACK_MS = 16000;
+/** 单次查询上限（后端会按此抽稀并置 truncated）。 */
+const MAX_POINTS = 60000;
+/** 增量刷新间隔（后端 sinceTs 增量很轻，1s 一次才够“实时”）。 */
+const POLL_MS = 1000;
+/** 回放进度提交间隔（~30fps），避免 60fps 重渲染拖慢主线程。 */
+const PLAYBACK_FRAME_MS = 33;
 
 function pad2(n: number): string {
   return (n < 10 ? '0' : '') + n;
@@ -59,46 +68,99 @@ function fmtDistance(km: number): string {
   return km.toFixed(2) + ' km';
 }
 
+/** 「刚刚 / N 秒前」：实时更新状态点旁边的相对时间。 */
+function fmtAgo(lastUpdate: number | null, now: number): string {
+  if (lastUpdate === null) return '等待数据';
+  const sec = Math.max(0, Math.round((now - lastUpdate) / 1000));
+  if (sec <= 1) return '刚刚';
+  return sec + ' 秒前';
+}
+
+/** 把增量结果 append 到已有视图；超过上限时丢最旧的点。 */
+function mergeTrajectory(prev: TrajectoryView | null, inc: TrajectoryView): TrajectoryView {
+  if (!prev || !prev.points.length) return inc;
+  const lastTs = prev.points[prev.points.length - 1].ts;
+  const fresh = inc.points.filter((p) => p.ts > lastTs);
+  if (!fresh.length) return prev;
+  let merged = prev.points.concat(fresh);
+  if (merged.length > MAX_POINTS) merged = merged.slice(merged.length - MAX_POINTS);
+  return {
+    points: merged,
+    truncated: prev.truncated || inc.truncated,
+    startTs: merged[0].ts,
+    endTs: merged[merged.length - 1].ts
+  };
+}
+
 export function TrajectoryPage({ active }: Props) {
   const { state } = useApp();
   const range = state.ranges.trajectory;
 
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [view, setView] = useState<TrajectoryView | null>(null);
+  const [layout, setLayout] = useState<MonitorLayout | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
   const [progress, setProgress] = useState(1);
   const [playing, setPlaying] = useState(false);
-  const [resetKey, setResetKey] = useState(0);
+  const [fitKey, setFitKey] = useState(0);
+  const [fitMode, setFitMode] = useState<'all' | 'screen'>('all');
   const [zoom, setZoom] = useState(1);
+  const [lastUpdate, setLastUpdate] = useState<number | null>(null);
+  /** 用于把「实时 · N 秒前」刷新成当前时间显示。 */
+  const [liveNow, setLiveNow] = useState(() => Date.now());
+  /** 窗口最小化/隐藏时暂停轮询，恢复可见立即补一次。 */
+  const [pageVisible, setPageVisible] = useState(() => document.visibilityState !== 'hidden');
+
+  const points = view?.points ?? EMPTY_POINTS;
+  const hasPoints = points.length > 0;
+
+  // 轮询回调里需要读到最新视图，避免把 old closure 的 points 当成最后一点。
+  const viewRef = useRef<TrajectoryView | null>(null);
+  viewRef.current = view;
+  // 全量/增量的世代号：范围切换后丢弃晚到的旧响应。
+  const seqRef = useRef(0);
+  const pollBusyRef = useRef(false);
+  // 用于区分「首次/范围切换/手动重试」（需要重新适配视图）与「dataVersion 刷新」（保留缩放）。
+  const profileRef = useRef('');
 
   // 进入页面 / 范围变化 / 数据版本变化 / 手动重试时重新拉取。
   useEffect(() => {
     if (!active) return;
-    let alive = true;
+    const token = ++seqRef.current;
+    const profile = `${range}|${state.empty}|${reloadKey}`;
+    const shouldFit = profileRef.current !== profile;
+    profileRef.current = profile;
     const { startTs, endTs } = rangeBounds(range);
     setLoading(true);
     setError(null);
-    Promise.all([getTraceEnabled(), getTrajectory(startTs, endTs)])
-      .then(([on, data]) => {
-        if (!alive) return;
+    Promise.all([
+      getTraceEnabled(),
+      getTrajectory(startTs, endTs, MAX_POINTS),
+      getMonitorLayout()
+    ])
+      .then(([on, data, monitors]) => {
+        if (token !== seqRef.current) return;
         setEnabled(on);
         setView(data);
+        setLayout(monitors);
         setProgress(1);
         setPlaying(false);
+        setLastUpdate(Date.now());
+        if (shouldFit) {
+          setFitMode('all');
+          setFitKey((k) => k + 1);
+        }
       })
       .catch((err: unknown) => {
-        if (!alive) return;
+        if (token !== seqRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        if (alive) setLoading(false);
+        if (token === seqRef.current) setLoading(false);
       });
-    return () => {
-      alive = false;
-    };
   }, [active, range, state.dataVersion, state.empty, reloadKey]);
 
   // 离开页面时停止回放。
@@ -106,15 +168,82 @@ export function TrajectoryPage({ active }: Props) {
     if (!active) setPlaying(false);
   }, [active]);
 
-  // 回放：按真实时间比例把 progress 从 0 推到 1。
+  // 窗口不可见（最小化/切到后台）时暂停轮询；恢复可见时立即补一次。
+  useEffect(() => {
+    const onVisibility = () => setPageVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  // 「实时 · 刚刚 / N 秒前」的相对时间每秒刷新一次（轮询本身也在更新 lastUpdate）。
+  useEffect(() => {
+    if (!active || !hasPoints) return;
+    const timer = window.setInterval(() => setLiveNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active, hasPoints]);
+
+  // 实时增量刷新：页面可见、已开启、且不在回放时每秒拉一次。
+  useEffect(() => {
+    if (!active || enabled !== true || playing || !pageVisible) return;
+    const token = seqRef.current;
+    const poll = () => {
+      if (pollBusyRef.current || token !== seqRef.current) return;
+      if (document.visibilityState === 'hidden') return;
+      const cur = viewRef.current;
+      const { startTs, endTs } = rangeBounds(range);
+      pollBusyRef.current = true;
+      if (!cur || !cur.points.length) {
+        // 还没收到任何点：做一次全量，拿到第一段数据后自动适配视图。
+        getTrajectory(startTs, endTs, MAX_POINTS)
+          .then((data) => {
+            if (token !== seqRef.current) return;
+            // 全量结果才替换视图；空结果也保留（此时本来就没有数据）。
+            setView(data);
+            setLastUpdate(Date.now());
+            if (data.points.length) {
+              setFitMode('all');
+              setFitKey((k) => k + 1);
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            pollBusyRef.current = false;
+          });
+        return;
+      }
+      const lastTs = cur.points[cur.points.length - 1].ts;
+      getTrajectory(startTs, endTs, MAX_POINTS, lastTs)
+        .then((data) => {
+          if (token !== seqRef.current) return;
+          // 增量可能为空（points=[]、startTs/endTs=null）：此时保留原有 span 和视图，
+          // 只更新「最后检查时间」。
+          if (data.points.length) setView((prev) => mergeTrajectory(prev, data));
+          setLastUpdate(Date.now());
+        })
+        .catch(() => {})
+        .finally(() => {
+          pollBusyRef.current = false;
+        });
+    };
+    poll();
+    const timer = window.setInterval(poll, POLL_MS);
+    return () => {
+      window.clearInterval(timer);
+      pollBusyRef.current = false;
+    };
+  }, [active, enabled, playing, pageVisible, range, state.dataVersion]);
+
+  // 回放：按真实时间比例把 progress 从 0 推到 1；提交频率限制在 ~30fps。
   useEffect(() => {
     if (!playing) return;
     let raf = 0;
     let last = performance.now();
     const tick = (now: number) => {
       const dt = now - last;
-      last = now;
-      setProgress((prev) => Math.min(1, prev + dt / PLAYBACK_MS));
+      if (dt >= PLAYBACK_FRAME_MS) {
+        last = now;
+        setProgress((prev) => Math.min(1, prev + dt / PLAYBACK_MS));
+      }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -124,8 +253,6 @@ export function TrajectoryPage({ active }: Props) {
   useEffect(() => {
     if (playing && progress >= 1) setPlaying(false);
   }, [playing, progress]);
-
-  const points = view?.points ?? EMPTY_POINTS;
 
   const span = useMemo(() => {
     if (!points.length) return null;
@@ -163,11 +290,21 @@ export function TrajectoryPage({ active }: Props) {
     setProgress(Math.min(1, Math.max(0, Number(e.target.value) / 1000)));
   };
 
+  const fitContent = () => {
+    setFitMode('all');
+    setFitKey((k) => k + 1);
+  };
+
+  const fitScreen = () => {
+    setFitMode('screen');
+    setFitKey((k) => k + 1);
+  };
+
   const goSettings = () => {
     window.location.hash = '#/settings';
   };
 
-  const hasPoints = points.length > 0;
+  const screenText = layout ? layout.monitors.length + ' 块屏 · ' + layout.virtualWidth + '×' + layout.virtualHeight : '';
 
   return (
     <section className={'page' + (active ? ' active' : '')} data-page="trajectory" aria-label="移动轨迹">
@@ -229,15 +366,29 @@ export function TrajectoryPage({ active }: Props) {
           <div className="panel traj-panel">
             <div className="ph">
               <span className="ph-title">轨迹画布</span>
-              <span className="ph-meta">滚轮缩放 · 拖动平移 · 双击重置</span>
+              <span className="ph-meta traj-ph-hint">滚轮缩放 · 拖动平移 · 双击适配</span>
+              {screenText ? <span className="ph-meta traj-ph-screen">{screenText}</span> : null}
               <div className="ph-spacer" />
-              <span className="ph-meta mono">{loading ? '读取中…' : zoom.toFixed(1) + '×'}</span>
-              <button className="tbtn" type="button" onClick={() => setResetKey((k) => k + 1)}>重置视图</button>
+              {playing ? (
+                <span className="traj-live is-paused"><i />回放中 · 暂停实时刷新</span>
+              ) : loading ? (
+                <span className="traj-live is-loading"><i />读取中…</span>
+              ) : (
+                <span
+                  className="traj-live"
+                  title={lastUpdate ? '最后更新 ' + fmtClock(lastUpdate) : undefined}
+                ><i />实时 · {fmtAgo(lastUpdate, liveNow)}</span>
+              )}
+              <span className="ph-meta mono traj-zoom">{zoom.toFixed(1)}×</span>
+              <button className="tbtn" type="button" onClick={fitContent}>适配内容</button>
+              <button className="tbtn" type="button" onClick={fitScreen}>适配屏幕</button>
             </div>
             <TrajectoryCanvas
               points={points}
+              layout={layout}
               progress={progress}
-              resetKey={resetKey}
+              fitKey={fitKey}
+              fitMode={fitMode}
               onZoomChange={setZoom}
             />
             <div className="traj-controls">

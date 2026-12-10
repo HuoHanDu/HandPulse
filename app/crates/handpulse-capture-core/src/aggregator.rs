@@ -21,7 +21,7 @@ use super::snapshot::{
     TopKey,
 };
 use super::state::Shared;
-use super::trace::{TRACE_BUFFER_CAP, TracePoint, trace_should_sample};
+use super::trace::{TRACE_BUFFER_CAP, TRACE_MIN_INTERVAL_MS, TracePoint, trace_should_sample};
 use super::{MouseBtn, RawEvent, now_ms};
 use crate::payload::{
     AppUsage, CurrentBucket, Device, KbPayload, MousePayload, PadPayload, PersistBucket, encode,
@@ -656,10 +656,17 @@ impl Aggregator {
         let Some(shared) = self.trace_shared.clone() else {
             return;
         };
+        // 时间闸门放在 GetCursorPos 之前：1kHz 鼠标下避免每个事件都查光标
+        // （0.9.30 实测轨迹页打开时掉帧，主要是这里与前端大查询叠加）。
+        let now_ts = now_ms() as i64;
+        if let Some(last_ts) = self.trace_last_ts
+            && now_ts.saturating_sub(last_ts) < TRACE_MIN_INTERVAL_MS
+        {
+            return;
+        }
         let Some((x, y)) = mouse_cursor_pos() else {
             return;
         };
-        let now_ts = now_ms() as i64;
         if !trace_should_sample(self.trace_last_ts, self.trace_last_pos, now_ts, (x, y)) {
             return;
         }
