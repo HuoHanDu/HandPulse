@@ -8,13 +8,14 @@
 //! 这里是纯本地存储，数据随保留期清理、随「清空全部数据」清空。
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
 use handpulse_capture_core::{TraceChunk, TracePoint};
 
 use super::Db;
 use super::read_meta_u64;
+use super::set_meta;
 
 /// 单次查询默认上限：超出按等步长抽稀。
 pub const DEFAULT_MAX_POINTS: u32 = 200_000;
@@ -55,6 +56,30 @@ pub struct TrajectoryView {
     /// 实际返回点的首尾时间戳；无点时为 None。
     pub start_ts: Option<i64>,
     pub end_ts: Option<i64>,
+}
+
+/// meta 里表示坐标空间的键。0.9.32 起 helper 改为 Per-Monitor V2，坐标统一为物理像素。
+pub const TRACE_SPACE_KEY: &str = "trace_space";
+
+/// 0.9.32 一次性维护：旧 helper 是 DPI-unaware，`GetCursorPos` 记录的是缩放后的逻辑坐标；
+/// 现在统一为物理像素，旧轨迹与显示器边界不再一致，首次升级清空一次实验轨迹并打标记。
+///
+/// 返回是否清掉了旧数据；重复调用直接返回 false。
+pub fn migrate_legacy_space(db: &Db) -> Result<bool> {
+    let conn = db.open_write()?;
+    let done: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key=?1",
+            [TRACE_SPACE_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if done.is_some() {
+        return Ok(false);
+    }
+    let deleted = conn.execute("DELETE FROM trace_chunk", [])?;
+    set_meta(&conn, TRACE_SPACE_KEY, "physical")?;
+    Ok(deleted > 0)
 }
 
 /// 查询 `[start_ts, end_ts]`（含两端）内的轨迹点。
@@ -417,6 +442,32 @@ mod tests {
 
         set_enabled(&db, false).unwrap();
         assert!(!is_enabled(&db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_trace_space_clears_once() {
+        let (db, dir) = temp_db("legacy-space");
+        let c = db.open_write().unwrap();
+        insert_chunk(&c, &chunk(1000, &[1000, 1010])).unwrap();
+        drop(c);
+
+        assert!(migrate_legacy_space(&db).unwrap(), "首次应清掉旧轨迹");
+        let c = db.open_write().unwrap();
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM trace_chunk", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+        let space: Option<String> = c
+            .query_row("SELECT value FROM meta WHERE key='trace_space'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .unwrap();
+        assert_eq!(space.as_deref(), Some("physical"));
+        drop(c);
+
+        assert!(!migrate_legacy_space(&db).unwrap(), "第二次不应再清");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

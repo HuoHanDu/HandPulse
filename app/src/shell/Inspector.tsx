@@ -308,6 +308,11 @@ export function Inspector() {
               <Kv label="采集状态" value="连接中…" />
             )}
           </div>
+          {isTauri && capture ? (
+            <p className="insp-p" style={{ padding: '8px 0 0', opacity: 0.72 }}>
+              聚合器设计为 10Hz（100ms/帧；有输入时 20ms/帧，最高约 50Hz），9–10 属正常。
+            </p>
+          ) : null}
           {capture?.error ? <p className="insp-p" style={{ padding: '8px 0 0' }}>{capture.error}</p> : null}
           {capture?.storageError ? <p className="insp-p" style={{ padding: '8px 0 0' }}>{capture.storageError}</p> : null}
           {isTauri && capture && (capture.error || !capture.running) ? (

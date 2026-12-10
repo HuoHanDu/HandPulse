@@ -264,3 +264,20 @@ interface TrajectoryView {
 - 自动测试：新增 `sinceTs` 增量查询、显示器布局自检；workspace 172 passed。
 
 已知限制不变：全屏独占游戏锁光标、多屏/DPI 变化后历史回放可能偏移；轨迹页的「实时」是 1s 级准实时。
+
+## 10. 0.9.32 修复：轨迹坐标与显示器边界对齐
+
+- **根因**：主程序是 Per-Monitor V2 DPI 感知，而 helper 是 DPI-unaware。
+  `GetCursorPos` / `GetSystemMetrics` 在 DPI-unaware 进程里返回被 Windows 缩放过的**逻辑坐标**，
+  `get_monitor_layout`（主程序）返回**物理像素**；两者在高 DPI/多屏下按系统缩放比例错位。
+- **修复**：helper 启动最早处调用
+  `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`，
+  之后轨迹点、绝对坐标换算、移动热力网格全部统一为物理像素。
+- **旧数据**：0.9.31 及以前的实验轨迹是逻辑坐标，无法可靠还原（多屏缩放不一致）。
+  首次启动 0.9.32 会清空一次 `trace_chunk` 并写入 `meta.trace_space=physical`；
+  按键/点击/距离等其它统计不受影响。之后记录的轨迹与显示器边界一致。
+- **回归**：新增 e2e 测试，启动真实 helper 进程并断言其 DPI awareness = 2（Per-Monitor）；
+  新增 storage 单测覆盖一次性清空与标记。
+- **帧率说明**：LiveFrame 是聚合器设计值 10Hz（空闲 100ms/帧；有输入时 20ms/帧，最高约 50Hz）。
+  9–10 属正常窗口计数抖动，不代表采集卡顿；检查器已加说明。轨迹记录只在开启时每 8ms/4px 取一个点、
+  每 500ms 发一块，和帧率下降无直接关系。

@@ -399,6 +399,38 @@ fn trace_enable_acks_and_streams_points() {
     assert_eq!(outcome.reason, ShutdownReason::Requested);
 }
 
+#[cfg(windows)]
+#[test]
+fn helper_process_is_per_monitor_dpi_aware() {
+    use std::process::{Command, Stdio};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::HiDpi::{GetProcessDpiAwareness, PROCESS_PER_MONITOR_DPI_AWARE};
+
+    let name = unique_name("dpi-aware");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_handpulse-capture-helper"))
+        .args(["--helper", "--simulate", "--quiet", "--pipe", &name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("启动 helper");
+    std::thread::sleep(Duration::from_millis(800));
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, child.id()) }
+        .expect("打开 helper 进程");
+    let awareness = unsafe { GetProcessDpiAwareness(Some(handle)) }.expect("查询 DPI 感知");
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert_eq!(
+        awareness, PROCESS_PER_MONITOR_DPI_AWARE,
+        "helper 必须和主程序一样是 Per-Monitor DPI 感知，否则轨迹坐标会被 Windows 缩放"
+    );
+}
+
 #[test]
 fn refuses_to_start_when_pipe_is_taken() {
     let name = unique_name("already-running");

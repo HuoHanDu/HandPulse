@@ -113,6 +113,13 @@ impl CaptureHandle {
             Some(dir) => CapturePrefsState::load_from_dir(dir),
             None => CapturePrefsState::from_load(PrefsLoad::Missing),
         };
+        // 0.9.32：helper 改成 Per-Monitor V2 后轨迹坐标从逻辑像素改为物理像素。
+        // 旧实验轨迹坐标系不一致（画出来会偏），首次升级清空一次并留下标记。
+        if let Some(db) = &db
+            && let Err(err) = crate::storage::trace::migrate_legacy_space(db)
+        {
+            eprintln!("[handpulse] 轨迹坐标空间迁移失败: {err:#}");
+        }
         let handle = Self {
             shared: Shared::new(bucket_seconds),
             db,

@@ -1,6 +1,6 @@
 [package]
 name = "handpulse-capture-helper"
-version = "0.9.31"
+version = "0.9.32"
 edition = "2024"
 description = "HandPulse 采集组件：Raw Input / 钩子 / 前台识别 / 聚合 + 命名管道（不链接 Tauri）"
 
@@ -32,4 +32,5 @@ windows = { version = "0.62", features = [
   "Win32_System_Console",
   "Win32_Globalization",
     "Win32_System_Threading",
+  "Win32_UI_HiDpi",
 ] }

@@ -78,6 +78,7 @@ pub struct HelperOutcome {
 }
 
 pub fn run_helper(options: &HelperOptions) -> Result<HelperOutcome, HelperError> {
+    ensure_dpi_awareness();
     let endpoint = match &options.pipe_name {
         Some(name) => name.clone(),
         None => default_endpoint()?,
@@ -398,6 +399,23 @@ fn wait_for_flag(flag: &AtomicBool, timeout: Duration) -> bool {
     }
     flag.load(Ordering::Relaxed)
 }
+
+/// 主程序是 Per-Monitor V2；helper 若保持 DPI-unaware，`GetCursorPos` / `GetSystemMetrics`
+/// 会返回缩放后的逻辑坐标，轨迹点与主程序查到的显示器边界（物理像素）就对不上。
+/// helper 没有窗口，这里只需要在启动最早处声明一次，失败（已被清单设置过）忽略即可。
+#[cfg(windows)]
+fn ensure_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    let ok = unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_ok()
+    };
+    diag::log(format!("dpi awareness per-monitor-v2 set: {ok}"));
+}
+
+#[cfg(not(windows))]
+fn ensure_dpi_awareness() {}
 
 /// 状态推送线程：手柄 10Hz；Stats / SessionSummary / SessionSnapshot / CurrentBucket 1Hz。
 ///
