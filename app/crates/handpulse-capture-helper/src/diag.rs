@@ -5,6 +5,7 @@
 //! - 提升权限（管理员）时写入 `%ProgramData%\HandPulse\logs\capture-helper.log`，
 //!   避免写入普通用户可写的 `%LOCALAPPDATA%` 引发 NTFS junction/symlink 提权；
 //! - 普通权限时写入 `%LOCALAPPDATA%\HandPulse\logs\capture-helper.log`；
+//!
 //! 从命令行启动（父进程有控制台）时再把标准输出/错误接回控制台，
 //! 保留 `--help` / `--echo-test` 的可用性。
 
