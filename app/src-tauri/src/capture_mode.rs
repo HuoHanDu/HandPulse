@@ -192,6 +192,12 @@ impl LaunchPolicy {
         *self.last_starting.lock() = Some(Instant::now());
     }
 
+    /// 重置自动拉起节流计时：用于用户显式切换模式、点启动修复或 UAC 取消回退后，
+    /// 让重连循环立即按新模式启动 helper，不再卡在 5 秒节流窗口里。
+    pub fn reset_throttle(&self) {
+        *self.last_spawn.lock() = None;
+    }
+
     /// 是否处于「正在启动、尚未连上」的状态。
     pub fn starting(&self, connected: bool) -> bool {
         if connected {
@@ -309,6 +315,7 @@ impl LaunchPolicy {
             if let Some(callback) = callback {
                 callback();
             }
+            self.reset_throttle();
             self.mark_starting();
         }
         result
@@ -461,10 +468,12 @@ pub fn apply_mode(
     policy.set_mode(mode);
     policy.set_allow_uac(allow_uac);
     policy.clear_error();
+    policy.reset_throttle();
     invalidate_task_cache();
+    handle.resume_reconnect();
 
-    // 用户显式切换模式时，权限不一致就先停掉旧 helper，再由重连线程按新模式启动。
-    // 注意：启动时如果 standard 配置遇到已在运行的管理员 helper，不经过这里，仍会复用。
+    // 用户显式切换模式时，权限不一致就先停掉旧 helper，再由重连线程按新模式启动；
+    // 特别地，切回/确认 Standard 模式时不得静默继续复用残留的管理员 helper。
     let need_switch = needs_mode_switch(handle.connected(), mode, handle.helper_elevated());
     if need_switch {
         policy.mark_starting();
@@ -514,12 +523,13 @@ pub fn ensure_capture(handle: &CaptureHandle) -> Result<(), String> {
     policy.set_mode(mode);
     policy.set_allow_uac(true);
     policy.clear_error();
+    policy.reset_throttle();
     invalidate_task_cache();
-    let need_switch =
-        handle.connected() && mode == CaptureMode::Full && handle.helper_elevated() != Some(true);
+    handle.resume_reconnect();
+    let need_switch = needs_mode_switch(handle.connected(), mode, handle.helper_elevated());
     if need_switch {
         policy.mark_starting();
-        // 当前是普通 helper：停掉后由客户端按完整模式恢复。
+        // 权限与目标模式不一致：停掉旧 helper 后由客户端按目标模式恢复。
         handle.stop_helper();
     } else if !handle.connected() {
         // 用户主动点「启动/修复」：立即显示「正在启动」。
@@ -628,6 +638,8 @@ mod tests {
         let policy = LaunchPolicy::new(None, CaptureMode::Standard);
         assert!(policy.begin_launch(), "第一次应当放行");
         assert!(!policy.begin_launch(), "节流窗口内不重复拉起");
+        policy.reset_throttle();
+        assert!(policy.begin_launch(), "reset_throttle 后应立刻放行");
     }
 
     #[test]

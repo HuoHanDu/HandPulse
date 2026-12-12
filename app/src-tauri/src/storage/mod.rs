@@ -41,6 +41,7 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "secure_delete", "ON")?;
         Ok(conn)
     }
 
@@ -149,6 +150,7 @@ pub fn purge_tx(conn: &Connection, retention_days: u32) -> Result<()> {
         .format("%Y-%m-%d")
         .to_string();
     conn.execute("DELETE FROM bucket WHERE ts < ?1", [cutoff_ts])?;
+    conn.execute("DELETE FROM pad_bucket WHERE ts < ?1", [cutoff_ts])?;
     conn.execute("DELETE FROM agg_hour WHERE ts < ?1", [cutoff_ts])?;
     conn.execute("DELETE FROM agg_day WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM key_day WHERE day < ?1", [&cutoff_day])?;

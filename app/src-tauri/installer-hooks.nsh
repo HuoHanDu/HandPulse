@@ -7,13 +7,13 @@
 
 !macro NSIS_HOOK_PREINSTALL
   ; 结束两个进程（当前用户自己的进程，无需额外权限）
-  nsExec::Exec 'taskkill /F /IM handpulse-capture-helper.exe'
-  nsExec::Exec 'taskkill /F /IM handpulse.exe'
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM handpulse-capture-helper.exe'
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM handpulse.exe'
   Sleep 800
   ; sidecar 无版本资源：先删掉旧文件，保证升级后是最新采集组件
   Delete "$INSTDIR\handpulse-capture-helper.exe"
   ; 旧版“整程序管理员启动”任务已被新架构取代
-  nsExec::Exec 'schtasks /Delete /TN "HandPulse-Autostart" /F'
+  nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "HandPulse-Autostart" /F'
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -22,17 +22,17 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  nsExec::Exec 'taskkill /F /IM handpulse-capture-helper.exe'
-  nsExec::Exec 'taskkill /F /IM handpulse.exe'
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM handpulse-capture-helper.exe'
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM handpulse.exe'
   Sleep 800
   ; 删除采集组件任务与旧任务（安装器/卸载器以管理员运行，可删除）
-  nsExec::Exec 'schtasks /Delete /TN "HandPulse-Capture" /F'
-  nsExec::Exec 'schtasks /Delete /TN "HandPulse-Autostart" /F'
+  nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "HandPulse-Capture" /F'
+  nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "HandPulse-Autostart" /F'
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ; 当前用户的登录启动项（管理员卸载时只清到执行卸载的用户）
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "HandPulse"
   ; 兜底再删一次，防止任务在卸载阶段被重新创建
-  nsExec::Exec 'schtasks /Delete /TN "HandPulse-Capture" /F'
+  nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "HandPulse-Capture" /F'
 !macroend

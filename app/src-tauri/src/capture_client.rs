@@ -12,6 +12,7 @@
 //! 用于 A/B 验证两条采集路径的数据一致性。
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -39,7 +40,7 @@ const RECONNECT_MAX: Duration = Duration::from_secs(2);
 const WRITER_QUEUE: usize = 256;
 /// 退出时等 helper flush 当前桶的时间。
 const SHUTDOWN_FLUSH_WAIT: Duration = Duration::from_millis(1500);
-/// 桶去重窗口；按 `(ts, device)`，每次新连接清空。
+/// 桶去重窗口；按 `(ts, device, session_id)`，每次新连接清空。
 const DEDUPE_CAP: usize = 4096;
 
 /// 连接状态事件：由 `capture_mode::LaunchPolicy` 消费。
@@ -63,6 +64,13 @@ struct Inner {
     launch_hook: Option<LaunchHook>,
     /// 轨迹块出口；未启用轨迹记录时为 None。
     trace_sink: Option<Arc<dyn TraceSink>>,
+    /// 是否在握手完成前校验服务端进程镜像为同目录 `handpulse-capture-helper.exe`；
+    /// 生产环境恒为 true，进程内 mock 测试为 false。
+    verify_server: bool,
+    /// 本地期望的暂停状态；握手时同步给 helper，避免断线重连后状态漂移。
+    paused: AtomicBool,
+    /// 本地期望的前台应用统计开关（默认关闭）；握手时同步给 helper。
+    foreground_enabled: AtomicBool,
     /// 本地希望 helper 使用的轨迹开关状态；握手时同步给 helper。
     trace_enabled: AtomicBool,
     /// 当前连接的写线程入口；断线时置空。
@@ -73,6 +81,8 @@ struct Inner {
     helper_elevated: Mutex<Option<bool>>,
     connected: AtomicBool,
     stop: AtomicBool,
+    /// 更新安装前挂起自动重连与拉起，防止重连把 helper 拉回来重新锁住 exe。
+    suspend_reconnect: AtomicBool,
     seen: Mutex<SeenBuckets>,
     /// 主程序侧的实时帧序号：helper 重启后它自己的 seq 会从 0 重新开始，
     /// 前端按 seq 单调去重，这里统一改写为主程序单调序号，避免新帧被丢弃。
@@ -98,7 +108,7 @@ impl CaptureClient {
         Self::new_with_trace(shared, bucket_sink, launch_hook, None)
     }
 
-    /// 生产构造：同时带恢复回调与轨迹出口。
+    /// 生产构造：同时带恢复回调与轨迹出口（默认开启服务端进程校验）。
     pub fn new_with_trace(
         shared: Arc<Shared>,
         bucket_sink: Option<Arc<dyn BucketSink>>,
@@ -106,16 +116,17 @@ impl CaptureClient {
         trace_sink: Option<Arc<dyn TraceSink>>,
     ) -> Result<Self, String> {
         let endpoint = default_endpoint().map_err(|e| format!("计算采集组件管道名失败：{e}"))?;
-        Ok(Self::with_endpoint_hook_trace(
+        Ok(Self::build(
             shared,
             bucket_sink,
             endpoint,
             launch_hook,
             trace_sink,
+            true,
         ))
     }
 
-    /// 测试/多实例用：指定管道名。
+    /// 测试/多实例用：指定管道名（跳过服务端进程校验以支持进程内 mock server）。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_endpoint(
         shared: Arc<Shared>,
@@ -142,6 +153,25 @@ impl CaptureClient {
         launch_hook: Option<LaunchHook>,
         trace_sink: Option<Arc<dyn TraceSink>>,
     ) -> Self {
+        Self::build(
+            shared,
+            bucket_sink,
+            endpoint,
+            launch_hook,
+            trace_sink,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        shared: Arc<Shared>,
+        bucket_sink: Option<Arc<dyn BucketSink>>,
+        endpoint: String,
+        launch_hook: Option<LaunchHook>,
+        trace_sink: Option<Arc<dyn TraceSink>>,
+        verify_server: bool,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 shared,
@@ -149,6 +179,9 @@ impl CaptureClient {
                 endpoint,
                 launch_hook,
                 trace_sink,
+                verify_server,
+                paused: AtomicBool::new(false),
+                foreground_enabled: AtomicBool::new(false),
                 trace_enabled: AtomicBool::new(false),
                 outbox: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
@@ -157,6 +190,7 @@ impl CaptureClient {
                 helper_elevated: Mutex::new(None),
                 connected: AtomicBool::new(false),
                 stop: AtomicBool::new(false),
+                suspend_reconnect: AtomicBool::new(false),
                 seen: Mutex::new(SeenBuckets::new()),
                 live_seq: AtomicU64::new(0),
             }),
@@ -186,11 +220,22 @@ impl CaptureClient {
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<(), String> {
+        self.inner.paused.store(paused, Ordering::Relaxed);
+        self.inner.shared.paused.store(paused, Ordering::Relaxed);
+        if !self.connected() {
+            return Ok(());
+        }
         self.inner
             .request(|request_id| ClientMessage::SetPaused(SetPaused { request_id, paused }))
     }
 
     pub fn set_foreground_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.inner
+            .foreground_enabled
+            .store(enabled, Ordering::Relaxed);
+        if !self.connected() {
+            return Ok(());
+        }
         self.inner.request(|request_id| {
             ClientMessage::SetForegroundEnabled(SetForegroundEnabled {
                 request_id,
@@ -211,9 +256,16 @@ impl CaptureClient {
     }
 
     pub fn reset_gamepad_counts(&self) -> Result<(), String> {
-        self.inner.request(|request_id| {
+        // 立即同步清零本地缓存计数，避免前端 50ms 轮询在 helper 下次推送前读回旧值。
+        self.inner.gamepad.lock().counts.fill(0);
+        let result = self.inner.request(|request_id| {
             ClientMessage::ResetGamepadCounts(ResetGamepadCounts { request_id })
-        })
+        });
+        if result.is_ok() {
+            // 再次清零以覆盖请求期间在管道上并发到达的旧 GamepadState 帧。
+            self.inner.gamepad.lock().counts.fill(0);
+        }
+        result
     }
 
     pub fn set_bucket_seconds(&self, seconds: u32) -> Result<(), String> {
@@ -251,8 +303,20 @@ impl CaptureClient {
         })
     }
 
-    /// 更新前让 helper 优雅退出（释放 exe 文件锁），但不停连接线程：
-    /// 安装失败时它会自动重连并重新触发计划任务。
+    /// 更新前暂停自动重连并让 helper 优雅退出（释放 exe 文件锁），
+    /// 避免重连线程立刻把 helper 拉回来导致 NSIS 覆盖失败。
+    /// 若更新取消，调用 [`Self::resume_reconnect`]（由 `ensure_capture` / 模式切换触发）恢复。
+    pub fn suspend_reconnect_and_shutdown(&self) {
+        self.inner.suspend_reconnect.store(true, Ordering::Relaxed);
+        self.shutdown_helper();
+    }
+
+    /// 恢复被 [`Self::suspend_reconnect_and_shutdown`] 挂起的自动重连。
+    pub fn resume_reconnect(&self) {
+        self.inner.suspend_reconnect.store(false, Ordering::Relaxed);
+    }
+
+    /// 让 helper 优雅退出（不挂起连接线程；用于模式切换/测试）。
     pub fn shutdown_helper(&self) {
         if !self.connected() {
             return;
@@ -304,6 +368,7 @@ impl Inner {
 
     fn mark_disconnected(&self) {
         self.connected.store(false, Ordering::Relaxed);
+        *self.helper_elevated.lock() = None;
         self.fail_pending("采集组件已断开");
         self.set_outbox(None);
         if self.stop.load(Ordering::Relaxed) {
@@ -381,16 +446,25 @@ impl Inner {
                 if let Some(sink) = sink
                     && !sink.send(frame)
                 {
-                    // 发送失败只清订阅，采集继续。
-                    *self.shared.live.lock() = None;
+                    // 发送失败只清订阅，但必须确认仍是同一个订阅者，避免误清刚注册的新订阅。
+                    let mut slot = self.shared.live.lock();
+                    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &sink)) {
+                        *slot = None;
+                    }
                 }
             }
             Ok(HelperMessage::CurrentBucket(bucket)) => {
                 *self.shared.live_bucket.lock() = Some(*bucket);
             }
             Ok(HelperMessage::Bucket(bucket)) => {
-                // 去重键：同一连接内 (ts, device)；新连接会清空（helper 不重发旧桶）。
-                if self.seen.lock().insert(bucket.ts, bucket.device) {
+                // 去重键：同一连接内 `(ts, device, session_id)`；同分钟内若会话重启/复位
+                // 产生新的 session_id，必须放行给 writer 合并，不能误丢弃。
+                let session_id = bucket_session_id(&bucket);
+                if self
+                    .seen
+                    .lock()
+                    .insert(bucket.ts, bucket.device, session_id)
+                {
                     let delivered = match &self.bucket_sink {
                         Some(sink) => sink.send(bucket),
                         None => false,
@@ -437,6 +511,96 @@ fn friendly_connect_error(err: &IpcError) -> String {
     }
 }
 
+/// 从桶 payload 提取 `session`（用于 `(ts, device, session_id)` 去重）。
+fn bucket_session_id(bucket: &handpulse_capture_core::PersistBucket) -> u64 {
+    use handpulse_capture_core::{KbPayload, MousePayload, PadPayload, decode};
+    match bucket.device {
+        Device::Kb => decode::<KbPayload>(&bucket.payload)
+            .map(|p| p.session)
+            .unwrap_or(0),
+        Device::Mouse => decode::<MousePayload>(&bucket.payload)
+            .map(|p| p.session)
+            .unwrap_or(0),
+        Device::Pad => decode::<PadPayload>(&bucket.payload)
+            .map(|p| p.session)
+            .unwrap_or(0),
+    }
+}
+
+/// 纯函数：判断管道服务端进程镜像是否为预期的同目录 `handpulse-capture-helper.exe`（大小写不敏感）。
+fn is_expected_helper(actual: &Path, expected: &Path) -> bool {
+    fn normalize(path: &Path) -> String {
+        path.to_string_lossy()
+            .replace('/', "\\")
+            .trim_start_matches(r"\\?\")
+            .to_lowercase()
+    }
+    normalize(actual) == normalize(expected)
+}
+
+/// 读取指定进程的完整镜像路径。
+#[cfg(windows)]
+fn process_image_path(pid: u32) -> Option<PathBuf> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::core::PWSTR;
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buffer = vec![0u16; 32 * 1024];
+        let mut length = buffer.len() as u32;
+        let result = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        );
+        let _ = CloseHandle(handle);
+        result.ok()?;
+        buffer.truncate(length as usize);
+        Some(PathBuf::from(String::from_utf16_lossy(&buffer)))
+    }
+}
+
+#[cfg(not(windows))]
+fn process_image_path(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
+/// 校验服务端进程身份：必须与当前主程序同目录下的 `handpulse-capture-helper.exe` 一致。
+fn verify_server_pid(pid: u32) -> Result<(), String> {
+    let main_exe =
+        std::env::current_exe().map_err(|e| format!("无法定位主程序路径：{e}"))?;
+    let expected = crate::autostart::helper_exe(&main_exe)?;
+    let actual = process_image_path(pid)
+        .ok_or_else(|| format!("无法读取采集组件进程路径（pid={pid}），已拒绝连接"))?;
+    if is_expected_helper(&actual, &expected) {
+        Ok(())
+    } else {
+        Err(format!(
+            "拒绝连接未知采集组件：{}（预期 {}）",
+            actual.display(),
+            expected.display()
+        ))
+    }
+}
+
+/// 短步长可中断休眠：收到 `stop` 或 `suspend_reconnect` 变化后尽快响应，避免退出卡 2–4 秒。
+fn sleep_interruptible(inner: &Inner, dur: Duration) {
+    const STEP: Duration = Duration::from_millis(50);
+    let deadline = Instant::now() + dur;
+    while !inner.stop.load(Ordering::Relaxed) && !inner.suspend_reconnect.load(Ordering::Relaxed) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(STEP));
+    }
+}
+
 fn run(inner: Arc<Inner>) {
     let mut backoff = RECONNECT_MIN;
     let mut failures: u32 = 0;
@@ -448,6 +612,10 @@ fn run(inner: Arc<Inner>) {
     let mut failed_since: Option<Instant> = None;
 
     while !inner.stop.load(Ordering::Relaxed) {
+        if inner.suspend_reconnect.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         match connect(&inner.endpoint, CONNECT_TIMEOUT) {
             Ok(connection) => {
                 backoff = RECONNECT_MIN;
@@ -464,8 +632,11 @@ fn run(inner: Arc<Inner>) {
                 if inner.stop.load(Ordering::Relaxed) {
                     break;
                 }
+                if inner.suspend_reconnect.load(Ordering::Relaxed) {
+                    continue;
+                }
                 // 断开后等待片刻重连（helper 可能正在重启）。
-                std::thread::sleep(RECONNECT_MIN);
+                sleep_interruptible(&inner, RECONNECT_MIN);
             }
             Err(err) => {
                 failures += 1;
@@ -475,6 +646,9 @@ fn run(inner: Arc<Inner>) {
                 inner.mark_disconnected();
                 if inner.stop.load(Ordering::Relaxed) {
                     break;
+                }
+                if inner.suspend_reconnect.load(Ordering::Relaxed) {
+                    continue;
                 }
                 let text = format!("connect failed endpoint={} err={err}", inner.endpoint);
                 // 首次失败立即记录，之后错误变化或每 30 秒记录一次，避免刷爆日志。
@@ -500,7 +674,7 @@ fn run(inner: Arc<Inner>) {
                 // 完整模式触发计划任务 / 必要时一次 UAC 注册按需任务。UAC 只在这里的
                 // 后台线程里出现，不阻塞 UI 与 IPC 命令。
                 inner.notify(crate::capture_mode::LaunchEvent::ConnectFailed);
-                std::thread::sleep(backoff);
+                sleep_interruptible(&inner, backoff);
                 backoff = (backoff * 2).min(RECONNECT_MAX);
             }
         }
@@ -510,6 +684,16 @@ fn run(inner: Arc<Inner>) {
 
 fn session(inner: &Arc<Inner>, connection: PipeConnection) {
     crate::diag::log("client session start");
+    if inner.verify_server {
+        match connection.query_server_pid().map_err(|e| format!("无法获取管道服务端 PID：{e}")).and_then(verify_server_pid) {
+            Ok(()) => {}
+            Err(msg) => {
+                crate::diag::log(format!("client server verify rejected: {msg}"));
+                *inner.shared.error.lock() = Some(msg);
+                return;
+            }
+        }
+    }
     let (mut reader, writer) = match connection.split() {
         Ok(parts) => parts,
         Err(_) => return,
@@ -570,8 +754,8 @@ fn session(inner: &Arc<Inner>, connection: PipeConnection) {
     // 让 connected 立刻变 false：重连循环/退出等待都依赖它。
     inner.mark_disconnected();
     // 一次真实会话结束（helper 崩溃/被杀/模式切换）：重新打开「启动中」窗口，
-    // 避免 UI 先闪「采集未连接」再变成「正在启动」。主动退出（stop）不通知。
-    if !inner.stop.load(Ordering::Relaxed) {
+    // 避免 UI 先闪「采集未连接」再变成「正在启动」。主动退出（stop）或更新挂起不通知。
+    if !inner.stop.load(Ordering::Relaxed) && !inner.suspend_reconnect.load(Ordering::Relaxed) {
         inner.notify(crate::capture_mode::LaunchEvent::Disconnected);
     }
 }
@@ -599,6 +783,13 @@ fn handshake(
             return false;
         }
     };
+    if inner.verify_server
+        && let Err(err) = verify_server_pid(hello.helper_pid)
+    {
+        crate::diag::log(format!("handshake: server verification failed: {err}"));
+        *inner.shared.error.lock() = Some(err);
+        return false;
+    }
     if let Err(err) = check_protocol(hello.protocol) {
         crate::diag::log(format!(
             "handshake: protocol mismatch main={} helper={}: {err}",
@@ -630,19 +821,27 @@ fn handshake(
     })) {
         return false;
     }
-    // 先同步桶粒度，再要一份完整快照；两者都用 request_id，但不阻塞握手。
+    // 每次连接都按主程序本地期望状态同步控制开关（helper 重启后状态会重置）。
+    let _ = send(ClientMessage::SetPaused(SetPaused {
+        request_id: next_id(),
+        paused: inner.paused.load(Ordering::Relaxed),
+    }));
+    let _ = send(ClientMessage::SetForegroundEnabled(SetForegroundEnabled {
+        request_id: next_id(),
+        enabled: inner.foreground_enabled.load(Ordering::Relaxed),
+    }));
     let seconds = inner.shared.bucket_seconds.load(Ordering::Relaxed);
     let _ = send(ClientMessage::SetBucketSeconds(SetBucketSeconds {
         request_id: next_id(),
         seconds,
     }));
-    let _ = send(ClientMessage::RequestSnapshot(RequestSnapshot {
-        request_id: next_id(),
-    }));
     // 轨迹开关：每次连接都按主程序本地设置同步一次（helper 重启后状态会丢）。
     let _ = send(ClientMessage::SetTraceEnabled(SetTraceEnabled {
         request_id: next_id(),
         enabled: inner.trace_enabled.load(Ordering::Relaxed),
+    }));
+    let _ = send(ClientMessage::RequestSnapshot(RequestSnapshot {
+        request_id: next_id(),
     }));
 
     inner.mark_connected();
@@ -664,8 +863,8 @@ fn writer_loop(
 
 #[derive(Default)]
 struct SeenBuckets {
-    order: VecDeque<(i64, Device)>,
-    set: HashSet<(i64, Device)>,
+    order: VecDeque<(i64, Device, u64)>,
+    set: HashSet<(i64, Device, u64)>,
 }
 
 impl SeenBuckets {
@@ -673,12 +872,13 @@ impl SeenBuckets {
         Self::default()
     }
 
-    /// 返回 true 表示第一次见到该桶。
-    fn insert(&mut self, ts: i64, device: Device) -> bool {
-        if !self.set.insert((ts, device)) {
+    /// 返回 true 表示第一次见到该 `(ts, device, session_id)` 桶。
+    fn insert(&mut self, ts: i64, device: Device, session_id: u64) -> bool {
+        let key = (ts, device, session_id);
+        if !self.set.insert(key) {
             return false;
         }
-        self.order.push_back((ts, device));
+        self.order.push_back(key);
         if self.order.len() > DEDUPE_CAP
             && let Some(oldest) = self.order.pop_front()
         {
@@ -1008,12 +1208,69 @@ mod tests {
     #[test]
     fn duplicated_buckets_are_dropped() {
         let mut seen = SeenBuckets::new();
-        assert!(seen.insert(100, Device::Kb));
-        assert!(!seen.insert(100, Device::Kb), "同一 (ts, device) 只写一次");
-        assert!(seen.insert(100, Device::Mouse), "不同设备可以同 ts");
-        assert!(seen.insert(160, Device::Kb), "下一分钟是新桶");
+        assert!(seen.insert(100, Device::Kb, 1));
+        assert!(
+            !seen.insert(100, Device::Kb, 1),
+            "同一 (ts, device, session_id) 只写一次"
+        );
+        assert!(
+            seen.insert(100, Device::Kb, 2),
+            "同分钟但 session_id 递增的不完整桶必须放行给 writer 合并"
+        );
+        assert!(seen.insert(100, Device::Mouse, 1), "不同设备可以同 ts");
+        assert!(seen.insert(160, Device::Kb, 1), "下一分钟是新桶");
         seen.clear();
-        assert!(seen.insert(100, Device::Kb), "新连接后重新计数");
+        assert!(seen.insert(100, Device::Kb, 1), "新连接后重新计数");
+    }
+
+    #[test]
+    fn expected_helper_path_check_is_case_insensitive_and_strict() {
+        let expected = Path::new(r"C:\Program Files\HandPulse\handpulse-capture-helper.exe");
+        assert!(is_expected_helper(
+            Path::new(r"c:\program files\handpulse\HANDPULSE-CAPTURE-HELPER.EXE"),
+            expected
+        ));
+        assert!(is_expected_helper(
+            Path::new(r"\\?\C:/Program Files/HandPulse/handpulse-capture-helper.exe"),
+            expected
+        ));
+        assert!(!is_expected_helper(
+            Path::new(r"C:\Users\Evil\handpulse-capture-helper.exe"),
+            expected
+        ));
+    }
+
+    #[test]
+    fn stale_live_sink_failure_does_not_wipe_new_subscriber() {
+        struct FailingSink {
+            shared: Arc<Shared>,
+            replacement: Arc<dyn LiveSink>,
+        }
+        impl LiveSink for FailingSink {
+            fn send(&self, _frame: LiveFrame) -> bool {
+                // 模拟旧订阅失败的同时，主程序注册了新订阅者。
+                self.shared.set_live_sink(Some(self.replacement.clone()));
+                false
+            }
+        }
+
+        let shared = Shared::new(60);
+        let fresh = Arc::new(RecordingLive::default()) as Arc<dyn LiveSink>;
+        let failing = Arc::new(FailingSink {
+            shared: shared.clone(),
+            replacement: fresh.clone(),
+        }) as Arc<dyn LiveSink>;
+        shared.set_live_sink(Some(failing));
+
+        let client = CaptureClient::with_endpoint(shared.clone(), None, unique_endpoint("sink-eq"));
+        let frame = HelperMessage::Live(LiveFrame::default()).encode().unwrap();
+        assert!(client.inner.dispatch(frame));
+
+        let current = shared.live.lock().as_ref().cloned();
+        assert!(
+            current.is_some_and(|c| Arc::ptr_eq(&c, &fresh)),
+            "旧 sink 发送失败不能把刚注册的新订阅者清空"
+        );
     }
 
     /// 重连线程必须把「连接失败」事件交给启动策略，否则 UI 不会进入「启动中」，

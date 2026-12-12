@@ -144,6 +144,7 @@ pub fn run() {
             commands::window::save_share_png,
             commands::window::set_main_hidden,
             commands::window::stage_database_import,
+            commands::window::pick_and_stage_database_import,
             commands::window::is_elevated,
             commands::window::relaunch_as_admin,
             commands::window::get_autostart_status,

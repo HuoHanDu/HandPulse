@@ -29,7 +29,7 @@ pub use handpulse_capture_core::{BucketSink, LiveSink, PersistBucket, TraceChunk
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, bounded};
@@ -100,6 +100,8 @@ pub struct CaptureHandle {
     session_mode: Arc<Mutex<Option<CaptureMode>>>,
     /// 启动/恢复策略，与 CaptureClient 共享。
     policy: Mutex<Option<Arc<LaunchPolicy>>>,
+    /// `shutdown()` 幂等守卫：避免 `quit_app` + `ExitRequested` 二次执行。
+    shutting_down: AtomicBool,
 }
 
 impl CaptureHandle {
@@ -131,6 +133,7 @@ impl CaptureHandle {
             prefs: Arc::new(Mutex::new(prefs)),
             session_mode: Arc::new(Mutex::new(None)),
             policy: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
         };
         if let Some(err) = &handle.init_error {
             *handle.shared.storage_error.lock() = Some(err.clone());
@@ -189,6 +192,7 @@ impl CaptureHandle {
                 *session_slot.lock() = Some(CaptureMode::Standard);
                 policy_cb.set_mode(CaptureMode::Standard);
                 policy_cb.set_allow_uac(false);
+                policy_cb.reset_throttle();
                 let Some(dir) = dir.as_deref() else {
                     return;
                 };
@@ -320,6 +324,13 @@ impl CaptureHandle {
         std::thread::sleep(Duration::from_millis(300));
     }
 
+    /// 恢复被 `prepare_update` 挂起的自动重连。
+    pub fn resume_reconnect(&self) {
+        if let Some(client) = self.client.lock().as_ref() {
+            client.resume_reconnect();
+        }
+    }
+
     /// 启动/修复采集组件：按当前模式唤醒（用户主动操作，允许一次 UAC）。
     pub fn ensure_capture(&self) -> Result<(), String> {
         crate::capture_mode::ensure_capture(self)
@@ -334,13 +345,11 @@ impl CaptureHandle {
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<(), String> {
+        // 本地原子量与客户端期望状态始终先更新，即使当前断开也能在下次握手同步给 helper。
+        self.shared.paused.store(paused, Ordering::Relaxed);
         if let Some(client) = self.client.lock().as_ref() {
-            client.set_paused(paused)?;
-            // 本地原子量只用于 UI 立即看到开关状态，helper 侧以 Ack 为准。
-            self.shared.paused.store(paused, Ordering::Relaxed);
-            return Ok(());
+            return client.set_paused(paused);
         }
-        let _ = paused;
         Err("采集组件未连接".into())
     }
 
@@ -382,31 +391,26 @@ impl CaptureHandle {
         Ok(())
     }
 
-    /// 更新安装前调用：让采集组件退出，便于安装器替换 helper.exe。
-    /// helper 退出后连接线程继续重试，更新失败会自动恢复。
+    /// 更新安装前调用：先暂停自动重连再让采集组件退出，避免重连把 helper 拉回来锁住 exe。
     pub fn prepare_update(&self) {
         if let Some(client) = self.client.lock().as_ref() {
-            client.shutdown_helper();
+            client.suspend_reconnect_and_shutdown();
         }
     }
 
     pub fn shutdown(&self) {
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
         if let Some(client) = self.client.lock().take() {
             client.shutdown();
         }
         self.shared.shutdown_request.store(true, Ordering::Relaxed);
-        let deadline = Instant::now() + Duration::from_millis(800);
-        while Instant::now() < deadline {
-            if self.shared.shutdown_ack.load(Ordering::Relaxed) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
         let tx = self.writer_tx.lock().take();
         if let Some(tx) = tx {
             let (ack_tx, ack_rx) = bounded(1);
             if tx.send(WriteMsg::Shutdown(ack_tx)).is_ok() {
-                let _ = ack_rx.recv_timeout(Duration::from_secs(1));
+                let _ = ack_rx.recv_timeout(Duration::from_secs(2));
             }
         }
         if let Some(handle) = self.writer_handle.lock().take() {
@@ -426,6 +430,20 @@ impl CaptureHandle {
         ack_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|e| format!("清空数据库超时：{e}"))?
+    }
+
+    pub fn clear_trajectory(&self) -> Result<(), String> {
+        let tx = self
+            .writer_tx
+            .lock()
+            .clone()
+            .ok_or_else(|| "数据库不可用".to_string())?;
+        let (ack_tx, ack_rx) = bounded(1);
+        tx.send(WriteMsg::ClearTrace(ack_tx))
+            .map_err(|e| format!("清空轨迹任务发送失败：{e}"))?;
+        ack_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|e| format!("清空轨迹超时：{e}"))?
     }
 
     pub fn request_purge(&self) {

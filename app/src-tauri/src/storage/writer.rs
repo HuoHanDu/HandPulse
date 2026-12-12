@@ -18,6 +18,7 @@ pub enum WriteMsg {
     /// 鼠标轨迹块（0.9.30 POC）；落库失败只记 storage_error，不影响采集。
     Trace(handpulse_capture_core::TraceChunk),
     Clear(Sender<Result<(), String>>),
+    ClearTrace(Sender<Result<(), String>>),
     Purge,
     Shutdown(Sender<()>),
 }
@@ -42,6 +43,7 @@ pub fn spawn(
             let _ = conn.pragma_update(None, "journal_mode", "WAL");
             let _ = conn.pragma_update(None, "synchronous", "NORMAL");
             let _ = conn.pragma_update(None, "foreign_keys", "ON");
+            let _ = conn.pragma_update(None, "secure_delete", "ON");
             if let Ok(ret) = read_meta_u64(&conn, "retention_days") {
                 let _ = purge_all(&conn, ret.unwrap_or(30) as u32);
             }
@@ -51,10 +53,11 @@ pub fn spawn(
     (tx, handle)
 }
 
-/// 保留期清理：现有桶/聚合 + 轨迹（同一 cutoff 口径）。
+/// 保留期清理：现有桶/聚合（epoch 秒）+ 轨迹（epoch 毫秒，同一保留期口径）。
 fn purge_all(conn: &Connection, retention_days: u32) -> Result<()> {
     purge_tx(conn, retention_days)?;
-    trace::purge_before(conn, retention_cutoff_ts(retention_days))?;
+    let cutoff_ms = retention_cutoff_ts(retention_days).saturating_mul(1000);
+    trace::purge_before(conn, cutoff_ms)?;
     Ok(())
 }
 
@@ -62,18 +65,26 @@ fn run(mut conn: Connection, rx: Receiver<WriteMsg>, storage_error: Arc<Mutex<Op
     let mut last_purge = Instant::now();
     loop {
         match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(WriteMsg::Bucket(bucket)) => {
-                if let Err(err) = apply_bucket(&mut conn, &bucket) {
-                    *storage_error.lock() = Some(format!("写入数据库失败：{err}"));
-                }
-            }
-            Ok(WriteMsg::Trace(chunk)) => {
-                if let Err(err) = trace::insert_chunk(&conn, &chunk) {
-                    *storage_error.lock() = Some(format!("写入轨迹失败：{err}"));
-                }
-            }
+            Ok(WriteMsg::Bucket(bucket)) => match apply_bucket(&mut conn, &bucket) {
+                Ok(()) => *storage_error.lock() = None,
+                Err(err) => *storage_error.lock() = Some(format!("写入数据库失败：{err}")),
+            },
+            Ok(WriteMsg::Trace(chunk)) => match trace::insert_chunk(&conn, &chunk) {
+                Ok(()) => *storage_error.lock() = None,
+                Err(err) => *storage_error.lock() = Some(format!("写入轨迹失败：{err}")),
+            },
             Ok(WriteMsg::Clear(ack)) => {
                 let res = clear_conn(&mut conn).map_err(|e| e.to_string());
+                if res.is_ok() {
+                    *storage_error.lock() = None;
+                }
+                let _ = ack.send(res);
+            }
+            Ok(WriteMsg::ClearTrace(ack)) => {
+                let res = clear_trace_conn(&mut conn).map_err(|e| e.to_string());
+                if res.is_ok() {
+                    *storage_error.lock() = None;
+                }
                 let _ = ack.send(res);
             }
             Ok(WriteMsg::Purge) => {
@@ -81,13 +92,15 @@ fn run(mut conn: Connection, rx: Receiver<WriteMsg>, storage_error: Arc<Mutex<Op
                     .ok()
                     .flatten()
                     .unwrap_or(30) as u32;
-                if let Err(err) = purge_all(&conn, ret) {
-                    *storage_error.lock() = Some(format!("清理旧数据失败：{err}"));
+                match purge_all(&conn, ret) {
+                    Ok(()) => *storage_error.lock() = None,
+                    Err(err) => *storage_error.lock() = Some(format!("清理旧数据失败：{err}")),
                 }
                 last_purge = Instant::now();
             }
             Ok(WriteMsg::Shutdown(ack)) => {
-                // channel 是 FIFO：收到 Shutdown 时之前的桶已处理完
+                // channel 是 FIFO：收到 Shutdown 时之前的桶已处理完，截断 WAL 避免残留。
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                 let _ = ack.send(());
                 break;
             }
@@ -98,13 +111,44 @@ fn run(mut conn: Connection, rx: Receiver<WriteMsg>, storage_error: Arc<Mutex<Op
                         .ok()
                         .flatten()
                         .unwrap_or(30) as u32;
-                    if let Err(err) = purge_all(&conn, ret) {
-                        *storage_error.lock() = Some(format!("清理旧数据失败：{err}"));
+                    match purge_all(&conn, ret) {
+                        Ok(()) => *storage_error.lock() = None,
+                        Err(err) => *storage_error.lock() = Some(format!("清理旧数据失败：{err}")),
                     }
                     last_purge = Instant::now();
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                break;
+            }
+        }
+    }
+}
+
+/// 删除与数据库同目录下的导入残留备份文件（`data.db.bak-*` / `data.db.pre-import-*`）。
+fn remove_residual_backups(conn: &Connection) {
+    let db_path: String = conn
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name='main'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    if db_path.is_empty() {
+        return;
+    }
+    let Some(dir) = std::path::Path::new(&db_path).parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("data.db.bak-") || name.starts_with("data.db.pre-import-") {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
@@ -123,11 +167,22 @@ pub fn clear_conn(conn: &mut Connection) -> Result<()> {
          DELETE FROM agg_mouse_day;
          DELETE FROM pad_bucket;",
     )?;
-    // 轨迹与其它统计一起清空（用户可在「轨迹」页单独清除，见 trace::clear）。
+    // 轨迹与其它统计一起清空（用户可在「轨迹」页单独清除，见 clear_trace_conn）。
     trace::clear(&tx)?;
     bump_data_version(&tx)?;
     tx.commit()?;
-    conn.execute_batch("VACUUM;")?;
+    conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    remove_residual_backups(conn);
+    Ok(())
+}
+
+/// 只清空轨迹表并回收磁盘/WAL 空间（由 hp-writer 串行执行，避免写锁冲突）。
+pub fn clear_trace_conn(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    trace::clear(&tx)?;
+    bump_data_version(&tx)?;
+    tx.commit()?;
+    conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
     Ok(())
 }
 
@@ -274,7 +329,10 @@ fn local_hour_start(ts: i64) -> i64 {
         .unwrap_or_else(Local::now);
     dt.date_naive()
         .and_hms_opt(dt.hour(), 0, 0)
-        .and_then(|d| d.and_local_timezone(Local).single())
+        .and_then(|d| {
+            let mapped = d.and_local_timezone(Local);
+            mapped.earliest().or_else(|| mapped.latest())
+        })
         .map(|d| d.timestamp())
         .unwrap_or(ts)
 }
@@ -600,22 +658,22 @@ mod tests {
     #[test]
     fn purge_all_removes_old_traces_too() {
         let c = test_conn();
-        // retention_days=7：30 天前的块被删，现在的保留。
-        let now = Local::now().timestamp();
-        let old = now - 30 * 24 * 3600;
+        // retention_days=7：轨迹时间戳是 epoch 毫秒，30 天前的块被删，现在的保留。
+        let now_ms = Local::now().timestamp_millis();
+        let old_ms = now_ms - 30 * 24 * 3600 * 1000;
         for chunk in [
             handpulse_capture_core::TraceChunk {
-                start_ts: old,
+                start_ts: old_ms,
                 points: vec![handpulse_capture_core::TracePoint {
-                    ts: old,
+                    ts: old_ms,
                     x: 1,
                     y: 2,
                 }],
             },
             handpulse_capture_core::TraceChunk {
-                start_ts: now,
+                start_ts: now_ms,
                 points: vec![handpulse_capture_core::TracePoint {
-                    ts: now,
+                    ts: now_ms,
                     x: 3,
                     y: 4,
                 }],

@@ -7,8 +7,8 @@
 use tauri::State;
 
 use crate::capture::CaptureHandle;
+use crate::storage::Db;
 use crate::storage::trace::{self, TrajectoryView};
-use crate::storage::{Db, bump_data_version};
 
 fn get_db(state: &State<'_, CaptureHandle>) -> Result<std::sync::Arc<Db>, String> {
     state
@@ -55,14 +55,19 @@ pub async fn get_trajectory(
     .map_err(|e| format!("查询线程失败：{e}"))?
 }
 
-/// 清空全部轨迹（不影响其它统计与开关）；bump data_version 让前端重新取数。
+/// 清空全部轨迹（不影响其它统计与开关）；走 `hp-writer` 串行清理并执行 VACUUM / WAL checkpoint。
 #[tauri::command]
 pub fn clear_trajectory(state: State<'_, CaptureHandle>) -> Result<(), String> {
     let db = get_db(&state)?;
-    let conn = db
-        .open_write()
-        .map_err(|e| format!("打开数据库失败：{e}"))?;
-    trace::clear(&conn).map_err(|e| format!("清理轨迹失败：{e}"))?;
-    bump_data_version(&conn).map_err(|e| format!("更新数据版本失败：{e}"))?;
-    Ok(())
+    let was_enabled = trace::is_enabled(&db);
+    // 尽力临时关闭一次让 helper 清空尚未刷盘的内存轨迹缓冲，清库完成后恢复。
+    if was_enabled {
+        let _ = state.sync_trace_enabled(false);
+    }
+    state.shared.trace_buf.lock().clear();
+    let result = state.clear_trajectory();
+    if was_enabled {
+        let _ = state.sync_trace_enabled(true);
+    }
+    result
 }

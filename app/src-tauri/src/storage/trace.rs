@@ -29,9 +29,21 @@ pub fn encode_chunk(chunk: &TraceChunk) -> Result<Vec<u8>> {
     zstd::stream::encode_all(&raw[..], 3).context("轨迹 zstd 压缩失败")
 }
 
+/// 单块轨迹解压上限（16 MiB）：防止畸形 zstd 块触发内存放大（解压炸弹）。
+const MAX_DECODE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// BLOB → 点列表。
 pub fn decode_chunk(bytes: &[u8]) -> Result<Vec<TracePoint>> {
-    let raw = zstd::stream::decode_all(bytes).context("轨迹 zstd 解压失败")?;
+    use std::io::Read;
+    let decoder = zstd::stream::Decoder::new(bytes).context("轨迹 zstd 解压初始化失败")?;
+    let mut raw = Vec::new();
+    decoder
+        .take(MAX_DECODE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .context("轨迹 zstd 解压失败")?;
+    if raw.len() as u64 > MAX_DECODE_BYTES {
+        anyhow::bail!("轨迹块解压后超过 16 MiB 上限，已拒绝");
+    }
     postcard::from_bytes(&raw).context("轨迹 postcard 反序列化失败")
 }
 
@@ -139,11 +151,13 @@ pub fn query_range(
         }
     }
 
-    // 最后再收敛到 max_points（此时通常只差不到一个数量级）。
-    let truncated = points.len() > max_points;
-    if truncated {
-        let extra = points.len().div_ceil(max_points);
-        points = points.into_iter().step_by(extra).collect();
+    // 最后再按均匀索引采样收敛到 max_points（避免 div_ceil 在略超上限时直接腰斩点数）。
+    let len = points.len();
+    let truncated = stride > 1 || len > max_points;
+    if len > max_points {
+        points = (0..max_points)
+            .map(|i| points[(i as u128 * len as u128 / max_points as u128) as usize])
+            .collect();
     }
     // chunk 内本身有序，但相邻 chunk 的时间可能重叠（重放/补发），排一次保证升序。
     points.sort_by_key(|p| p.ts);
@@ -158,9 +172,9 @@ pub fn query_range(
     })
 }
 
-/// 保留期清理：删掉整块都早于 cutoff 的 chunk，返回删除行数。
-pub fn purge_before(conn: &Connection, cutoff_ts: i64) -> Result<usize> {
-    let removed = conn.execute("DELETE FROM trace_chunk WHERE end_ts < ?1", [cutoff_ts])?;
+/// 保留期清理：删掉整块都早于 `cutoff_ms`（epoch 毫秒）的 chunk，返回删除行数。
+pub fn purge_before(conn: &Connection, cutoff_ms: i64) -> Result<usize> {
+    let removed = conn.execute("DELETE FROM trace_chunk WHERE end_ts < ?1", [cutoff_ms])?;
     Ok(removed)
 }
 
@@ -347,20 +361,19 @@ mod tests {
         assert!(!v.truncated);
         assert_eq!((v.start_ts, v.end_ts), (Some(1), Some(100)));
 
-        // 超上限：等步长抽稀，点数不超过 max_points，首点保留
+        // 超上限：均匀索引采样，精确收敛到 max_points，首点保留且严格升序
         let v = query_range(&c, 1, 100, Some(10), None).unwrap();
-        assert!(v.points.len() <= 10, "len={}", v.points.len());
+        assert_eq!(v.points.len(), 10, "len={}", v.points.len());
         assert!(v.truncated);
         assert_eq!(v.start_ts, Some(1));
         let out: Vec<i64> = v.points.iter().map(|p| p.ts).collect();
         assert!(out.windows(2).all(|w| w[0] < w[1]), "必须升序");
-        // 等步长：相邻间隔一致
-        let step = out[1] - out[0];
-        assert!(
-            out.windows(2).all(|w| w[1] - w[0] == step),
-            "步长应一致: {out:?}"
-        );
         assert_eq!(v.end_ts, out.last().copied());
+
+        // 略超上限（100 点、max_points=99）：均匀抽稀应保留 99 点而不是腰斩为 50 点
+        let v = query_range(&c, 1, 100, Some(99), None).unwrap();
+        assert_eq!(v.points.len(), 99);
+        assert!(v.truncated);
 
         // max_points = 0 按 1 处理，不 panic
         let v = query_range(&c, 1, 100, Some(0), None).unwrap();

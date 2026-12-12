@@ -110,6 +110,7 @@ CREATE TABLE IF NOT EXISTS trace_chunk (
   points   BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_trace_chunk_ts ON trace_chunk(start_ts);
+CREATE INDEX IF NOT EXISTS idx_trace_chunk_end_ts ON trace_chunk(end_ts);
 "#;
 
 /// 老库补表（幂等）：v1 早期版本缺 `agg_mouse_day` / `move_grid_day`。
@@ -240,6 +241,7 @@ mod tests {
         // v2 的轨迹表与索引
         assert!(has_table(&c, "trace_chunk"));
         assert!(has_index(&c, "idx_trace_chunk_ts"));
+        assert!(has_index(&c, "idx_trace_chunk_end_ts"));
         assert_eq!(meta_value(&c, "schema_version"), "2");
         // 再次迁移 no-op
         migrate(&mut c).unwrap();
@@ -268,6 +270,7 @@ mod tests {
         assert_eq!(user_version(&c), 2);
         assert!(has_table(&c, "trace_chunk"));
         assert!(has_index(&c, "idx_trace_chunk_ts"));
+        assert!(has_index(&c, "idx_trace_chunk_end_ts"));
         assert_eq!(meta_value(&c, "schema_version"), "2");
         // 现有数据不丢
         let (actions, payload): (i64, Vec<u8>) = c

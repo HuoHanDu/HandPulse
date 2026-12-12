@@ -54,11 +54,107 @@ pub fn relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
     app.state::<CaptureHandle>().ensure_capture()
 }
 
-/// 托盘隐藏/显示。Tauri 的 window.hide() 在当前无边框窗口上不总是生效，
-/// 这里直接调用 Win32 ShowWindow，保证隐藏后进程继续采集。
+const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
+const MAX_IMPORT_BYTES: u64 = 500 * 1024 * 1024;
+
+/// 以只读模式校验待导入的 SQLite 文件：
+/// 1. `PRAGMA quick_check` 必须返回 `ok`；
+/// 2. 必须包含 `bucket` 与 `meta` 表；
+/// 3. `PRAGMA user_version` 不能高于当前支持的 `SCHEMA_VERSION`。
+fn validate_import_db(path: &std::path::Path) -> Result<(), String> {
+    use std::io::Read;
+
+    let mut head = [0u8; 16];
+    let mut file = std::fs::File::open(path).map_err(|e| format!("无法打开所选文件：{e}"))?;
+    file.read_exact(&mut head)
+        .map_err(|_| "选择的文件不是 SQLite 数据库".to_string())?;
+    drop(file);
+    if head != SQLITE_HEADER {
+        return Err("选择的文件不是 SQLite 数据库".into());
+    }
+
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(path, flags)
+        .map_err(|e| format!("无法以只读方式打开数据库：{e}"))?;
+
+    let check: String = conn
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(|e| format!("校验数据库完整性失败：{e}"))?;
+    if !check.eq_ignore_ascii_case("ok") {
+        return Err(format!("数据库完整性校验未通过：{check}"));
+    }
+
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('bucket','meta')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("校验数据库表结构失败：{e}"))?;
+    if count < 2 {
+        return Err("这个数据库缺少 HandPulse 的 bucket/meta 表".into());
+    }
+
+    let version: u32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| format!("读取数据库版本失败：{e}"))?;
+    if version > crate::storage::schema::SCHEMA_VERSION {
+        return Err(format!(
+            "数据库 schema 版本 {version} 高于当前程序支持的 {}，请先升级 HandPulse",
+            crate::storage::schema::SCHEMA_VERSION
+        ));
+    }
+
+    Ok(())
+}
+
+/// 打开原生文件选择器，直接从磁盘校验并暂存待导入数据库（不经 JSON IPC 传字节）。
+///
+/// 返回 `Ok(false)` 表示用户取消，`Ok(true)` 表示已暂存成功，重启后生效。
+#[tauri::command]
+pub async fn pick_and_stage_database_import(app: tauri::AppHandle) -> Result<bool, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取数据目录：{e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = rfd::FileDialog::new()
+            .add_filter("HandPulse 数据库", &["db", "sqlite", "sqlite3"])
+            .pick_file();
+        let Some(src) = picked else {
+            return Ok(false);
+        };
+        let meta =
+            std::fs::metadata(&src).map_err(|e| format!("无法读取所选文件信息：{e}"))?;
+        if !meta.is_file() {
+            return Err("选择的路径不是普通文件".into());
+        }
+        if meta.len() > MAX_IMPORT_BYTES {
+            return Err("数据库文件超过 500 MB，拒绝导入".into());
+        }
+        validate_import_db(&src)?;
+
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
+        let tmp = dir.join("data.db.import.tmp");
+        let staging = dir.join("data.db.import");
+        if let Err(err) = std::fs::copy(&src, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("复制待导入数据库失败：{err}"));
+        }
+        if let Err(err) = std::fs::rename(&tmp, &staging) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("暂存待导入数据库失败：{err}"));
+        }
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("导入选择线程失败：{e}"))?
+}
+
+/// 兼容旧前端的字节数组导入入口；同样执行只读完整性与 schema 版本校验。
 #[tauri::command]
 pub fn stage_database_import(bytes: Vec<u8>, app: tauri::AppHandle) -> Result<(), String> {
-    const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
     if bytes.len() < 16 || &bytes[..16] != SQLITE_HEADER {
         return Err("选择的文件不是 SQLite 数据库".into());
     }
@@ -74,29 +170,15 @@ pub fn stage_database_import(bytes: Vec<u8>, app: tauri::AppHandle) -> Result<()
     let staging = dir.join("data.db.import");
     std::fs::write(&staging, &bytes).map_err(|e| format!("写入待导入数据库失败：{e}"))?;
 
-    // 校验表结构，避免把任意 SQLite 文件当 HandPulse 数据库替换进去。
-    let valid = (|| -> Result<(), String> {
-        let conn = rusqlite::Connection::open(&staging).map_err(|e| e.to_string())?;
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('bucket','meta')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if count < 2 {
-            return Err("这个数据库缺少 HandPulse 的 bucket/meta 表".into());
-        }
-        Ok(())
-    })();
-    if let Err(err) = valid {
+    // 校验表结构、完整性与版本，避免把任意/损坏/未来版本 SQLite 文件替换进去。
+    if let Err(err) = validate_import_db(&staging) {
         let _ = std::fs::remove_file(&staging);
         return Err(err);
     }
     Ok(())
 }
 
-/// 启动时应用待导入数据库；先备份当前库，失败则保留原库。
+/// 启动时应用待导入数据库；先截断 WAL 并备份当前库，失败则保留原库。
 pub fn apply_staged_import(dir: &std::path::Path) {
     let staged = dir.join("data.db.import");
     if !staged.exists() {
@@ -108,47 +190,51 @@ pub fn apply_staged_import(dir: &std::path::Path) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let valid = (|| -> Result<(), String> {
-        let conn = rusqlite::Connection::open(&staged).map_err(|e| e.to_string())?;
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('bucket','meta')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if count < 2 {
-            return Err("缺少 bucket/meta 表".into());
-        }
-        Ok(())
-    })();
-    if let Err(err) = valid {
+    if let Err(err) = validate_import_db(&staged) {
         eprintln!("[handpulse] 待导入数据库无效，已忽略: {err}");
         let _ = std::fs::remove_file(&staged);
         return;
     }
 
+    let mut previous: Option<std::path::PathBuf> = None;
     if target.exists() {
+        // 先把现有库的 WAL 合并回主文件再备份，避免备份缺少最近写入的数据。
+        if let Ok(conn) = rusqlite::Connection::open(&target) {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
         let backup = dir.join(format!("data.db.bak-{stamp}"));
         if let Err(err) = std::fs::copy(&target, &backup) {
             eprintln!("[handpulse] 导入前备份失败，取消导入: {err}");
             return;
         }
-        let previous = dir.join(format!("data.db.pre-import-{stamp}"));
+        let prev = dir.join(format!("data.db.pre-import-{stamp}"));
         let _ = std::fs::remove_file(dir.join("data.db-wal"));
         let _ = std::fs::remove_file(dir.join("data.db-shm"));
-        if let Err(err) = std::fs::rename(&target, &previous) {
+        if let Err(err) = std::fs::rename(&target, &prev) {
             eprintln!("[handpulse] 暂存旧数据库失败，取消导入: {err}");
             return;
         }
+        previous = Some(prev);
     }
     match std::fs::rename(&staged, &target) {
-        Ok(()) => eprintln!("[handpulse] 数据库导入完成，旧库已备份"),
+        Ok(()) => {
+            if let Some(prev) = previous {
+                let _ = std::fs::remove_file(&prev);
+            }
+            eprintln!("[handpulse] 数据库导入完成，旧库已备份");
+        }
         Err(err) => {
             eprintln!("[handpulse] 数据库导入失败: {err}");
-            let backup = dir.join(format!("data.db.bak-{stamp}"));
-            if backup.exists() && !target.exists() {
-                let _ = std::fs::copy(&backup, &target);
+            if let Some(prev) = previous
+                && prev.exists()
+                && !target.exists()
+            {
+                let _ = std::fs::rename(&prev, &target);
+            } else {
+                let backup = dir.join(format!("data.db.bak-{stamp}"));
+                if backup.exists() && !target.exists() {
+                    let _ = std::fs::copy(&backup, &target);
+                }
             }
         }
     }

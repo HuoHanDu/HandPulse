@@ -21,7 +21,8 @@ fn get_db(state: &State<'_, CaptureHandle>) -> Result<Arc<Db>, String> {
         .ok_or_else(|| "数据库不可用，请重启应用或检查数据目录权限".to_string())
 }
 
-fn live_snapshot(shared: &crate::capture::Shared) -> LiveSnapshot {
+fn live_snapshot(state: &CaptureHandle) -> LiveSnapshot {
+    let shared = &state.shared;
     let snap = shared.snapshot.lock();
     let session = &snap.session;
     let keys = session
@@ -44,6 +45,7 @@ fn live_snapshot(shared: &crate::capture::Shared) -> LiveSnapshot {
         peak_speed: session.peak_speed,
         grid: session.grid.clone(),
         move_grid: session.move_grid.clone(),
+        pad_counts: state.gamepad_state().counts,
         current: shared.live_bucket.lock().clone(),
     }
 }
@@ -68,7 +70,7 @@ pub async fn get_summary(
     state: State<'_, CaptureHandle>,
 ) -> Result<Summary, String> {
     let db = get_db(&state)?;
-    let live = live_snapshot(&state.shared);
+    let live = live_snapshot(&state);
     blocking(move || {
         let r = parse_range(&range)?;
         query::summary(&db, r, &live).map_err(|e| e.to_string())
@@ -84,7 +86,7 @@ pub async fn get_key_stats(
 ) -> Result<Vec<KeyStat>, String> {
     let _ = layout;
     let db = get_db(&state)?;
-    let live = live_snapshot(&state.shared);
+    let live = live_snapshot(&state);
     blocking(move || {
         let r = parse_range(&range)?;
         query::key_stats(&db, r, &live).map_err(|e| e.to_string())
@@ -99,7 +101,7 @@ pub async fn get_app_detail(
     state: State<'_, CaptureHandle>,
 ) -> Result<AppDetail, String> {
     let db = get_db(&state)?;
-    let live = live_snapshot(&state.shared);
+    let live = live_snapshot(&state);
     blocking(move || {
         let r = parse_range(&range)?;
         query::app_detail(&db, r, &app, &live).map_err(|e| e.to_string())
@@ -113,7 +115,7 @@ pub async fn get_app_stats(
     state: State<'_, CaptureHandle>,
 ) -> Result<Vec<AppStat>, String> {
     let db = get_db(&state)?;
-    let live = live_snapshot(&state.shared);
+    let live = live_snapshot(&state);
     blocking(move || {
         let r = parse_range(&range)?;
         query::app_stats(&db, r, &live).map_err(|e| e.to_string())
@@ -127,7 +129,7 @@ pub async fn get_patterns(
     state: State<'_, CaptureHandle>,
 ) -> Result<PatternStats, String> {
     let db = get_db(&state)?;
-    let live = live_snapshot(&state.shared);
+    let live = live_snapshot(&state);
     blocking(move || {
         let r = parse_range(&range)?;
         query::patterns(&db, r, &live).map_err(|e| e.to_string())
@@ -141,7 +143,7 @@ pub async fn get_mouse_stats(
     state: State<'_, CaptureHandle>,
 ) -> Result<MouseStats, String> {
     let db = get_db(&state)?;
-    let live = live_snapshot(&state.shared);
+    let live = live_snapshot(&state);
     blocking(move || {
         let r = parse_range(&range)?;
         query::mouse_stats(&db, r, &live).map_err(|e| e.to_string())
@@ -155,7 +157,7 @@ pub async fn get_buckets(
     state: State<'_, CaptureHandle>,
 ) -> Result<Vec<BucketPoint>, String> {
     let db = get_db(&state)?;
-    let live = live_snapshot(&state.shared);
+    let live = live_snapshot(&state);
     blocking(move || {
         let r = parse_range(&range)?;
         query::buckets(&db, r, &live).map_err(|e| e.to_string())
@@ -170,7 +172,7 @@ pub async fn get_histogram(
     state: State<'_, CaptureHandle>,
 ) -> Result<Histogram, String> {
     let db = get_db(&state)?;
-    let live = live_snapshot(&state.shared);
+    let live = live_snapshot(&state);
     blocking(move || {
         let r = parse_range(&range)?;
         query::histogram(&db, r, &dim, &live).map_err(|e| e.to_string())
@@ -185,7 +187,7 @@ pub async fn get_heatmap(
     state: State<'_, CaptureHandle>,
 ) -> Result<Heatmap, String> {
     let db = get_db(&state)?;
-    let live = live_snapshot(&state.shared);
+    let live = live_snapshot(&state);
     blocking(move || {
         let r = parse_range(&range)?;
         query::heatmap(&db, r, &r#type, &live).map_err(|e| e.to_string())
@@ -199,7 +201,7 @@ pub async fn get_grid(
     state: State<'_, CaptureHandle>,
 ) -> Result<Vec<GridCell>, String> {
     let db = get_db(&state)?;
-    let live = live_snapshot(&state.shared);
+    let live = live_snapshot(&state);
     blocking(move || {
         let r = parse_range(&range)?;
         query::grid(&db, r, &live).map_err(|e| e.to_string())
@@ -213,7 +215,7 @@ pub async fn get_move_grid(
     state: State<'_, CaptureHandle>,
 ) -> Result<Vec<GridCell>, String> {
     let db = get_db(&state)?;
-    let live = live_snapshot(&state.shared);
+    let live = live_snapshot(&state);
     blocking(move || {
         let r = parse_range(&range)?;
         query::move_grid(&db, r, &live).map_err(|e| e.to_string())
@@ -228,7 +230,7 @@ pub async fn get_detail(
     state: State<'_, CaptureHandle>,
 ) -> Result<DetailPage, String> {
     let db = get_db(&state)?;
-    let live = live_snapshot(&state.shared);
+    let live = live_snapshot(&state);
     blocking(move || {
         let r = parse_range(&range)?;
         query::detail(&db, r, page, &live).map_err(|e| e.to_string())
@@ -273,9 +275,20 @@ pub fn set_settings(
 pub fn clear_all_data(state: State<'_, CaptureHandle>) -> Result<(), String> {
     // 前端已要求输入 DELETE；这里再确认一次数据库可用
     let _ = get_db(&state)?;
-    // 先让采集端关闭当前桶并重置，避免清空后又被当前桶写回。
-    // helper 模式下 reset_session 会等 helper 的 ack。
-    state.reset_session()?;
+    // 尽力通知采集端关闭当前桶并重置会话/手柄计数；即使 helper 断开也不能阻塞清库。
+    if let Err(err) = state.reset_session() {
+        eprintln!("[handpulse] 清空数据前重置会话失败（已忽略，继续清库）: {err}");
+    }
+    if let Err(err) = state.reset_gamepad_counts() {
+        eprintln!("[handpulse] 清空数据前清零手柄计数失败（已忽略，继续清库）: {err}");
+    }
+    // 同步清理主程序侧本地缓存，确保断开状态下 UI 也不会残留旧会话数据。
+    *state.shared.live_bucket.lock() = None;
+    {
+        let mut snap = state.shared.snapshot.lock();
+        snap.session = Default::default();
+        snap.summary = Default::default();
+    }
     state.clear_storage()
 }
 
@@ -287,7 +300,7 @@ pub async fn get_custom_detail(
     state: State<'_, CaptureHandle>,
 ) -> Result<DetailPage, String> {
     let db = get_db(&state)?;
-    let live = live_snapshot(&state.shared);
+    let live = live_snapshot(&state);
     blocking(move || {
         query::custom_detail(&db, start_ts, end_ts, page, &live).map_err(|e| e.to_string())
     })
@@ -301,8 +314,11 @@ pub async fn get_custom_key_stats(
     state: State<'_, CaptureHandle>,
 ) -> Result<Vec<KeyStat>, String> {
     let db = get_db(&state)?;
-    blocking(move || query::custom_key_stats(&db, start_ts, end_ts).map_err(|e| e.to_string()))
-        .await
+    let live = live_snapshot(&state);
+    blocking(move || {
+        query::custom_key_stats(&db, start_ts, end_ts, &live).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -312,8 +328,11 @@ pub async fn get_custom_mouse_stats(
     state: State<'_, CaptureHandle>,
 ) -> Result<MouseStats, String> {
     let db = get_db(&state)?;
-    blocking(move || query::custom_mouse_stats(&db, start_ts, end_ts).map_err(|e| e.to_string()))
-        .await
+    let live = live_snapshot(&state);
+    blocking(move || {
+        query::custom_mouse_stats(&db, start_ts, end_ts, &live).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -322,9 +341,10 @@ pub async fn get_pad_stats(
     state: State<'_, CaptureHandle>,
 ) -> Result<PadStats, String> {
     let db = get_db(&state)?;
+    let live = live_snapshot(&state);
     blocking(move || {
         let r = parse_range(&range)?;
-        query::pad_stats(&db, r).map_err(|e| e.to_string())
+        query::pad_stats(&db, r, &live).map_err(|e| e.to_string())
     })
     .await
 }
@@ -336,8 +356,11 @@ pub async fn get_custom_pad_stats(
     state: State<'_, CaptureHandle>,
 ) -> Result<PadStats, String> {
     let db = get_db(&state)?;
-    blocking(move || query::custom_pad_stats(&db, start_ts, end_ts).map_err(|e| e.to_string()))
-        .await
+    let live = live_snapshot(&state);
+    blocking(move || {
+        query::custom_pad_stats(&db, start_ts, end_ts, &live).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]

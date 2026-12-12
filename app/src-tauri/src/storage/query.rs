@@ -53,6 +53,7 @@ pub struct LiveSnapshot {
     pub peak_speed: f64,
     pub grid: Vec<(u8, u8, u32)>,
     pub move_grid: Vec<(u8, u8, u32)>,
+    pub pad_counts: Vec<u64>,
     pub current: Option<CurrentBucket>,
 }
 
@@ -230,9 +231,27 @@ fn now_local() -> chrono::DateTime<Local> {
 
 fn day_start(d: NaiveDate) -> i64 {
     d.and_hms_opt(0, 0, 0)
-        .and_then(|dt| dt.and_local_timezone(Local).single())
+        .and_then(|dt| {
+            let mapped = dt.and_local_timezone(Local);
+            mapped.earliest().or_else(|| mapped.latest())
+        })
         .map(|dt| dt.timestamp())
         .unwrap_or_else(|| Local::now().timestamp())
+}
+
+fn local_hour_start(ts: i64) -> i64 {
+    let dt = Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .unwrap_or_else(now_local);
+    dt.date_naive()
+        .and_hms_opt(dt.hour(), 0, 0)
+        .and_then(|d| {
+            let mapped = d.and_local_timezone(Local);
+            mapped.earliest().or_else(|| mapped.latest())
+        })
+        .map(|d| d.timestamp())
+        .unwrap_or(ts)
 }
 
 fn bounds(range: Range) -> Result<Bounds> {
@@ -419,7 +438,7 @@ pub fn key_stats(db: &Db, range: Range, live: &LiveSnapshot) -> Result<Vec<KeySt
 
     if range == Range::Last24h {
         let b = bounds(range)?;
-        return custom_key_stats(db, b.start_ts, b.end_ts);
+        return custom_key_stats(db, b.start_ts, b.end_ts, live);
     }
 
     if range == Range::Session {
@@ -462,7 +481,7 @@ pub fn key_stats(db: &Db, range: Range, live: &LiveSnapshot) -> Result<Vec<KeySt
         }
         if let Some(cur) = current_bucket(live).filter(|c| in_range_current(c, &b)) {
             for (id, count) in &cur.kb.k {
-                let e = agg.entry(*id).or_insert((0, 0, 0, b.start_ts, b.start_ts));
+                let e = agg.entry(*id).or_insert((0, 0, 0, i64::MAX, i64::MIN));
                 e.0 += *count as u64;
                 e.1 += cur.kb.hold_sum.get(id).copied().unwrap_or(0);
                 e.2 = e.2.max(cur.kb.hold_max.get(id).copied().unwrap_or(0));
@@ -519,32 +538,7 @@ pub fn mouse_stats(db: &Db, range: Range, live: &LiveSnapshot) -> Result<MouseSt
     }
     if range == Range::Last24h {
         let b = bounds(range)?;
-        let mut stats = custom_mouse_stats(db, b.start_ts, b.end_ts)?;
-        if let Some(cur) = current_bucket(live).filter(|c| in_range_current(c, &b)) {
-            let mut clicks = [
-                stats.clicks.left,
-                stats.clicks.right,
-                stats.clicks.middle,
-                stats.clicks.side1,
-                stats.clicks.side2,
-            ];
-            for (a, b) in clicks.iter_mut().zip(cur.mouse.cl.iter()) {
-                *a += *b;
-            }
-            stats.clicks = ClickBreakdown {
-                left: clicks[0],
-                right: clicks[1],
-                middle: clicks[2],
-                side1: clicks[3],
-                side2: clicks[4],
-                total: clicks.iter().sum(),
-            };
-            stats.wheel[0] += cur.mouse.wh[0];
-            stats.wheel[1] += cur.mouse.wh[1];
-            stats.move_km += cur.mouse.px * 2.54 / 96.0 / 100_000.0;
-            stats.peak_speed = stats.peak_speed.max(cur.mouse.vmax * 2.54 / 96.0 / 100.0);
-        }
-        return Ok(stats);
+        return custom_mouse_stats(db, b.start_ts, b.end_ts, live);
     }
     let b = bounds(range)?;
     let conn = db.open_read()?;
@@ -653,10 +647,11 @@ pub fn buckets(db: &Db, range: Range, live: &LiveSnapshot) -> Result<Vec<BucketP
             })?;
             for row in rows {
                 let (m, keys, clicks) = row?;
+                let ts = m * 1000;
                 out.insert(
-                    m,
+                    ts,
                     BucketPoint {
-                        ts: m * 1000,
+                        ts,
                         actions: keys + clicks,
                         keys,
                         clicks,
@@ -681,10 +676,11 @@ pub fn buckets(db: &Db, range: Range, live: &LiveSnapshot) -> Result<Vec<BucketP
             })?;
             for row in rows {
                 let (m, keys, clicks) = row?;
+                let ts = m * 1000;
                 out.insert(
-                    m,
+                    ts,
                     BucketPoint {
-                        ts: m * 1000,
+                        ts,
                         actions: keys + clicks,
                         keys,
                         clicks,
@@ -744,17 +740,7 @@ pub fn buckets(db: &Db, range: Range, live: &LiveSnapshot) -> Result<Vec<BucketP
     if let Some(cur) = current_bucket(live).filter(|c| in_range_current(c, &b)) {
         let period = match range {
             Range::Today => (cur.ts / 60) * 60,
-            Range::Week => {
-                let dt = Local
-                    .timestamp_opt(cur.ts, 0)
-                    .single()
-                    .unwrap_or_else(now_local);
-                dt.date_naive()
-                    .and_hms_opt(dt.hour(), 0, 0)
-                    .and_then(|d| d.and_local_timezone(Local).single())
-                    .map(|d| d.timestamp())
-                    .unwrap_or(cur.ts)
-            }
+            Range::Week => local_hour_start(cur.ts),
             Range::Month => day_start(
                 Local
                     .timestamp_opt(cur.ts, 0)
@@ -972,20 +958,39 @@ pub fn heatmap(db: &Db, range: Range, kind: &str, live: &LiveSnapshot) -> Result
             };
             let conn = db.open_read()?;
             let mut vals = [[0f64; 24]; 7];
-            let mut stmt =
-                conn.prepare("SELECT ts,actions FROM agg_hour WHERE ts>=?1 AND ts<?2")?;
-            let rows = stmt.query_map([b.start_ts, b.end_ts], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, u64>(1)?))
-            })?;
-            for row in rows {
-                let (ts, actions) = row?;
-                let wd = weekday_index(ts) as usize;
-                let h = Local
-                    .timestamp_opt(ts, 0)
-                    .single()
-                    .unwrap_or_else(now_local)
-                    .hour() as usize;
-                vals[wd][h] += actions as f64;
+            if range == Range::Last24h {
+                // Last24h 起点通常落在整点中间，直接扫 bucket 避免丢弃首个不完整小时。
+                let mut stmt =
+                    conn.prepare("SELECT ts,actions FROM bucket WHERE ts>=?1 AND ts<?2")?;
+                let rows = stmt.query_map([b.start_ts, b.end_ts], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, u64>(1)?))
+                })?;
+                for row in rows {
+                    let (ts, actions) = row?;
+                    let wd = weekday_index(ts) as usize;
+                    let h = Local
+                        .timestamp_opt(ts, 0)
+                        .single()
+                        .unwrap_or_else(now_local)
+                        .hour() as usize;
+                    vals[wd][h] += actions as f64;
+                }
+            } else {
+                let mut stmt =
+                    conn.prepare("SELECT ts,actions FROM agg_hour WHERE ts>=?1 AND ts<?2")?;
+                let rows = stmt.query_map([b.start_ts, b.end_ts], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, u64>(1)?))
+                })?;
+                for row in rows {
+                    let (ts, actions) = row?;
+                    let wd = weekday_index(ts) as usize;
+                    let h = Local
+                        .timestamp_opt(ts, 0)
+                        .single()
+                        .unwrap_or_else(now_local)
+                        .hour() as usize;
+                    vals[wd][h] += actions as f64;
+                }
             }
             // 每个 weekday 在范围内出现的天数
             let mut days = [0f64; 7];
@@ -1007,7 +1012,7 @@ pub fn heatmap(db: &Db, range: Range, kind: &str, live: &LiveSnapshot) -> Result
             } else {
                 days = [1.0; 7];
             }
-            if let Some(cur) = current_bucket(live) {
+            if let Some(cur) = current_bucket(live).filter(|c| in_range_current(c, &b)) {
                 let wd = weekday_index(cur.ts) as usize;
                 let h = Local
                     .timestamp_opt(cur.ts, 0)
@@ -1288,16 +1293,7 @@ pub fn detail(db: &Db, range: Range, page: u32, live: &LiveSnapshot) -> Result<D
             });
         }
         if let Some(cur) = current_bucket(live).filter(|c| in_range_current(c, &b)) {
-            let dt = Local
-                .timestamp_opt(cur.ts, 0)
-                .single()
-                .unwrap_or_else(now_local);
-            let hour = dt
-                .date_naive()
-                .and_hms_opt(dt.hour(), 0, 0)
-                .and_then(|d| d.and_local_timezone(Local).single())
-                .map(|d| d.timestamp())
-                .unwrap_or(cur.ts);
+            let hour = local_hour_start(cur.ts);
             let label = format!(
                 "{} {:02}:00",
                 weekday_label(hour),
@@ -1496,8 +1492,13 @@ const PAD_LABELS: [&str; 17] = [
     "Home",
 ];
 
-/// 自定义范围键盘键位统计：直接解码 bucket payload，支持任意起止时间。
-pub fn custom_key_stats(db: &Db, start_ts: i64, end_ts: i64) -> Result<Vec<KeyStat>> {
+/// 自定义范围键盘键位统计：直接解码 bucket payload，并合并落在范围内的当前未关桶。
+pub fn custom_key_stats(
+    db: &Db,
+    start_ts: i64,
+    end_ts: i64,
+    live: &LiveSnapshot,
+) -> Result<Vec<KeyStat>> {
     let conn = db.open_read()?;
     let labels = key_labels(&conn)?;
     let mut agg: BTreeMap<u16, (u64, u64, u64, i64, i64)> = BTreeMap::new();
@@ -1514,6 +1515,16 @@ pub fn custom_key_stats(db: &Db, start_ts: i64, end_ts: i64) -> Result<Vec<KeySt
                 e.2 = e.2.max(p.hold_max.get(id).copied().unwrap_or(0));
                 e.3 = e.3.min(*p.first.get(id).unwrap_or(&start_ts));
                 e.4 = e.4.max(*p.last.get(id).unwrap_or(&start_ts));
+            }
+        }
+        if let Some(cur) = current_bucket(live).filter(|c| c.ts >= start_ts && c.ts < end_ts) {
+            for (id, count) in &cur.kb.k {
+                let e = agg.entry(*id).or_insert((0, 0, 0, i64::MAX, i64::MIN));
+                e.0 += *count as u64;
+                e.1 += cur.kb.hold_sum.get(id).copied().unwrap_or(0);
+                e.2 = e.2.max(cur.kb.hold_max.get(id).copied().unwrap_or(0));
+                e.3 = e.3.min(*cur.kb.first.get(id).unwrap_or(&cur.ts));
+                e.4 = e.4.max(*cur.kb.last.get(id).unwrap_or(&cur.ts));
             }
         }
     }
@@ -1549,8 +1560,13 @@ pub fn custom_key_stats(db: &Db, start_ts: i64, end_ts: i64) -> Result<Vec<KeySt
     Ok(out)
 }
 
-/// 自定义范围鼠标统计。
-pub fn custom_mouse_stats(db: &Db, start_ts: i64, end_ts: i64) -> Result<MouseStats> {
+/// 自定义范围鼠标统计（含落在范围内的当前未关桶）。
+pub fn custom_mouse_stats(
+    db: &Db,
+    start_ts: i64,
+    end_ts: i64,
+    live: &LiveSnapshot,
+) -> Result<MouseStats> {
     let conn = db.open_read()?;
     let mut clicks = [0u64; 5];
     let mut wheel = [0u64; 2];
@@ -1571,17 +1587,56 @@ pub fn custom_mouse_stats(db: &Db, start_ts: i64, end_ts: i64) -> Result<MouseSt
             px += p.px;
             peak = peak.max(p.vmax);
         }
+        if let Some(cur) = current_bucket(live).filter(|c| c.ts >= start_ts && c.ts < end_ts) {
+            for (a, b) in clicks.iter_mut().zip(cur.mouse.cl.iter()) {
+                *a += *b;
+            }
+            for (a, b) in wheel.iter_mut().zip(cur.mouse.wh.iter()) {
+                *a += *b;
+            }
+            px += cur.mouse.px;
+            peak = peak.max(cur.mouse.vmax);
+        }
     }
     Ok(mouse_from(clicks, wheel, px, peak))
 }
 
-/// 自定义范围手柄统计；读取 pad_bucket 的按下计数。
-pub fn pad_stats(db: &Db, range: Range) -> Result<PadStats> {
-    let b = bounds(range)?;
-    custom_pad_stats(db, b.start_ts, b.end_ts)
+fn pad_stats_from_counts(counts: [u64; 17]) -> PadStats {
+    let total = counts.iter().sum();
+    let buttons = PAD_LABELS
+        .iter()
+        .enumerate()
+        .map(|(index, label)| PadButtonStat {
+            index: index as u8,
+            label: (*label).to_string(),
+            count: counts[index],
+        })
+        .collect();
+    PadStats { total, buttons }
 }
 
-pub fn custom_pad_stats(db: &Db, start_ts: i64, end_ts: i64) -> Result<PadStats> {
+/// 手柄统计：Session 范围直接读实时手柄会话计数，历史范围读 `pad_bucket`。
+pub fn pad_stats(db: &Db, range: Range, live: &LiveSnapshot) -> Result<PadStats> {
+    if range == Range::Session {
+        let mut counts = [0u64; 17];
+        for (index, count) in live.pad_counts.iter().enumerate() {
+            if let Some(slot) = counts.get_mut(index) {
+                *slot = *count;
+            }
+        }
+        return Ok(pad_stats_from_counts(counts));
+    }
+    let b = bounds(range)?;
+    custom_pad_stats(db, b.start_ts, b.end_ts, live)
+}
+
+pub fn custom_pad_stats(
+    db: &Db,
+    start_ts: i64,
+    end_ts: i64,
+    live: &LiveSnapshot,
+) -> Result<PadStats> {
+    let _ = live;
     let conn = db.open_read()?;
     let mut counts = [0u64; 17];
     if start_ts < end_ts {
@@ -1596,17 +1651,7 @@ pub fn custom_pad_stats(db: &Db, start_ts: i64, end_ts: i64) -> Result<PadStats>
             }
         }
     }
-    let total = counts.iter().sum();
-    let buttons = PAD_LABELS
-        .iter()
-        .enumerate()
-        .map(|(index, label)| PadButtonStat {
-            index: index as u8,
-            label: (*label).to_string(),
-            count: counts[index],
-        })
-        .collect();
-    Ok(PadStats { total, buttons })
+    Ok(pad_stats_from_counts(counts))
 }
 
 fn merge_row(rows: &mut Vec<DetailRow>, ts: i64, keys: u64, clicks: u64, px: f64, label: &str) {
@@ -1776,15 +1821,20 @@ pub fn app_detail(db: &Db, range: Range, app_name: &str, live: &LiveSnapshot) ->
 
 pub fn app_stats(db: &Db, range: Range, live: &LiveSnapshot) -> Result<Vec<AppStat>> {
     let conn = db.open_read()?;
-    let mut agg: HashMap<String, AppStat> = HashMap::new();
+    let mut agg: HashMap<String, (u64, AppStat)> = HashMap::new();
 
     let mut add = |p: &KbPayload| {
         for (name, usage) in &p.apps {
-            let entry = agg.entry(name.clone()).or_insert_with(|| AppStat {
-                name: name.clone(),
-                ..AppStat::default()
+            let (ms, entry) = agg.entry(name.clone()).or_insert_with(|| {
+                (
+                    0,
+                    AppStat {
+                        name: name.clone(),
+                        ..AppStat::default()
+                    },
+                )
             });
-            entry.seconds += usage.ms / 1000;
+            *ms = ms.saturating_add(usage.ms);
             entry.keys += usage.keys;
             entry.clicks += usage.clicks;
             entry.wheel += usage.wheel;
@@ -1810,7 +1860,13 @@ pub fn app_stats(db: &Db, range: Range, live: &LiveSnapshot) -> Result<Vec<AppSt
         }
     }
 
-    let mut out: Vec<AppStat> = agg.into_values().collect();
+    let mut out: Vec<AppStat> = agg
+        .into_values()
+        .map(|(ms, mut stat)| {
+            stat.seconds = ms / 1000;
+            stat
+        })
+        .collect();
     out.sort_by(|a, b| b.seconds.cmp(&a.seconds).then_with(|| a.name.cmp(&b.name)));
     out.truncate(12);
     Ok(out)
@@ -2137,7 +2193,7 @@ mod tests {
         pad.buttons.insert(12, 2);
         let b = PersistBucket::new(ts, 60, Device::Pad, pad.actions(), encode(&pad).unwrap());
         apply_bucket(&mut db.open_write().unwrap(), &b).unwrap();
-        let stats = custom_pad_stats(&db, ts, ts + 60).unwrap();
+        let stats = custom_pad_stats(&db, ts, ts + 60, &LiveSnapshot::default()).unwrap();
         assert_eq!(stats.total, 5);
         assert_eq!(
             stats.buttons.iter().find(|b| b.label == "A").unwrap().count,
@@ -2281,6 +2337,91 @@ mod tests {
                 .iter()
                 .any(|x| (x.a == "A" && x.b == "D") || (x.a == "D" && x.b == "A"))
         );
+        cleanup(&p);
+    }
+
+    #[test]
+    fn buckets_merges_overlapping_current_bucket_without_duplicates() {
+        let (db, p) = temp_db("buckets_dedupe");
+        let now = Local::now().timestamp();
+        let ts = now - now.rem_euclid(60);
+        apply_bucket(&mut db.open_write().unwrap(), &kb_bucket(ts, 3)).unwrap();
+        let live = live_current(ts, 2, 1);
+
+        // Today：DB 与 current_bucket 落在同一分钟，必须合并为一条，不能出现重复时间戳
+        let today_points = buckets(&db, Range::Today, &live).unwrap();
+        let matching: Vec<_> = today_points
+            .iter()
+            .filter(|pt| pt.ts == (ts / 60) * 60 * 1000)
+            .collect();
+        assert_eq!(matching.len(), 1, "Today 不应产生重复时间戳: {today_points:?}");
+        assert_eq!(matching[0].keys, 5);
+        assert_eq!(matching[0].clicks, 1);
+        assert_eq!(matching[0].actions, 6);
+
+        // Last24h：DB 与 current_bucket 落在同一 5 分钟桶，必须合并为一条
+        let h24_points = buckets(&db, Range::Last24h, &live).unwrap();
+        let matching_24: Vec<_> = h24_points
+            .iter()
+            .filter(|pt| pt.ts == (ts / 300) * 300 * 1000)
+            .collect();
+        assert_eq!(
+            matching_24.len(),
+            1,
+            "Last24h 不应产生重复时间戳: {h24_points:?}"
+        );
+        assert_eq!(matching_24[0].keys, 5);
+        assert_eq!(matching_24[0].clicks, 1);
+        cleanup(&p);
+    }
+
+    #[test]
+    fn app_stats_accumulates_ms_before_dividing() {
+        let (db, p) = temp_db("app_ms");
+        let now = Local::now().timestamp();
+        let ts = now - now.rem_euclid(60);
+        let mut conn = db.open_write().unwrap();
+        // 三个桶各 600ms，总计 1800ms -> 应得 1s，而非 0+0+0=0s
+        for i in 0..3i64 {
+            let mut kb = KbPayload {
+                v: 2,
+                ..Default::default()
+            };
+            kb.apps.insert(
+                "code.exe".into(),
+                AppUsage {
+                    ms: 600,
+                    keys: 1,
+                    ..Default::default()
+                },
+            );
+            apply_bucket(
+                &mut conn,
+                &PersistBucket::new(ts - i * 60, 60, Device::Kb, 1, encode(&kb).unwrap()),
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let stats = app_stats(&db, Range::Last24h, &LiveSnapshot::default()).unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].seconds, 1);
+        cleanup(&p);
+    }
+
+    #[test]
+    fn pad_stats_supports_session_range() {
+        let (db, p) = temp_db("pad_session");
+        let mut counts = vec![0u64; 17];
+        counts[0] = 4;
+        counts[1] = 2;
+        let live = LiveSnapshot {
+            pad_counts: counts,
+            ..Default::default()
+        };
+        let stats = pad_stats(&db, Range::Session, &live).unwrap();
+        assert_eq!(stats.total, 6);
+        assert_eq!(stats.buttons[0].count, 4);
+        assert_eq!(stats.buttons[1].count, 2);
         cleanup(&p);
     }
 }

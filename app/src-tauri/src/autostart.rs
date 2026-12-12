@@ -323,21 +323,32 @@ pub fn ensure_task_logon(exe: &Path, enabled: bool) -> Result<(), String> {
 /// 以管理员身份运行 helper 并等待退出（注册/删除计划任务用，会弹一次 UAC）。
 #[cfg(windows)]
 pub fn run_elevated_and_wait(exe: &Path, args: &str) -> Result<(), String> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
     use windows::core::{HSTRING, PCWSTR};
 
+    const ELEVATED_WAIT_MS: u32 = 60_000;
+
     let operation = HSTRING::from("runas");
     let file = HSTRING::from(exe.to_string_lossy().as_ref());
     let parameters = HSTRING::from(args);
+    // 显式指定工作目录为 helper 所在目录，避免继承主程序任意 CWD。
+    let directory = exe
+        .parent()
+        .map(|p| HSTRING::from(p.to_string_lossy().as_ref()));
+    let lp_directory = directory
+        .as_ref()
+        .map(|d| PCWSTR(d.as_ptr()))
+        .unwrap_or(PCWSTR::null());
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
         lpVerb: PCWSTR(operation.as_ptr()),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(parameters.as_ptr()),
+        lpDirectory: lp_directory,
         nShow: SW_HIDE.0,
         ..Default::default()
     };
@@ -351,8 +362,18 @@ pub fn run_elevated_and_wait(exe: &Path, args: &str) -> Result<(), String> {
     if info.hProcess.is_invalid() {
         return Ok(());
     }
-    unsafe {
-        WaitForSingleObject(info.hProcess, INFINITE);
+    let wait = unsafe { WaitForSingleObject(info.hProcess, ELEVATED_WAIT_MS) };
+    if wait == WAIT_TIMEOUT {
+        unsafe {
+            let _ = CloseHandle(info.hProcess);
+        }
+        return Err("等待采集组件配置超时（60 秒），请检查系统权限或重试".to_string());
+    }
+    if wait != WAIT_OBJECT_0 {
+        unsafe {
+            let _ = CloseHandle(info.hProcess);
+        }
+        return Err(format!("等待采集组件配置异常（等待状态 {}）", wait.0));
     }
     let mut code = 0u32;
     let result = unsafe { GetExitCodeProcess(info.hProcess, &mut code) };
@@ -367,25 +388,77 @@ pub fn run_elevated_and_wait(exe: &Path, args: &str) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+fn system_tool_path(exe: &str) -> PathBuf {
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if len > 0 && len < buf.len() {
+        let dir = String::from_utf16_lossy(&buf[..len]);
+        return PathBuf::from(dir).join(exe);
+    }
+    if len >= buf.len() {
+        let mut big = vec![0u16; len + 1];
+        let len2 = unsafe { GetSystemDirectoryW(Some(&mut big)) } as usize;
+        if len2 > 0 && len2 < big.len() {
+            let dir = String::from_utf16_lossy(&big[..len2]);
+            return PathBuf::from(dir).join(exe);
+        }
+    }
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        return PathBuf::from(root).join("System32").join(exe);
+    }
+    PathBuf::from(exe)
+}
+
+#[cfg(windows)]
 fn run_schtasks(args: &[&str]) -> Result<std::process::Output, String> {
-    hidden_command("schtasks.exe")
+    let schtasks = system_tool_path("schtasks.exe");
+    hidden_command(&schtasks)
         .args(args)
         .output()
         .map_err(|e| format!("无法调用 Windows 任务计划程序：{e}"))
 }
 
 #[cfg(windows)]
-fn hidden_command(program: &str) -> std::process::Command {
+fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(program);
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd
 }
 
+/// 按系统 OEM 代码页解码控制台输出（`schtasks.exe` 中文错误信息为 CP_OEMCP）；失败回退 UTF-8。
+#[cfg(windows)]
+fn decode_console(bytes: &[u8]) -> String {
+    use windows::Win32::Globalization::{
+        CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar,
+    };
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return decode_schtasks_output(bytes);
+    }
+    unsafe {
+        let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+        let len = MultiByteToWideChar(CP_OEMCP, flags, bytes, None);
+        if len <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut buffer = vec![0u16; len as usize];
+        let written = MultiByteToWideChar(CP_OEMCP, flags, bytes, Some(&mut buffer));
+        if written <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        String::from_utf16_lossy(&buffer[..written as usize])
+    }
+}
+
 #[cfg(windows)]
 fn output_message(out: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = decode_console(&out.stderr);
+    let stdout = decode_console(&out.stdout);
     let text = if stderr.trim().is_empty() {
         stdout
     } else {
