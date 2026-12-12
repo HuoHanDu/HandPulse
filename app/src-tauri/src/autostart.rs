@@ -227,7 +227,8 @@ pub fn decode_schtasks_output(bytes: &[u8]) -> String {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn decode_utf16(bytes: &[u8], big_endian: bool) -> String {
-    let units = bytes.chunks_exact(2).map(|pair| {
+    let units = (0..bytes.len() / 2).map(|index| {
+        let pair = &bytes[index * 2..index * 2 + 2];
         if big_endian {
             u16::from_be_bytes([pair[0], pair[1]])
         } else {
