@@ -457,6 +457,21 @@ impl Inner {
                 *self.shared.live_bucket.lock() = Some(*bucket);
             }
             Ok(HelperMessage::Bucket(bucket)) => {
+                // 在交给 writer 落库前先清掉 live_bucket 中同时间戳同设备的未关桶缓存，
+                // 防止 writer 落库并递增 data_version 后、下一次 1Hz CurrentBucket 推送
+                // 到达前的 0~1s 窗口内被前端查询双重计数（进而被 useMonotonic 锁死）。
+                {
+                    let mut slot = self.shared.live_bucket.lock();
+                    if let Some(cur) = slot.as_mut()
+                        && cur.ts == bucket.ts
+                    {
+                        match bucket.device {
+                            Device::Kb => cur.kb = Default::default(),
+                            Device::Mouse => cur.mouse = Default::default(),
+                            Device::Pad => {}
+                        }
+                    }
+                }
                 // 去重键：同一连接内 `(ts, device, session_id)`；同分钟内若会话重启/复位
                 // 产生新的 session_id，必须放行给 writer 合并，不能误丢弃。
                 let session_id = bucket_session_id(&bucket);
@@ -1339,5 +1354,39 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].points.len(), 2);
         assert_eq!(got[0].start_ts, chunk.start_ts);
+    }
+
+    /// 收到闭桶消息时必须立即清空 live_bucket 对应设备的同时间戳缓存，避免落库瞬间双重计数。
+    #[test]
+    fn bucket_delivery_clears_matching_live_bucket_device() {
+        use handpulse_capture_core::{CurrentBucket, KbPayload, MousePayload, encode};
+
+        let shared = Shared::new(60);
+        let mut kb = KbPayload::default();
+        kb.k.insert(0, 15);
+        let mut mouse = MousePayload::default();
+        mouse.cl[0] = 7;
+        *shared.live_bucket.lock() = Some(CurrentBucket {
+            ts: 1_700_000_040,
+            granularity: 60,
+            kb: kb.clone(),
+            mouse: mouse.clone(),
+        });
+
+        let client = CaptureClient::with_endpoint(shared.clone(), None, unique_endpoint("clear-live"));
+        let kb_bucket = PersistBucket::new(
+            1_700_000_040,
+            60,
+            Device::Kb,
+            15,
+            encode(&kb).unwrap(),
+        );
+        let frame = HelperMessage::Bucket(kb_bucket).encode().unwrap();
+        assert!(client.inner.dispatch(frame));
+
+        let cur = shared.live_bucket.lock().clone().expect("live_bucket 应仍存在");
+        assert_eq!(cur.kb.keys(), 0, "同时间戳键盘未关桶缓存应已清零");
+        assert_eq!(cur.mouse.clicks(), 7, "未闭桶的鼠标设备缓存不应被误清");
+        client.shutdown();
     }
 }

@@ -342,7 +342,9 @@ pub fn summary(db: &Db, range: Range, live: &LiveSnapshot) -> Result<Summary> {
             active_seconds: 0,
         });
     }
-    if range == Range::Last24h {
+    // Today 与 Last24h 共用原始 bucket 表数据源（Today 最多 1440 桶，毫秒级解码），
+    // 从数学上保证 [today 00:00, now] ⊆ [now - 24h, now]，杜绝旧库 agg_day 历史漂移导致 今日 > 24H。
+    if matches!(range, Range::Today | Range::Last24h) {
         let b = bounds(range)?;
         let conn = db.open_read()?;
         let mut keys = 0u64;
@@ -436,7 +438,7 @@ pub fn key_stats(db: &Db, range: Range, live: &LiveSnapshot) -> Result<Vec<KeySt
     let labels = key_labels(&conn)?;
     let mut agg: BTreeMap<u16, (u64, u64, u64, i64, i64)> = BTreeMap::new();
 
-    if range == Range::Last24h {
+    if matches!(range, Range::Today | Range::Last24h) {
         let b = bounds(range)?;
         return custom_key_stats(db, b.start_ts, b.end_ts, live);
     }
@@ -536,7 +538,7 @@ pub fn mouse_stats(db: &Db, range: Range, live: &LiveSnapshot) -> Result<MouseSt
             live.peak_speed,
         ));
     }
-    if range == Range::Last24h {
+    if matches!(range, Range::Today | Range::Last24h) {
         let b = bounds(range)?;
         return custom_mouse_stats(db, b.start_ts, b.end_ts, live);
     }
@@ -2422,6 +2424,75 @@ mod tests {
         assert_eq!(stats.total, 6);
         assert_eq!(stats.buttons[0].count, 4);
         assert_eq!(stats.buttons[1].count, 2);
+        cleanup(&p);
+    }
+
+    #[test]
+    fn today_never_exceeds_last_24h_even_with_agg_day_drift() {
+        let (db, p) = temp_db("today_le_24h");
+        let now = Local::now();
+        let ts = now.timestamp() - now.timestamp().rem_euclid(60);
+        let today = now.date_naive().format("%Y-%m-%d").to_string();
+        let mut conn = db.open_write().unwrap();
+
+        let mut kb = KbPayload::default();
+        kb.k.insert(0, 100);
+        apply_bucket(
+            &mut conn,
+            &PersistBucket::new(ts, 60, Device::Kb, 100, encode(&kb).unwrap()),
+        )
+        .unwrap();
+
+        let mut mouse = MousePayload::default();
+        mouse.cl[0] = 50;
+        apply_bucket(
+            &mut conn,
+            &PersistBucket::new(ts, 60, Device::Mouse, 50, encode(&mouse).unwrap()),
+        )
+        .unwrap();
+
+        // 模拟旧库预聚合表因历史覆盖/重复累加而虚高于 bucket
+        conn.execute(
+            "UPDATE agg_day SET actions=actions+500, keys=keys+300, clicks=clicks+200 WHERE day=?1",
+            [&today],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE key_day SET count=count+300 WHERE day=?1 AND key_id=0",
+            [&today],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE agg_mouse_day SET left=left+200 WHERE day=?1",
+            [&today],
+        )
+        .unwrap();
+        drop(conn);
+
+        let live = LiveSnapshot::default();
+        let s_today = summary(&db, Range::Today, &live).unwrap();
+        let s_24h = summary(&db, Range::Last24h, &live).unwrap();
+        assert_eq!(s_today.actions, 150);
+        assert!(s_today.actions <= s_24h.actions);
+
+        let k_today: u64 = key_stats(&db, Range::Today, &live)
+            .unwrap()
+            .iter()
+            .map(|k| k.count)
+            .sum();
+        let k_24h: u64 = key_stats(&db, Range::Last24h, &live)
+            .unwrap()
+            .iter()
+            .map(|k| k.count)
+            .sum();
+        assert_eq!(k_today, 100);
+        assert!(k_today <= k_24h);
+
+        let m_today = mouse_stats(&db, Range::Today, &live).unwrap();
+        let m_24h = mouse_stats(&db, Range::Last24h, &live).unwrap();
+        assert_eq!(m_today.clicks.total, 50);
+        assert!(m_today.clicks.total <= m_24h.clicks.total);
+
         cleanup(&p);
     }
 }
