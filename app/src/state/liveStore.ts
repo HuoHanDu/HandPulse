@@ -8,8 +8,8 @@ export interface LiveDeltas {
   wheel: [number, number];
   dx: number;
   dy: number;
-  grid: Array<[number, number]>;
-  moveGrid: Array<[number, number]>;
+  grid: Array<[number, number, number]>;
+  moveGrid: Array<[number, number, number]>;
   pairs: Map<number, number>;
   pairGap: Map<number, number>;
   apps: Map<string, LiveAppUsage>;
@@ -82,8 +82,8 @@ class LiveStore {
   private pendingWheel: [number, number] = [0, 0];
   private pendingDx = 0;
   private pendingDy = 0;
-  private pendingGrid: Array<[number, number]> = [];
-  private pendingMoveGrid: Array<[number, number]> = [];
+  private pendingGrid = new Map<number, number>();
+  private pendingMoveGrid = new Map<number, number>();
   private pendingPairs = new Map<number, number>();
   private pendingPairGap = new Map<number, number>();
   private pendingApps = new Map<string, LiveAppUsage>();
@@ -96,7 +96,6 @@ class LiveStore {
 
   private listeners = new Set<() => void>();
   private timer: number | null = null;
-  private pendingWhenVisible = false;
   /** 累计收到的实时帧数（诊断用）。 */
   private received = 0;
   /** 最近一帧的到达时间（performance.now，诊断用）。 */
@@ -105,9 +104,12 @@ class LiveStore {
   constructor() {
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
-        if (!document.hidden && this.pendingWhenVisible) {
-          this.pendingWhenVisible = false;
-          this.schedule();
+        if (document.hidden) {
+          if (this.timer !== null) {
+            window.clearTimeout(this.timer);
+            this.timer = null;
+          }
+          this.clearPending();
         }
       });
     }
@@ -118,6 +120,8 @@ class LiveStore {
     this.lastSeq = frame.seq;
     this.received += 1;
     this.lastFrameAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    // 窗口隐藏到托盘时直接丢弃实时增量，避免后台无界堆积；恢复可见后由 dataVersion 刷新历史基准。
+    if (typeof document !== 'undefined' && document.hidden) return;
     for (const [keyId, delta] of frame.keys) {
       this.pendingKeys.set(keyId, (this.pendingKeys.get(keyId) || 0) + delta);
     }
@@ -126,8 +130,18 @@ class LiveStore {
     this.pendingWheel[1] += frame.wheel[1] || 0;
     this.pendingDx += frame.dx || 0;
     this.pendingDy += frame.dy || 0;
-    if (frame.grid.length) this.pendingGrid.push(...frame.grid);
-    if (frame.moveGrid?.length) this.pendingMoveGrid.push(...frame.moveGrid);
+    for (const [x, y] of frame.grid) {
+      if (x >= 0 && x < 32 && y >= 0 && y < 18) {
+        const idx = y * 32 + x;
+        this.pendingGrid.set(idx, (this.pendingGrid.get(idx) || 0) + 1);
+      }
+    }
+    for (const [x, y] of frame.moveGrid || []) {
+      if (x >= 0 && x < 32 && y >= 0 && y < 18) {
+        const idx = y * 32 + x;
+        this.pendingMoveGrid.set(idx, (this.pendingMoveGrid.get(idx) || 0) + 1);
+      }
+    }
     for (const [pair, delta] of frame.pairs || []) {
       this.pendingPairs.set(pair, (this.pendingPairs.get(pair) || 0) + delta);
     }
@@ -177,7 +191,6 @@ class LiveStore {
       this.timer = null;
     }
     this.lastSeq = seqBase;
-    this.pendingWhenVisible = false;
     this.clearPending();
     this.published = { seq: seqBase, ts: 0, keys: new Map(), clicks: emptyClicks(), wheel: [0, 0], dx: 0, dy: 0, grid: [], moveGrid: [], pairs: new Map(), pairGap: new Map(), apps: new Map(), currentApp: null };
   }
@@ -188,8 +201,8 @@ class LiveStore {
     this.pendingWheel = [0, 0];
     this.pendingDx = 0;
     this.pendingDy = 0;
-    this.pendingGrid = [];
-    this.pendingMoveGrid = [];
+    this.pendingGrid.clear();
+    this.pendingMoveGrid.clear();
     this.pendingPairs.clear();
     this.pendingPairGap.clear();
     this.pendingApps.clear();
@@ -198,7 +211,10 @@ class LiveStore {
 
   private schedule(): void {
     if (typeof window === 'undefined') return;
-    if (document.hidden) { this.pendingWhenVisible = true; return; }
+    if (typeof document !== 'undefined' && document.hidden) {
+      this.clearPending();
+      return;
+    }
     if (this.timer !== null) return;
     // 33ms 合批（约 30fps）：快速输入时采集侧是 20ms 一帧，React 不需要按 50fps 重渲染。
     this.timer = window.setTimeout(() => {
@@ -208,7 +224,10 @@ class LiveStore {
   }
 
   private flush(): void {
-    if (document.hidden) { this.pendingWhenVisible = true; return; }
+    if (typeof document !== 'undefined' && document.hidden) {
+      this.clearPending();
+      return;
+    }
     const keys = this.pendingKeys;
     this.pendingKeys = new Map();
     const clicks = this.pendingClicks;
@@ -218,10 +237,16 @@ class LiveStore {
     const dx = this.pendingDx, dy = this.pendingDy;
     this.pendingDx = 0;
     this.pendingDy = 0;
-    const grid = this.pendingGrid;
-    this.pendingGrid = [];
-    const moveGrid = this.pendingMoveGrid;
-    this.pendingMoveGrid = [];
+    const grid: Array<[number, number, number]> = [];
+    this.pendingGrid.forEach((count, idx) => {
+      grid.push([idx % 32, Math.floor(idx / 32), count]);
+    });
+    this.pendingGrid.clear();
+    const moveGrid: Array<[number, number, number]> = [];
+    this.pendingMoveGrid.forEach((count, idx) => {
+      moveGrid.push([idx % 32, Math.floor(idx / 32), count]);
+    });
+    this.pendingMoveGrid.clear();
     const pairs = this.pendingPairs;
     this.pendingPairs = new Map();
     const pairGap = this.pendingPairGap;

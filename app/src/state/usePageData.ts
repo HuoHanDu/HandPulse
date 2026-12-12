@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useApp } from '../app/store';
+import { liveStore, rememberDataSeq } from './liveStore';
 
 export interface PageDataResult<T> {
   data: T | null;
@@ -15,7 +16,7 @@ const cache = new Map<string, unknown>();
 
 export function usePageData<T>(key: string | null, loader: () => Promise<T>): PageDataResult<T> {
   const { state } = useApp();
-  const versionedKey = key ? `${key}@${state.dataVersion}` : null;
+  const versionedKey = key ? `${key}@${state.dataVersion}:${state.sessionVersion}` : null;
   const [result, setResult] = useState<PageDataResult<T>>(() => ({
     data: versionedKey ? ((cache.get(versionedKey) as T | undefined) ?? null) : null,
     error: null
@@ -29,8 +30,12 @@ export function usePageData<T>(key: string | null, loader: () => Promise<T>): Pa
       return;
     }
     let alive = true;
+    const startSeq = liveStore.getSeq();
     loader()
       .then((value) => {
+        if (value && typeof value === 'object') {
+          rememberDataSeq(value as object, startSeq);
+        }
         cache.set(versionedKey, value);
         if (alive) setResult({ data: value, error: null });
       })

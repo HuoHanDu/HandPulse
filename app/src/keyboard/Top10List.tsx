@@ -1,4 +1,5 @@
-import { LEVELS, displayKey } from '../mock/mock';
+import { LEVELS } from '../mock/mock';
+import { displayKey } from './layout';
 import type { KeyStat } from '../ipc/types';
 
 interface Props {

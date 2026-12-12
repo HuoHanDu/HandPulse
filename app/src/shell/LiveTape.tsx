@@ -25,7 +25,6 @@ export function LiveTape() {
   const pausedRef = useRef(state.paused);
   pausedRef.current = state.paused;
   const pendingRef = useRef(0);
-  const lastShiftRef = useRef(Date.now());
 
   const draw = () => {
     const cv = canvasRef.current;
@@ -83,10 +82,10 @@ export function LiveTape() {
       d.clicks.forEach(v => { intensity += v; });
       intensity += Math.abs(d.wheel[0]) + Math.abs(d.wheel[1]);
       pendingRef.current += intensity;
-      // 真实帧可能 20ms 一批（G1），时间轴仍按 100ms 一格推进，保持 −60 秒窗口
-      const now = Date.now();
-      if (now - lastShiftRef.current < 100) return;
-      lastShiftRef.current = now;
+    });
+    // 固定按 100ms 一格推进（10Hz × 600 格 = 60 秒），无输入时时间轴也持续滚动不冻结。
+    const timer = window.setInterval(() => {
+      if (pausedRef.current || (typeof document !== 'undefined' && document.hidden)) return;
       const total = pendingRef.current;
       pendingRef.current = 0;
       cellsRef.current.shift();
@@ -94,8 +93,11 @@ export function LiveTape() {
         ? { ev: 0.45 + 0.55 * Math.min(1, total / 3), idle: 0.05 + Math.random() * 0.06 }
         : { ev: 0, idle: 0.05 + Math.random() * 0.06 });
       draw();
-    });
-    return stop;
+    }, 100);
+    return () => {
+      stop();
+      window.clearInterval(timer);
+    };
   }, []);
 
   return (

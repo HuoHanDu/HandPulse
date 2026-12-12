@@ -4,7 +4,7 @@ import { getSummary, isTauri } from '../ipc/client';
 import type { Summary } from '../ipc/types';
 import { useLiveOverlay } from '../state/useLiveOverlay';
 import { useCaptureStatus } from '../state/useCaptureStatus';
-import { useMonotonic } from '../state/useMonotonic';
+import { localDateKey, useMonotonic } from '../state/useMonotonic';
 import { Segmented } from '../ui/Segmented';
 import { ShareCardModal } from '../share/ShareCardModal';
 import type { ShareRange } from '../share/loadShareCard';
@@ -15,13 +15,18 @@ export function Transport() {
     ? state.ranges[state.route]
     : 'today';
   const [summary, setSummary] = useState<Summary | null>(null);
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(new Date()), 30000);
+    return () => window.clearInterval(timer);
+  }, []);
   useEffect(() => {
     let alive = true;
     getSummary(topRange)
       .then(v => { if (alive) setSummary(v); })
       .catch(() => {});
     return () => { alive = false; };
-  }, [topRange, state.dataVersion]);
+  }, [topRange, state.dataVersion, state.sessionVersion]);
   const actionLabel = topRange === 'session' ? '本次动作' : topRange === '24h' ? '24H 动作' : topRange === 'week' ? '7 天动作' : topRange === 'month' ? '30 天动作' : '今日动作';
   const overlay = useLiveOverlay(summary);
   const {
@@ -73,6 +78,10 @@ export function Transport() {
         ? (captureFault ? '采集异常，点击尝试修复' : '采集组件未连接，点击启动')
         : '暂停记录';
   const onStatusClick = () => {
+    if (state.paused) {
+      dispatch({ type: 'togglePause' });
+      return;
+    }
     if (isTauri && (!helperConnected || disconnected)) {
       void ensure()
         .then(() => dispatch({ type: 'toast', message: '已请求启动采集组件；如弹出 UAC 请点“是”。' }))
@@ -81,16 +90,18 @@ export function Transport() {
     }
     dispatch({ type: 'togglePause' });
   };
-  const monotonicKey = `${topRange}|${state.empty}`;
+  const dateKey = localDateKey(now);
+  const monotonicKey = `${topRange}|${state.empty}|${dateKey}|${state.sessionVersion}`;
+  const skipMonotonic = topRange === '24h';
   const totalActions = useMonotonic(
     (summary?.actions ?? 0) + overlay.keysTotal + overlay.clicksTotal,
     monotonicKey,
+    skipMonotonic
   );
-  const totalKeys = useMonotonic((summary?.keys ?? 0) + overlay.keysTotal, monotonicKey);
-  const totalClicks = useMonotonic((summary?.clicks ?? 0) + overlay.clicksTotal, monotonicKey);
+  const totalKeys = useMonotonic((summary?.keys ?? 0) + overlay.keysTotal, monotonicKey, skipMonotonic);
+  const totalClicks = useMonotonic((summary?.clicks ?? 0) + overlay.clicksTotal, monotonicKey, skipMonotonic);
   const [shareOpen, setShareOpen] = useState(false);
   const number = (v: number | undefined) => (state.empty ? '0' : (v ?? 0).toLocaleString('en-US'));
-  const now = new Date();
   const week = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][now.getDay()];
   const dateText = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${week}`;
   const timeText = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;

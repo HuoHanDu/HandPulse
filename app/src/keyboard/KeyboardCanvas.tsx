@@ -20,6 +20,10 @@ interface Props {
   empty: boolean;
   reduce: boolean;
   minU?: number;
+  maxU?: number;
+  interactive?: boolean;
+  onSelect?: (label: string | null) => void;
+  onHover?: (label: string | null) => void;
 }
 
 function levelOf(count: number, max: number): number {
@@ -93,15 +97,16 @@ export const KeyboardCanvas = forwardRef<KeyboardHandle, Props>(function Keyboar
     box.style.setProperty('--u', u + 'px');
     box.style.width = (wide * u) + 'px';
     box.style.height = (6 * u) + 'px';
-    document.documentElement.style.setProperty('--keylabel', (u >= 34 ? 12 : 11) + 'px');
+    box.style.setProperty('--keylabel', (u >= 34 ? 12 : u >= 24 ? 11 : 9) + 'px');
+    const gap = u >= 26 ? 4 : 2;
     for (const k of KEYS) {
       if (layout === 87 && k.x >= 20) continue;
       const el = elsRef.current.get(k.label);
       if (!el) continue;
       el.style.left = (k.x * u) + 'px';
       el.style.top = (k.y * u) + 'px';
-      el.style.width = (k.w * u - 4) + 'px';
-      el.style.height = (k.h * u - 4) + 'px';
+      el.style.width = Math.max(8, k.w * u - gap) + 'px';
+      el.style.height = Math.max(8, k.h * u - gap) + 'px';
     }
   }, [layout, u]);
 
@@ -133,8 +138,12 @@ export const KeyboardCanvas = forwardRef<KeyboardHandle, Props>(function Keyboar
     const stage = stageRef.current;
     if (!stage) return;
     const measure = () => {
-      const avail = stage.clientWidth - 20;
-      const next = Math.max(propsRef.current.minU ?? 29, Math.min(41, Math.floor(avail / 24)));
+      const avail = stage.clientWidth - 16;
+      if (avail <= 0) return;
+      const cols = propsRef.current.layout === 104 ? 24 : 20;
+      const minU = propsRef.current.minU ?? 24;
+      const maxU = propsRef.current.maxU ?? 41;
+      const next = Math.max(minU, Math.min(maxU, Math.floor(avail / cols)));
       setU(prev => (prev === next ? prev : next));
     };
     measure();
@@ -163,29 +172,45 @@ export const KeyboardCanvas = forwardRef<KeyboardHandle, Props>(function Keyboar
     return stop;
   }, []);
 
+  const interactive = props.interactive !== false;
+
   return (
-    <div className="kbstage" id="kbstage" ref={stageRef}>
+    <div className={`kbstage${interactive ? '' : ' is-passive'}`} ref={stageRef}>
       <div
         className="kbc"
-        id="kbc"
         ref={boxRef}
         onClick={(e) => {
+          if (!interactive) return;
           const t = e.target as HTMLElement;
           const key = t.closest('.key') as HTMLElement | null;
-          dispatch({ type: 'select', label: key ? key.dataset.k ?? null : null });
+          const label = key ? key.dataset.k ?? null : null;
+          if (props.onSelect) {
+            props.onSelect(label);
+          } else {
+            dispatch({ type: 'select', label: label && state.sel === label ? null : label });
+          }
         }}
         onMouseOver={(e) => {
+          if (!interactive) return;
           const t = e.target as HTMLElement;
           const key = t.closest('.key') as HTMLElement | null;
           if (key) {
             const label = key.dataset.k ?? null;
-            if (label && state.hover !== label) dispatch({ type: 'hover', label });
+            if (props.onHover) {
+              props.onHover(label);
+            } else if (label && state.hover !== label) {
+              dispatch({ type: 'hover', label });
+            }
           }
         }}
         onMouseOut={(e) => {
+          if (!interactive) return;
           const t = e.target as HTMLElement;
           const key = t.closest('.key') as HTMLElement | null;
-          if (key) dispatch({ type: 'hover', label: null });
+          if (key) {
+            if (props.onHover) props.onHover(null);
+            else dispatch({ type: 'hover', label: null });
+          }
         }}
       />
     </div>

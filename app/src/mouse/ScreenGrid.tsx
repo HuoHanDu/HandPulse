@@ -11,6 +11,7 @@ interface Props {
   cell: Cell | null;
   onHover(cell: Cell): void;
   onSelect(cell: Cell): void;
+  onLeave?: () => void;
 }
 
 function levelByMax(count: number, max: number): number {
@@ -23,7 +24,7 @@ function levelByMax(count: number, max: number): number {
   return 1;
 }
 
-export function ScreenGrid({ cells, factor, layer, empty, cell, onHover, onSelect }: Props) {
+export function ScreenGrid({ cells, factor, layer, empty, cell, onHover, onSelect, onLeave }: Props) {
   const map = new Map<number, number>();
   cells.forEach(g => map.set(g.y * 32 + g.x, g.v));
   const max = cells.reduce((m, g) => (g.v > m ? g.v : m), 0);
@@ -52,5 +53,13 @@ export function ScreenGrid({ cells, factor, layer, empty, cell, onHover, onSelec
       );
     }
   }
-  return <div className="screen" id="screenGrid" data-layer={layer}>{nodes}</div>;
+  return (
+    <div
+      className="screen sgrid"
+      data-layer={layer}
+      onMouseLeave={onLeave}
+    >
+      {nodes}
+    </div>
+  );
 }

@@ -26,7 +26,7 @@ export interface StartLiveOptions {
 export async function startLive(options: StartLiveOptions = {}): Promise<() => void> {
   liveStore.restart();
   if (isTauri) return startTauriLive(options);
-  return startMockLive();
+  return startMockLive(options.isPaused);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -111,7 +111,7 @@ async function startTauriLive(options: StartLiveOptions): Promise<() => void> {
 }
 
 /** 浏览器 mock：每 100ms 产一帧，走与真实 Channel 相同的 liveStore 链路。 */
-function startMockLive(): () => void {
+function startMockLive(isPaused?: () => boolean): () => void {
   const keyList = HP.keyList.slice(0, 40) as Array<{ label: string; count: number }>;
   const keyIndex = new Map<string, number>();
   (HP.keyboard.keys as Array<{ label: string }>).forEach((k, i) => keyIndex.set(k.label, i));
@@ -129,6 +129,7 @@ function startMockLive(): () => void {
 
   let seq = 0;
   const timer = window.setInterval(() => {
+    if (isPaused?.()) return;
     const keys: Array<[number, number]> = [];
     if (Math.random() < 0.4) {
       const k = pickKey();

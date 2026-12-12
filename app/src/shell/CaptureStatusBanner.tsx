@@ -90,7 +90,7 @@ export function CaptureStatusBanner() {
           className="capture-banner-secondary"
           onClick={() => { window.location.hash = '#/settings'; }}
         >
-          开机自启设置
+          前往采集设置
         </button>
       </div>
     </div>

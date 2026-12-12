@@ -281,11 +281,13 @@ function detailRows(range: RangeKey): DetailRowView[] {
   return rows;
 }
 
-export function getDetail(range: RangeKey, page: number, pageSize = 50): Promise<DetailRowView[]> {
-  return call('get_detail', { range, page }, () => {
-    const all = detailRows(range);
-    return all.slice(page * pageSize, page * pageSize + pageSize);
-  });
+export async function getDetail(range: RangeKey, page: number, pageSize = 50): Promise<DetailRowView[]> {
+  if (isTauri) {
+    const p = await invoke<DetailPage>('get_detail', { range, page });
+    return p.rows;
+  }
+  const all = detailRows(range);
+  return all.slice(page * pageSize, page * pageSize + pageSize);
 }
 
 /* ---------------- 页面 loaders ---------------- */
@@ -421,7 +423,10 @@ async function realLineSeries(range: RangeKey): Promise<LineSeries> {
     };
     return {
       values: vals, unit: '次/5分', xMode: 'index', xMax: vals.length,
-      xTicks: [0, 3, 6, 9, 12, 15, 18, 21, 24].map(h => ({ label: String(h).padStart(2, '0'), pos: h / 24 })),
+      xTicks: [0, 3, 6, 9, 12, 15, 18, 21, 24].map(h => {
+        const d = new Date(start + h * 3600000);
+        return { label: `${pad2(d.getHours())}:${pad2(d.getMinutes())}`, pos: h / 24 };
+      }),
       peak: pk,
       peakText: `峰值 ${nf(pk.val)} 次/5分，${labelAt(pk.idx)}`,
       tip: (i) => `${labelAt(i)}，${nf(vals[i])} 次/5分`,
@@ -430,16 +435,19 @@ async function realLineSeries(range: RangeKey): Promise<LineSeries> {
     };
   }
   if (range === 'week') {
-    const start = startOfLocalDay(new Date(now.getTime() - 6 * 86400000));
+    const weekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+    const dayIndexByIso = new Map<string, number>();
     const dayLabels = Array.from({ length: 7 }, (_, i) => {
-      const d = new Date(start);
-      d.setDate(d.getDate() + i);
+      const d = new Date(weekStart.getFullYear(), weekStart.getMonth(), weekStart.getDate() + i);
+      dayIndexByIso.set(localIsoDate(d), i);
       return WEEK_LABELS[(d.getDay() + 6) % 7];
     });
     const vals = new Array(7 * 24).fill(0);
     raw.forEach(b => {
       const d = new Date(b.ts);
-      const idx = Math.floor((startOfLocalDay(d) - start) / 86400000) * 24 + d.getHours();
+      const dayIdx = dayIndexByIso.get(localIsoDate(d));
+      if (dayIdx === undefined) return;
+      const idx = dayIdx * 24 + d.getHours();
       if (idx >= 0 && idx < vals.length) vals[idx] += b.actions;
     });
     const pk = maxOf(vals);
@@ -455,18 +463,19 @@ async function realLineSeries(range: RangeKey): Promise<LineSeries> {
     };
   }
   if (range === 'month') {
-    const start = startOfLocalDay(new Date(now.getTime() - 29 * 86400000));
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29);
     const vals = new Array(30).fill(0);
     const labels = new Array(30).fill('');
-    raw.forEach(b => {
-      const d = new Date(b.ts);
-      const idx = Math.round((startOfLocalDay(d) - start) / 86400000);
-      if (idx >= 0 && idx < 30) vals[idx] += b.actions;
-    });
+    const dayIndexByIso = new Map<string, number>();
     for (let i = 0; i < 30; i++) {
-      const d = new Date(start + i * 86400000);
+      const d = new Date(monthStart.getFullYear(), monthStart.getMonth(), monthStart.getDate() + i);
+      dayIndexByIso.set(localIsoDate(d), i);
       labels[i] = (d.getMonth() + 1) + '/' + d.getDate();
     }
+    raw.forEach(b => {
+      const idx = dayIndexByIso.get(localIsoDate(new Date(b.ts)));
+      if (idx !== undefined) vals[idx] += b.actions;
+    });
     const pk = maxOf(vals);
     return {
       values: vals, unit: '次/天', xMode: 'index', xMax: vals.length,
@@ -588,18 +597,21 @@ export async function getHeatmapChart(range: RangeKey, type: HeatType): Promise<
   const raw = await getHeatmap(range, rawType);
   if (type === 'cal') {
     const today = new Date();
-    const start = new Date(startOfLocalDay(today) - 370 * 86400000);
+    const start = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 370);
+    const startWd = mondayIndex(start);
     const cells = raw.cells.map(c => {
-      const d = new Date(start.getTime() + ((c.x * 7 + c.y - mondayIndex(start)) * 86400000));
+      const offset = c.x * 7 + c.y - startWd;
+      const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + offset);
       return { ...c, iso: localIsoDate(d) };
     });
     const months: Array<{ label: string; col: number }> = [];
-    const seen = new Set<number>();
+    const seen = new Set<string>();
     for (let i = 0; i < 371; i++) {
-      const d = new Date(start.getTime() + i * 86400000);
-      const col = Math.floor((i + mondayIndex(start)) / 7);
-      if (d.getDate() === 1 && !seen.has(d.getMonth())) {
-        seen.add(d.getMonth());
+      const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
+      const col = Math.floor((i + startWd) / 7);
+      const monthKey = `${d.getFullYear()}-${d.getMonth()}`;
+      if (d.getDate() === 1 && !seen.has(monthKey)) {
+        seen.add(monthKey);
         months.push({ label: MONTH_SHORT[d.getMonth()], col });
       }
     }
@@ -674,16 +686,16 @@ function mockHeatmapChart(range: RangeKey, type: HeatType): Promise<HeatmapChart
 }
 
 export async function loadStats(range: RangeKey): Promise<StatsData> {
-  const [summary, line, top20, hours, gaps, week, cal, month] = await Promise.all([
+  const [summary, line, top20, hours, gaps, week, cal] = await Promise.all([
     getSummary(range),
     getLineSeries(range),
     getHistogramChart(range, 'top20'),
     getHistogramChart(range, 'hours'),
     getHistogramChart(range, 'gaps'),
     getHeatmapChart(range, 'week'),
-    getHeatmapChart(range, 'cal'),
-    getHeatmapChart(range, 'month')
+    getHeatmapChart(range, 'cal')
   ]);
+  const month = monthChartFromCalendar(cal);
   return {
     summary, line,
     histograms: { top20, hours, gaps },

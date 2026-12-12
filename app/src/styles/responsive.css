@@ -1,31 +1,30 @@
-@media (max-width:1279px){
-  :root{--insp:272px}
-  .tp-date{display:none}
-  .tp-readout{padding:0 8px}
-  .mouse-top{grid-template-columns:minmax(0,1fr) 240px}
-  .stat-mid{grid-template-columns:1fr 1fr}
-  .settings-wrap{gap:24px}
+@media (max-width:1120px){
+  .view{padding:16px 18px 24px}
+  .hp-kpi-strip{gap:10px}
+  .mouse-top{grid-template-columns:minmax(0,1fr) 260px;gap:20px}
 }
-@media (max-width:1239px){
-  .app{grid-template-columns:56px minmax(0,1fr)}
-  .insp{display:none}
-  .mouse-top{grid-template-columns:minmax(0,1fr) 264px}
+
+@media (max-width:960px){
+  .hp-kpi-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .stat-mid{grid-template-columns:1fr}
+  .pattern-body{grid-template-columns:1fr;gap:12px}
+  .capture-banner{padding:10px 14px;align-items:flex-start;flex-wrap:wrap}
+  .capture-banner-copy span{white-space:normal}
+  .capture-banner-actions{margin-left:36px}
+  .capture-mode-dialog{padding:14px}
+  .capture-mode-panel{padding:20px 18px 16px;border-radius:16px}
 }
+
+/* 实时热力双卡行仅在极窄窗口（< 860px）折行，常规 1100px+ 始终保持一行左右并排 */
+@media (max-width:860px){
+  .ov-live-row{grid-template-columns:1fr}
+  .topbar-share span{display:none}
+}
+
 @media (prefers-reduced-motion: reduce){
-  *,*::before,*::after{animation-duration:.001ms !important;animation-iteration-count:1 !important;transition-duration:.001ms !important}
-}
-@media (max-width:1279px){
-  :root{--insp:272px}
-  .g-head h1{font-size:40px}
-  .tp-readout:nth-of-type(3){display:none}
-  .mouse-top{grid-template-columns:minmax(0,1fr) 280px;gap:28px}
-}
-@media (max-width:1239px){
-  .app{grid-template-columns:64px minmax(0,1fr)}
-  .view{padding:24px 32px 30px}
-}
-@media (max-height:760px){
-  .g-head h1{font-size:38px}
-  .kbstage{height:230px}
-  .tape{display:none}
+  *,*::before,*::after{
+    animation-duration:.001ms !important;
+    animation-iteration-count:1 !important;
+    transition-duration:.001ms !important;
+  }
 }

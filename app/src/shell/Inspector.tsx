@@ -6,8 +6,9 @@ import { displayKey, keyPos } from '../keyboard/layout';
 import { getDetailPage, getSettings, getSummary, isTauri, loadKeyboard, loadMouse, loadStats } from '../ipc/client';
 import { clearPageDataCache, usePageData } from '../state/usePageData';
 import { useLiveOverlay } from '../state/useLiveOverlay';
+import { useCaptureStatus } from '../state/useCaptureStatus';
 import { liveStore } from '../state/liveStore';
-import type { CaptureStats, KeyStat } from '../ipc/types';
+import type { KeyStat } from '../ipc/types';
 
 function nf(n: number) { return n.toLocaleString('en-US'); }
 function pf(v: number) { return (v * 100).toFixed(1) + '%'; }
@@ -59,7 +60,7 @@ export function Inspector() {
       .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
   }, [kb, kbOverlay]);
 
-  const [capture, setCapture] = useState<CaptureStats | null>(null);
+  const { capture, modeStatus } = useCaptureStatus();
   const [liveFps, setLiveFps] = useState<number | null>(null);
 
   // 每秒统计实时帧数：用于区分“UI 卡住”与“主程序不再发帧”。
@@ -74,30 +75,17 @@ export function Inspector() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Tauri 下每秒拉一次采集层状态；浏览器 mock 不请求
-  useEffect(() => {
-    if (!isTauri) return;
-    let alive = true;
-    const poll = () => {
-      invoke<CaptureStats>('get_capture_stats')
-        .then((stats) => { if (alive) setCapture(stats); })
-        .catch(() => {});
-    };
-    poll();
-    const timer = window.setInterval(poll, 1000);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, []);
-
   const resetSession = () => {
     invoke('reset_session')
       .then(() => {
         clearPageDataCache();
+        liveStore.reset();
+        dispatch({ type: 'bumpSession' });
         dispatch({ type: 'toast', message: '本次会话已重置。' });
       })
-      .catch(() => {});
+      .catch((err) => {
+        dispatch({ type: 'toast', message: '重置会话失败：' + String(err) });
+      });
   };
 
   const showKey = state.route === 'keyboard' && state.sel && !state.empty && !state.viewReset;
@@ -144,7 +132,7 @@ export function Inspector() {
         const lv = levelOf(cnt, maxCount);
         const L = LEVELS[lv];
         const pos = keyPos(label);
-        const times = stat ? [clk(stat.firstTs), clk(stat.lastTs)] : ['00:00', '00:00'];
+        const times = stat && cnt > 0 ? [clk(stat.firstTs), clk(stat.lastTs)] : ['—', '—'];
         const rank = (mergedKeyStats.findIndex(s => s.label === label) ?? -1) + 1;
         const name = displayKey(label);
         const rangeKey = state.ranges.keyboard;
@@ -166,8 +154,8 @@ export function Inspector() {
             <div className="rows">
               <Kv label="次数" value={nf(cnt)} />
               <Kv label="占比" value={pf(ratio)} />
-              <Kv label="平均按住" value={nf(stat?.holdAvgMs ?? 0) + ' ms'} hint={label === 'A' ? undefined : '全局'} />
-              <Kv label="最长按住" value={nf(stat?.holdMaxMs ?? 0) + ' ms'} hint={label === 'A' ? undefined : 'A 键'} />
+              <Kv label="平均按住" value={nf(stat?.holdAvgMs ?? 0) + ' ms'} />
+              <Kv label="最长按住" value={nf(stat?.holdMaxMs ?? 0) + ' ms'} />
               <Kv label="首次出现" value={times[0]} />
               <Kv label="最近出现" value={times[1]} />
               <Kv label="物理位置" value={'第 ' + pos.row + ' 行 / 第 ' + pos.col + ' 列'} />
@@ -197,13 +185,13 @@ export function Inspector() {
         <div className="insp-sec">
           <div className="sec-head">点击构成</div>
           <div className="stackbar">
-            {parts.map(p => <i key={p[0]} style={{ width: (p[1] / c.total * 100).toFixed(2) + '%', background: p[2] }} />)}
+            {parts.map(p => <i key={p[0]} style={{ width: (c.total > 0 ? (p[1] / c.total * 100) : 0).toFixed(2) + '%', background: p[2] }} />)}
           </div>
           <div className="rows">
             {parts.map(p => (
               <div className="row" key={p[0]}>
                 <span><span className="swatch-line" style={{ background: p[2] }} />{p[0]}</span>
-                <b className="mono">{nf(Math.round(p[1] * f))}<em>{pf(p[1] / c.total)}</em></b>
+                <b className="mono">{nf(Math.round(p[1] * f))}<em>{pf(c.total > 0 ? p[1] / c.total : 0)}</em></b>
               </div>
             ))}
           </div>
@@ -220,7 +208,7 @@ export function Inspector() {
         </div>
         <p className="insp-p">
           {state.empty
-            ? '示例数据已清空。'
+            ? (isTauri ? '当前范围无记录。' : '示例数据已清空。')
             : state.layer === 'clicks'
               ? '范围换算：本次取启动/重置以来，7 天按点击总量等比折算。'
               : '移动图层：每 50ms 采样一次光标位置，反映移动落点分布。'}
@@ -277,7 +265,7 @@ export function Inspector() {
             <Kv label="HandPulse Core" value={(capture?.paused ?? state.paused) ? '已暂停' : '运行中'} />
             <Kv label="采样间隔" value="100 ms" />
             <Kv label="写入粒度" value={(settings?.bucketSeconds ?? state.granularity) + ' 秒'} />
-            <Kv label="开机自启" value="M4" />
+            <Kv label="开机自启" value={isTauri ? (modeStatus ? (modeStatus.autostartEnabled ? '已开启' : '未开启') : '—') : '—'} />
           </div>
         </div>
         <div className="insp-sec">

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 import { invoke } from '@tauri-apps/api/core';
 import { relaunch } from '@tauri-apps/plugin-process';
@@ -6,6 +6,27 @@ import { isTauri } from '../ipc/client';
 import { useApp } from '../app/store';
 
 const CHECK_EVENT = 'handpulse:check-update';
+const AUTO_CHECK_KEY = 'hp.update.autoCheck';
+
+export function readAutoUpdateCheck(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const raw = window.localStorage.getItem(AUTO_CHECK_KEY);
+    if (raw === null) return true;
+    return raw !== '0' && raw !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function writeAutoUpdateCheck(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(AUTO_CHECK_KEY, enabled ? '1' : '0');
+  } catch {
+    // 忽略存储配额/隐私模式异常
+  }
+}
 
 export function requestUpdateCheck() {
   window.dispatchEvent(new Event(CHECK_EVENT));
@@ -22,19 +43,19 @@ export function UpdateCenter() {
   const updateRef = useRef<Update | null>(null);
   const checking = useRef(false);
 
-  const toast = (message: string) => dispatch({ type: 'toast', message });
+  const toast = useCallback((message: string) => dispatch({ type: 'toast', message }), [dispatch]);
 
-  const closeUpdate = async (silent = false) => {
+  const closeUpdate = useCallback(async () => {
     const current = updateRef.current;
     updateRef.current = null;
     setUpdate(null);
     setPhase('idle');
     setPercent(null);
+    setError('');
     if (current) await current.close().catch(() => {});
-    if (!silent) { /* 关闭时不需要额外提示 */ }
-  };
+  }, []);
 
-  const checkNow = async (manual: boolean) => {
+  const checkNow = useCallback(async (manual: boolean) => {
     if (!isTauri) {
       if (manual) toast('浏览器预览模式不检查更新。');
       return;
@@ -45,7 +66,11 @@ export function UpdateCenter() {
     try {
       const found = await check();
       if (found) {
+        const prev = updateRef.current;
         updateRef.current = found;
+        if (prev && prev !== found) {
+          void prev.close().catch(() => {});
+        }
         setUpdate(found);
         setPhase('available');
       } else {
@@ -58,19 +83,32 @@ export function UpdateCenter() {
     } finally {
       checking.current = false;
     }
-  };
+  }, [toast]);
+
+  const checkNowRef = useRef(checkNow);
+  checkNowRef.current = checkNow;
 
   useEffect(() => {
-    if (!isTauri) return;
-    const timer = window.setTimeout(() => { void checkNow(false); }, 4500);
+    if (!isTauri || !readAutoUpdateCheck()) return;
+    const timer = window.setTimeout(() => { void checkNowRef.current(false); }, 4500);
     return () => window.clearTimeout(timer);
   }, []);
 
   useEffect(() => {
-    const onCheck = () => { void checkNow(true); };
+    const onCheck = () => { void checkNowRef.current(true); };
     window.addEventListener(CHECK_EVENT, onCheck);
-    return () => window.removeEventListener(CHECK_EVENT, onCheck);
-  });
+    return () => {
+      window.removeEventListener(CHECK_EVENT, onCheck);
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      const current = updateRef.current;
+      updateRef.current = null;
+      if (current) void current.close().catch(() => {});
+    };
+  }, []);
 
   const download = async () => {
     const current = updateRef.current;
@@ -78,18 +116,10 @@ export function UpdateCenter() {
     setPhase('downloading');
     setPercent(0);
     try {
-      // 安装器要替换 handpulse-capture-helper.exe，先让采集组件优雅退出；
-      // 更新失败时 CaptureClient 会自动重连并重新拉起采集组件。
-      if (isTauri) {
-        try {
-          await invoke('prepare_update');
-        } catch {
-          // 采集组件本来就没运行：忽略
-        }
-      }
       let total = 0;
       let received = 0;
-      await current.downloadAndInstall((event) => {
+      // 先完成下载，再通知采集组件退出并执行安装，避免下载失败导致采集提前中断。
+      await current.download((event) => {
         if (event.event === 'Started') {
           total = event.data.contentLength ?? 0;
           setPercent(total > 0 ? 0 : null);
@@ -100,6 +130,22 @@ export function UpdateCenter() {
           setPhase('installing');
         }
       });
+      setPhase('installing');
+      if (isTauri) {
+        try {
+          await invoke('prepare_update');
+        } catch {
+          // 采集组件本来就没运行：忽略
+        }
+      }
+      try {
+        await current.install();
+      } catch (installErr) {
+        if (isTauri) {
+          void invoke('ensure_capture').catch(() => {});
+        }
+        throw installErr;
+      }
       setPhase('ready');
       setPercent(100);
     } catch (err) {
@@ -129,7 +175,7 @@ export function UpdateCenter() {
           {phase === 'available' && <button type="button" aria-label="关闭" onClick={() => void closeUpdate()}>×</button>}
         </div>
         <div className="modal-body">
-          {phase === 'checking' && <p className="modal-p">正在从 GitHub Releases 检查新版本…</p>}
+          {phase === 'checking' && <p className="modal-p">正在检查新版本（huohandu.cn 镜像 / GitHub Releases）…</p>}
 
           {phase === 'available' && update && (
             <>
@@ -166,7 +212,7 @@ export function UpdateCenter() {
             <>
               <p className="modal-p">更新失败：{error}</p>
               <div className="modal-actions">
-                <button className="btn" type="button" onClick={() => setPhase('idle')}>关闭</button>
+                <button className="btn" type="button" onClick={() => void closeUpdate()}>关闭</button>
               </div>
             </>
           )}

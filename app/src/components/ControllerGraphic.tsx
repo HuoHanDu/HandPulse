@@ -94,8 +94,6 @@ export function ControllerGraphic({ type, buttons, axes, connected = false }: Pr
         {/* 摇杆中心点跟随轴偏移；原图里的杆帽位置不动，用高亮点表示方向 */}
         {connected && <circle cx={left.x + lx} cy={left.y - ly} r="4.5" className="pad-stick-dot" />}
         {connected && <circle cx={right.x + rx} cy={right.y - ry} r="4.5" className="pad-stick-dot" />}
-        {press(10) && <circle cx={left.x} cy={left.y} r={left.scale + 5} className="pad-hit-ring" />}
-        {press(11) && <circle cx={right.x} cy={right.y} r={right.scale + 5} className="pad-hit-ring" />}
       </svg>
     </div>
   );

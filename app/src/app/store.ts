@@ -1,7 +1,9 @@
 import { createContext, useContext, type Dispatch } from 'react';
 import type { RangeKey } from '../ipc/types';
 
-export type Route = 'keyboard' | 'mouse' | 'trajectory' | 'gamepad' | 'stats' | 'data' | 'apps' | 'settings';
+export type Route = 'stats' | 'keyboard' | 'mouse' | 'trajectory' | 'gamepad' | 'data' | 'apps' | 'settings';
+export type StatsTab = 'overview' | 'detail';
+export type MouseTab = 'heatmap' | 'trajectory';
 export type Disp = 'all' | 'heat' | 'real';
 export type Layout = 104 | 87;
 export type Layer = 'clicks' | 'move';
@@ -17,6 +19,8 @@ export interface Cell {
 
 export interface AppState {
   route: Route;
+  statsTab: StatsTab;
+  mouseTab: MouseTab;
   ranges: Record<Route, RangeKey>;
   disp: Disp;
   layout: Layout;
@@ -35,12 +39,15 @@ export interface AppState {
   retention: 7 | 30 | 90;
   autoStart: boolean;
   dataVersion: number;
+  sessionVersion: number;
   modal: ModalKind;
   toast: string | null;
 }
 
 export type Action =
   | { type: 'setRoute'; route: Route }
+  | { type: 'setStatsTab'; tab: StatsTab }
+  | { type: 'setMouseTab'; tab: MouseTab }
   | { type: 'setRange'; route: Route; range: RangeKey }
   | { type: 'setDisp'; disp: Disp }
   | { type: 'setLayout'; layout: Layout }
@@ -59,16 +66,19 @@ export type Action =
   | { type: 'setRetention'; value: 7 | 30 | 90 }
   | { type: 'setAutoStart'; value: boolean }
   | { type: 'setDataVersion'; value: number }
+  | { type: 'bumpSession' }
   | { type: 'modal'; modal: ModalKind }
   | { type: 'toast'; message: string }
   | { type: 'hideToast' };
 
 export const initialState: AppState = {
-  route: 'keyboard',
+  route: 'stats',
+  statsTab: 'overview',
+  mouseTab: 'heatmap',
   ranges: { keyboard: 'today', mouse: 'today', trajectory: 'today', gamepad: 'today', stats: 'today', data: 'today', apps: 'today', settings: 'today' },
   disp: 'all',
   layout: 104,
-  sel: 'A',
+  sel: null,
   hover: null,
   paused: false,
   pausedAt: 0,
@@ -83,14 +93,26 @@ export const initialState: AppState = {
   retention: 30,
   autoStart: true,
   dataVersion: 1,
+  sessionVersion: 0,
   modal: null,
   toast: null
 };
 
 export function reducer(state: AppState, action: Action): AppState {
   switch (action.type) {
-    case 'setRoute':
+    case 'setRoute': {
+      if (action.route === 'data') {
+        return { ...state, route: 'stats', statsTab: 'detail', hover: null, page: 0 };
+      }
+      if (action.route === 'trajectory') {
+        return { ...state, route: 'mouse', mouseTab: 'trajectory', hover: null, page: 0 };
+      }
       return { ...state, route: action.route, hover: null, page: 0 };
+    }
+    case 'setStatsTab':
+      return { ...state, statsTab: action.tab, page: 0 };
+    case 'setMouseTab':
+      return { ...state, mouseTab: action.tab, cell: null };
     case 'setRange':
       return { ...state, ranges: { ...state.ranges, [action.route]: action.range }, page: 0, cell: null };
     case 'setDisp':
@@ -127,6 +149,8 @@ export function reducer(state: AppState, action: Action): AppState {
       return { ...state, autoStart: action.value };
     case 'setDataVersion':
       return { ...state, dataVersion: action.value };
+    case 'bumpSession':
+      return { ...state, sessionVersion: state.sessionVersion + 1 };
     case 'modal':
       return { ...state, modal: action.modal };
     case 'toast':
@@ -147,13 +171,13 @@ export function useApp() {
 }
 
 export const TITLES: Record<Route, string> = {
-  keyboard: '键盘使用',
-  mouse: '鼠标使用',
-  trajectory: '轨迹',
-  gamepad: '手柄使用',
-  stats: '数据',
-  data: '数据浏览',
-  apps: '前台应用',
+  stats: '概览',
+  keyboard: '键盘',
+  mouse: '鼠标',
+  trajectory: '移动轨迹',
+  gamepad: '手柄',
+  data: '历史明细',
+  apps: '应用',
   settings: '设置'
 };
 

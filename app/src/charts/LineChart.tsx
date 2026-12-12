@@ -25,7 +25,7 @@ export function LineChart({ series, onReadout }: Props) {
     const m = { l: 46, r: 16, t: 16, b: 22 };
     const pw = Math.max(20, W - m.l - m.r);
     const ph = Math.max(20, H - m.t - m.b);
-    const maxVal = Math.max(...series.values) || 1;
+    const maxVal = series.values.length ? (Math.max(...series.values) || 1) : 1;
     const step = niceStep(maxVal / 4);
     const ymax = Math.max(step, Math.ceil(maxVal / step) * step);
     const n = series.values.length;
@@ -33,7 +33,9 @@ export function LineChart({ series, onReadout }: Props) {
     const Y = (v: number) => m.t + ph - (v / ymax) * ph;
     const pts = series.values.map((v, i) => [X(i), Y(v)] as [number, number]);
     const line = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
-    const area = line + ' L' + pts[n - 1][0].toFixed(1) + ' ' + (m.t + ph) + ' L' + pts[0][0].toFixed(1) + ' ' + (m.t + ph) + ' Z';
+    const area = pts.length > 0
+      ? line + ' L' + pts[n - 1][0].toFixed(1) + ' ' + (m.t + ph) + ' L' + pts[0][0].toFixed(1) + ' ' + (m.t + ph) + ' Z'
+      : '';
     return { m, pw, ph, ymax, step, n, X, Y, pts, line, area };
   }, [series, W, H]);
 
@@ -61,7 +63,7 @@ export function LineChart({ series, onReadout }: Props) {
         role="img"
         aria-label={series.aria}
         onMouseMove={(e) => {
-          if (!svgRef.current) return;
+          if (!svgRef.current || n === 0) return;
           const rect = svgRef.current.getBoundingClientRect();
           const mx = e.clientX - rect.left;
           let idx = series.xMode === 'time'
@@ -94,9 +96,9 @@ export function LineChart({ series, onReadout }: Props) {
             </g>
           );
         })}
-        <path d={area} fill="rgba(216,224,236,0.10)" />
-        <path d={line} fill="none" stroke="#eef2f7" strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" />
-        {series.xMode === 'time' && (
+        {area && <path d={area} fill="rgba(216,224,236,0.10)" />}
+        {line && <path d={line} fill="none" stroke="#eef2f7" strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" />}
+        {series.xMode === 'time' && n > 0 && (
           <line
             x1={(m.l + (series.values.length - 1) / 1440 * pw).toFixed(1)}
             y1={m.t}

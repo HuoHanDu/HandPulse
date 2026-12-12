@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { isTauri } from '../ipc/client';
-import { SHARE_RANGE_OPTIONS, loadShareCard, type ShareCardData, type ShareRange } from './loadShareCard';
+import { SHARE_RANGE_OPTIONS, formatDuration, loadShareCard, type ShareCardData, type ShareRange } from './loadShareCard';
 import { ShareCard, downloadBlob, shareCardPng } from './ShareCard';
 import '../styles/share.css';
 
@@ -133,12 +133,13 @@ export function ShareCardModal({ open, onClose, defaultRange }: Props) {
 
           <div className="share-facts">
             <div><span>按键</span><b>{data ? data.summary.keys.toLocaleString('en-US') : '—'}</b></div>
-            <div><span>使用时长</span><b>{data ? `${Math.floor(data.summary.activeSeconds / 3600)}h ${Math.round((data.summary.activeSeconds % 3600) / 60)}m` : '—'}</b></div>
+            <div><span>使用时长</span><b>{data ? formatDuration(data.summary.activeSeconds) : '—'}</b></div>
             <div><span>鼠标</span><b>{data ? `${data.mouse.clicks.total.toLocaleString('en-US')} 次点击` : '—'}</b></div>
             <div><span>手柄</span><b>{data && data.pad.total > 0 ? `${data.pad.total.toLocaleString('en-US')} 次` : '无数据'}</b></div>
           </div>
 
-          {error && <div className="share-error">{error}</div>}`n          {status && <div className="share-status">{status}</div>}
+          {error && <div className="share-error">{error}</div>}
+          {status && <div className="share-status">{status}</div>}
 
           <div className="share-actions">
             <button className="tbtn" type="button" onClick={onClose}>取消</button>

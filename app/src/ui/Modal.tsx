@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useApp } from '../app/store';
 import { clearAllData, getDataVersion, isTauri } from '../ipc/client';
+import { liveStore } from '../state/liveStore';
 import { clearPageDataCache } from '../state/usePageData';
 
 export function Modal() {
@@ -57,13 +58,20 @@ export function Modal() {
                   onClick={() => {
                     void (async () => {
                       try {
-                        if (isTauri) await clearAllData();
-                        clearPageDataCache();
-                        // 清空后进入明确空态；浏览器 mock 下可再恢复演示数据
-                        dispatch({ type: 'clearData' });
                         if (isTauri) {
+                          await clearAllData();
+                          clearPageDataCache();
+                          liveStore.reset();
+                          dispatch({ type: 'modal', modal: null });
+                          dispatch({ type: 'setPage', page: 0 });
+                          dispatch({ type: 'setCell', cell: null });
+                          dispatch({ type: 'bumpSession' });
                           const v = await getDataVersion().catch(() => 0);
                           if (v) dispatch({ type: 'setDataVersion', value: v });
+                        } else {
+                          clearPageDataCache();
+                          // 浏览器 mock 演示下进入明确空态，可点击恢复演示数据
+                          dispatch({ type: 'clearData' });
                         }
                         dispatch({
                           type: 'toast',

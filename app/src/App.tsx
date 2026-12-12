@@ -6,20 +6,15 @@ import { startLive } from './ipc/live';
 import { getDataVersion, isTauri } from './ipc/client';
 import { clearPageDataCache } from './state/usePageData';
 import { Rail } from './shell/Rail';
-import { Transport } from './shell/Transport';
+import { TopBar } from './shell/TopBar';
 import { CaptureStatusBanner } from './shell/CaptureStatusBanner';
 import { CaptureModeDialog } from './shell/CaptureModeDialog';
-import { LiveTape } from './shell/LiveTape';
-import { Inspector } from './shell/Inspector';
-import { TitleBar } from './shell/TitleBar';
 import { ResizeHandles } from './shell/ResizeHandles';
 import { CloseGuard } from './shell/CloseGuard';
 import { KeyboardPage } from './pages/KeyboardPage';
 import { MousePage } from './pages/MousePage';
-import { TrajectoryPage } from './pages/TrajectoryPage';
 import { GamepadPage } from './pages/GamepadPage';
 import { StatsPage } from './pages/StatsPage';
-import { DataPage } from './pages/DataPage';
 import { AppsPage } from './pages/AppsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { Modal } from './ui/Modal';
@@ -108,11 +103,16 @@ export default function App() {
     if (state.dataVersion > 1) clearPageDataCache();
   }, [state.dataVersion]);
 
-  // 暂停状态同步给 Rust 采集层（浏览器 mock 忽略）
+  // 暂停状态同步给 Rust 采集层：在 state.paused 变化以及采集组件刚连上时同步
+  const pauseSyncedRef = useRef(false);
   useEffect(() => {
     if (!isTauri) return;
-    invoke('set_paused', { paused: state.paused }).catch(() => {});
-  }, [state.paused]);
+    if (!captureStatus.connected && !pauseSyncedRef.current && !state.paused) return;
+    pauseSyncedRef.current = true;
+    invoke('set_paused', { paused: state.paused }).catch((err) => {
+      dispatch({ type: 'toast', message: '暂停状态同步失败：' + String(err) });
+    });
+  }, [state.paused, captureStatus.connected]);
 
   useEffect(() => {
     // 应用内没有右键菜单；同时屏蔽鼠标侧键（浏览器会映射为前进/后退）
@@ -158,27 +158,24 @@ export default function App() {
 
   return (
     <AppContext.Provider value={{ state, dispatch }}>
-      <TitleBar />
       <ResizeHandles />
       <CloseGuard />
-      <div className="app" id="app">
-        <Rail />
-        <main className="main">
-          <Transport />
-          <CaptureStatusBanner />
-          {state.route === 'data' && <LiveTape />}
-          <div className="view" id="view">
-            <KeyboardPage active={state.route === 'keyboard'} />
-            <MousePage active={state.route === 'mouse'} />
-            <TrajectoryPage active={state.route === 'trajectory'} />
-            <GamepadPage active={state.route === 'gamepad'} />
-            <StatsPage active={state.route === 'stats'} />
-            <DataPage active={state.route === 'data'} />
-            <AppsPage active={state.route === 'apps'} />
-            <SettingsPage active={state.route === 'settings'} />
-          </div>
-        </main>
-        <Inspector />
+      <div className="app-frame">
+        <TopBar />
+        <div className="app" id="app">
+          <Rail />
+          <main className="main">
+            <CaptureStatusBanner />
+            <div className="view" id="view">
+              <StatsPage active={state.route === 'stats'} />
+              <KeyboardPage active={state.route === 'keyboard'} />
+              <MousePage active={state.route === 'mouse'} />
+              <AppsPage active={state.route === 'apps'} />
+              <GamepadPage active={state.route === 'gamepad'} />
+              <SettingsPage active={state.route === 'settings'} />
+            </div>
+          </main>
+        </div>
       </div>
       <Modal />
       <CaptureModeDialog

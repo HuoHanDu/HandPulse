@@ -15,12 +15,32 @@ interface BackendPad {
   counts?: number[];
 }
 
-const BUTTONS: Array<[number, string]> = [
-  [0, 'A'], [1, 'B'], [2, 'X'], [3, 'Y'],
-  [4, 'LB'], [5, 'RB'], [6, 'LT'], [7, 'RT'],
-  [8, 'Back'], [9, 'Start'], [10, 'LS'], [11, 'RS'],
-  [12, '↑'], [13, '↓'], [14, '←'], [15, '→'], [16, 'Home']
-];
+const BUTTONS_BY_LAYOUT: Record<ControllerLayout, Array<[number, string]>> = {
+  xbox: [
+    [0, 'A'], [1, 'B'], [2, 'X'], [3, 'Y'],
+    [4, 'LB'], [5, 'RB'], [6, 'LT'], [7, 'RT'],
+    [8, 'View'], [9, 'Menu'], [10, 'LS'], [11, 'RS'],
+    [12, '↑'], [13, '↓'], [14, '←'], [15, '→'], [16, 'Home']
+  ],
+  playstation: [
+    [0, '✕'], [1, '○'], [2, '□'], [3, '△'],
+    [4, 'L1'], [5, 'R1'], [6, 'L2'], [7, 'R2'],
+    [8, 'Share'], [9, 'Options'], [10, 'L3'], [11, 'R3'],
+    [12, '↑'], [13, '↓'], [14, '←'], [15, '→'], [16, 'PS']
+  ],
+  switch: [
+    [0, 'B'], [1, 'A'], [2, 'Y'], [3, 'X'],
+    [4, 'L'], [5, 'R'], [6, 'ZL'], [7, 'ZR'],
+    [8, '−'], [9, '+'], [10, 'L3'], [11, 'R3'],
+    [12, '↑'], [13, '↓'], [14, '←'], [15, '→'], [16, 'Home']
+  ]
+};
+
+const TRIGGER_LABELS: Record<ControllerLayout, [string, string]> = {
+  xbox: ['LT', 'RT'],
+  playstation: ['L2', 'R2'],
+  switch: ['ZL', 'ZR']
+};
 
 function emptyPad(): BackendPad {
   return { connected: false, index: 0, buttons: new Array(17).fill(false), axes: [0, 0, 0, 0], triggers: [0, 0] };
@@ -43,6 +63,11 @@ export function GamepadPage({ active }: Props) {
   const countsRef = useRef<number[]>(new Array(17).fill(0));
   const [last, setLast] = useState('等待输入…');
   const previous = useRef<boolean[]>(new Array(17).fill(false));
+  const clearGenRef = useRef(0);
+  const clearHoldUntilRef = useRef(0);
+  const view: ControllerLayout = layout === 'auto' ? detected : layout;
+  const viewRef = useRef<ControllerLayout>(view);
+  viewRef.current = view;
 
   useEffect(() => {
     if (!active) return;
@@ -51,6 +76,7 @@ export function GamepadPage({ active }: Props) {
 
     const tick = async () => {
       if (!alive) return;
+      const genAtStart = clearGenRef.current;
       let next = emptyPad();
       let src: 'xinput' | 'browser' | '' = '';
       try {
@@ -63,6 +89,7 @@ export function GamepadPage({ active }: Props) {
       } catch {
         // 非 Windows 构建或命令不存在时，退回浏览器 Gamepad API。
       }
+      if (!alive) return;
       if (!next.connected && typeof navigator.getGamepads === 'function') {
         const pads = navigator.getGamepads();
         const browserPad = pads ? Array.from(pads).find((p): p is Gamepad => !!p && p.connected) : undefined;
@@ -87,7 +114,8 @@ export function GamepadPage({ active }: Props) {
         next.buttons.forEach((down, i) => {
           if (down && !prev[i]) local[i] = (local[i] ?? 0) + 1;
         });
-        const backend = next.counts?.length === 17 ? next.counts : null;
+        const clearedDuringTick = clearGenRef.current !== genAtStart || Date.now() < clearHoldUntilRef.current;
+        const backend = !clearedDuringTick && next.counts?.length === 17 ? next.counts : null;
         const merged = backend
           ? local.map((value, i) => Math.max(value, backend[i] ?? 0))
           : local;
@@ -96,7 +124,8 @@ export function GamepadPage({ active }: Props) {
         previous.current = next.buttons.slice();
         const down = next.buttons.findIndex(Boolean);
         if (down >= 0) {
-          const label = BUTTONS.find(([i]) => i === down)?.[1] ?? 'B' + down;
+          const activeButtons = BUTTONS_BY_LAYOUT[viewRef.current];
+          const label = activeButtons.find(([i]) => i === down)?.[1] ?? 'B' + down;
           setLast('按下 ' + label + ' · ' + new Date().toLocaleTimeString('zh-CN', { hour12: false }));
         }
       } else {
@@ -113,17 +142,21 @@ export function GamepadPage({ active }: Props) {
   }, [active]);
 
   const axisLabel = (i: number) => ['左摇杆 X', '左摇杆 Y', '右摇杆 X', '右摇杆 Y'][i] ?? '轴 ' + i;
-  const view = layout === 'auto' ? detected : layout;
+  const activeButtons = BUTTONS_BY_LAYOUT[view];
+  const triggerLabels = TRIGGER_LABELS[view];
 
   const clearCounts = async () => {
+    clearGenRef.current += 1;
+    clearHoldUntilRef.current = Date.now() + 600;
+    countsRef.current = new Array(17).fill(0);
+    previous.current = new Array(17).fill(false);
+    setCounts(new Array(17).fill(0));
+    setLast('计数已清零');
     try {
       await invoke('reset_gamepad_counts');
     } catch {
       // 浏览器预览或非 Windows 构建没有该命令，清空前端即可。
     }
-    countsRef.current = new Array(17).fill(0);
-    previous.current = new Array(17).fill(false);
-    setCounts(new Array(17).fill(0));
   };
 
   return (
@@ -146,7 +179,12 @@ export function GamepadPage({ active }: Props) {
           <span>{pad.connected ? (source === 'xinput' ? 'XInput' : 'Gamepad API') : '前台适配页'}</span>
           <span>{last}</span>
         </div>
-        <button className="tbtn" type="button" disabled={!pad.connected} onClick={clearCounts}>清零计数</button>
+        <button
+          className="tbtn"
+          type="button"
+          disabled={!pad.connected && counts.every((c) => c === 0)}
+          onClick={clearCounts}
+        >清零计数</button>
       </div>
 
       <div className="pad-stage">
@@ -187,7 +225,7 @@ export function GamepadPage({ active }: Props) {
                       <span className="pad-trigger-fill" style={{ height: (value * 100).toFixed(1) + '%' }} />
                       <b className="pad-trigger-value mono">{value.toFixed(2)}</b>
                     </div>
-                    <span className="pad-trigger-label">{i === 0 ? 'LT / L2' : 'RT / R2'}</span>
+                    <span className="pad-trigger-label">{triggerLabels[i]}</span>
                   </div>
                 );
               })}
@@ -197,7 +235,7 @@ export function GamepadPage({ active }: Props) {
           <div className="panel pad-buttons-panel">
             <div className="ph"><span className="ph-title">按键</span><span className="ph-meta">按下计数</span></div>
             <div className="pad-buttons">
-              {BUTTONS.map(([i, label]) => (
+              {activeButtons.map(([i, label]) => (
                 <div key={i} className={'pad-btn' + (pad.buttons[i] ? ' is-down' : '')}>
                   <span className="pad-btn-label">{label}</span>
                   <span className="pad-btn-idx mono">{i}</span>

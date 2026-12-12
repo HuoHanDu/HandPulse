@@ -1,32 +1,39 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useApp } from '../app/store';
-import { getMonitorLayout, getTraceEnabled, getTrajectory } from '../ipc/client';
+import {
+  clearTrajectory,
+  getMonitorLayout,
+  getTraceEnabled,
+  getTrajectory,
+  setTraceEnabled
+} from '../ipc/client';
 import type { MonitorLayout, RangeKey, TracePoint, TrajectoryView } from '../ipc/types';
-import { TrajectoryCanvas, visibleCount } from '../components/TrajectoryCanvas';
+import { TrajectoryCanvas, TRACE_GAP_MS, visibleCount } from '../components/TrajectoryCanvas';
+import { Switch } from '../ui/Switch';
 
 /**
- * 鼠标移动轨迹页（0.9.30 POC）。
+ * 鼠标移动轨迹视图（嵌入鼠标页「移动轨迹」子标签或独立呈现）。
  *
- * 数据来自 `get_trajectory`（轨迹记录默认关闭，开启后才采集）；页面本身只读，
- * 开关与清除入口在设置页「采集」组。轨迹不进入分享卡、不改现有统计口径。
- *
- * 实时性：首次/范围切换/dataVersion 变化时全量拉取；页面可见、已开启且未回放时
- * 每 2s 用 sinceTs 增量拉取并 append（不重置缩放）。回放时暂停轮询，进度按 ~30fps 推进。
+ * - 支持页内直接开关 `记录鼠标轨迹`（调用 `setTraceEnabled`）与 `清除轨迹`（调用 `clearTrajectory`）；
+ * - 关闭记录后仍展示已有历史数据，并以柔和琥珀提示条说明不再采集新点；
+ * - 支持 1× / 2× / 4× 回放倍速、时间轴拖拽、适配模式（全部点 / 适应屏幕）与屏幕边界开关。
  */
 
 interface Props {
   active: boolean;
+  embedded?: boolean;
 }
 
 const EMPTY_POINTS: TracePoint[] = [];
-/** 回放全程时长（毫秒），按真实时间比例推进。 */
+/** 1× 倍速下的回放全程时长（毫秒），按真实时间比例推进。 */
 const PLAYBACK_MS = 16000;
 /** 单次查询上限（后端会按此抽稀并置 truncated）。 */
 const MAX_POINTS = 60000;
-/** 增量刷新间隔（后端 sinceTs 增量很轻，1s 一次才够“实时”）。 */
+/** 增量刷新间隔（1s）。 */
 const POLL_MS = 1000;
-/** 回放进度提交间隔（~30fps），避免 60fps 重渲染拖慢主线程。 */
+/** 回放进度提交间隔（~30fps）。 */
 const PLAYBACK_FRAME_MS = 33;
+const PLAYBACK_SPEEDS = [1, 2, 4] as const;
 
 function pad2(n: number): string {
   return (n < 10 ? '0' : '') + n;
@@ -37,7 +44,6 @@ function startOfLocalDay(ts: number): number {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 }
 
-/** 今日 / 近 7 天 / 近 30 天（与 stats 口径一致）。 */
 function rangeBounds(range: RangeKey): { startTs: number; endTs: number } {
   const endTs = Date.now();
   if (range === 'week') return { startTs: startOfLocalDay(endTs - 6 * 86400000), endTs };
@@ -68,7 +74,6 @@ function fmtDistance(km: number): string {
   return km.toFixed(2) + ' km';
 }
 
-/** 「刚刚 / N 秒前」：实时更新状态点旁边的相对时间。 */
 function fmtAgo(lastUpdate: number | null, now: number): string {
   if (lastUpdate === null) return '等待数据';
   const sec = Math.max(0, Math.round((now - lastUpdate) / 1000));
@@ -76,27 +81,45 @@ function fmtAgo(lastUpdate: number | null, now: number): string {
   return sec + ' 秒前';
 }
 
-/** 把增量结果 append 到已有视图；超过上限时丢最旧的点。 */
-function mergeTrajectory(prev: TrajectoryView | null, inc: TrajectoryView): TrajectoryView {
-  if (!prev || !prev.points.length) return inc;
-  const lastTs = prev.points[prev.points.length - 1].ts;
-  const fresh = inc.points.filter((p) => p.ts > lastTs);
-  if (!fresh.length) return prev;
-  let merged = prev.points.concat(fresh);
-  if (merged.length > MAX_POINTS) merged = merged.slice(merged.length - MAX_POINTS);
+function mergeTrajectory(prev: TrajectoryView | null, inc: TrajectoryView, startTs: number): TrajectoryView {
+  const prevPts = prev ? prev.points.filter((p) => p.ts >= startTs) : [];
+  if (!prevPts.length) {
+    const freshOnly = inc.points.filter((p) => p.ts >= startTs);
+    if (!freshOnly.length) {
+      return { points: [], truncated: false, startTs: null, endTs: null };
+    }
+    const exceeded = freshOnly.length > MAX_POINTS;
+    const trimmed = exceeded ? freshOnly.slice(freshOnly.length - MAX_POINTS) : freshOnly;
+    return {
+      points: trimmed,
+      truncated: Boolean(prev?.truncated) || inc.truncated || exceeded,
+      startTs: trimmed[0].ts,
+      endTs: trimmed[trimmed.length - 1].ts
+    };
+  }
+  const lastTs = prevPts[prevPts.length - 1].ts;
+  const fresh = inc.points.filter((p) => p.ts > lastTs && p.ts >= startTs);
+  if (!fresh.length && prev && prevPts.length === prev.points.length) return prev;
+  let merged = fresh.length ? prevPts.concat(fresh) : prevPts;
+  const exceeded = merged.length > MAX_POINTS;
+  if (exceeded) merged = merged.slice(merged.length - MAX_POINTS);
   return {
     points: merged,
-    truncated: prev.truncated || inc.truncated,
+    truncated: Boolean(prev?.truncated) || inc.truncated || exceeded,
     startTs: merged[0].ts,
     endTs: merged[merged.length - 1].ts
   };
 }
 
-export function TrajectoryPage({ active }: Props) {
-  const { state } = useApp();
+export function TrajectoryPage({ active, embedded = false }: Props) {
+  const { state, dispatch } = useApp();
   const range = state.ranges.trajectory;
 
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [traceBusy, setTraceBusy] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearBusy, setClearBusy] = useState(false);
+
   const [view, setView] = useState<TrajectoryView | null>(null);
   const [layout, setLayout] = useState<MonitorLayout | null>(null);
   const [loading, setLoading] = useState(false);
@@ -105,35 +128,32 @@ export function TrajectoryPage({ active }: Props) {
 
   const [progress, setProgress] = useState(1);
   const [playing, setPlaying] = useState(false);
+  const [speed, setSpeed] = useState<(typeof PLAYBACK_SPEEDS)[number]>(1);
   const [fitKey, setFitKey] = useState(0);
   const [fitMode, setFitMode] = useState<'all' | 'screen'>('all');
+  const [showMonitors, setShowMonitors] = useState(true);
   const [zoom, setZoom] = useState(1);
   const [lastUpdate, setLastUpdate] = useState<number | null>(null);
-  /** 用于把「实时 · N 秒前」刷新成当前时间显示。 */
   const [liveNow, setLiveNow] = useState(() => Date.now());
-  /** 窗口最小化/隐藏时暂停轮询，恢复可见立即补一次。 */
   const [pageVisible, setPageVisible] = useState(() => document.visibilityState !== 'hidden');
 
   const points = view?.points ?? EMPTY_POINTS;
   const hasPoints = points.length > 0;
 
-  // 轮询回调里需要读到最新视图，避免把 old closure 的 points 当成最后一点。
   const viewRef = useRef<TrajectoryView | null>(null);
   viewRef.current = view;
-  // 全量/增量的世代号：范围切换后丢弃晚到的旧响应。
   const seqRef = useRef(0);
-  const pollBusyRef = useRef(false);
-  // 用于区分「首次/范围切换/手动重试」（需要重新适配视图）与「dataVersion 刷新」（保留缩放）。
+  const fullLoadingRef = useRef(false);
   const profileRef = useRef('');
 
-  // 进入页面 / 范围变化 / 数据版本变化 / 手动重试时重新拉取。
   useEffect(() => {
     if (!active) return;
     const token = ++seqRef.current;
-    const profile = `${range}|${state.empty}|${reloadKey}`;
+    const profile = `${range}|${state.empty}|${state.sessionVersion}|${reloadKey}`;
     const shouldFit = profileRef.current !== profile;
     profileRef.current = profile;
     const { startTs, endTs } = rangeBounds(range);
+    fullLoadingRef.current = true;
     setLoading(true);
     setError(null);
     Promise.all([
@@ -159,45 +179,47 @@ export function TrajectoryPage({ active }: Props) {
         setError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        if (token === seqRef.current) setLoading(false);
+        if (token === seqRef.current) {
+          fullLoadingRef.current = false;
+          setLoading(false);
+        }
       });
-  }, [active, range, state.dataVersion, state.empty, reloadKey]);
+  }, [active, range, state.empty, state.sessionVersion, reloadKey]);
 
-  // 离开页面时停止回放。
   useEffect(() => {
-    if (!active) setPlaying(false);
+    if (!active) {
+      setPlaying(false);
+      setConfirmClear(false);
+    }
   }, [active]);
 
-  // 窗口不可见（最小化/切到后台）时暂停轮询；恢复可见时立即补一次。
   useEffect(() => {
     const onVisibility = () => setPageVisible(document.visibilityState !== 'hidden');
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  // 「实时 · 刚刚 / N 秒前」的相对时间每秒刷新一次（轮询本身也在更新 lastUpdate）。
   useEffect(() => {
     if (!active || !hasPoints) return;
     const timer = window.setInterval(() => setLiveNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [active, hasPoints]);
 
-  // 实时增量刷新：页面可见、已开启、且不在回放时每秒拉一次。
   useEffect(() => {
     if (!active || enabled !== true || playing || !pageVisible) return;
-    const token = seqRef.current;
+    let alive = true;
+    let inFlight = false;
     const poll = () => {
-      if (pollBusyRef.current || token !== seqRef.current) return;
+      if (!alive || inFlight || fullLoadingRef.current) return;
       if (document.visibilityState === 'hidden') return;
+      const token = seqRef.current;
       const cur = viewRef.current;
       const { startTs, endTs } = rangeBounds(range);
-      pollBusyRef.current = true;
+      inFlight = true;
       if (!cur || !cur.points.length) {
-        // 还没收到任何点：做一次全量，拿到第一段数据后自动适配视图。
         getTrajectory(startTs, endTs, MAX_POINTS)
           .then((data) => {
-            if (token !== seqRef.current) return;
-            // 全量结果才替换视图；空结果也保留（此时本来就没有数据）。
+            if (!alive || token !== seqRef.current) return;
             setView(data);
             setLastUpdate(Date.now());
             if (data.points.length) {
@@ -207,33 +229,29 @@ export function TrajectoryPage({ active }: Props) {
           })
           .catch(() => {})
           .finally(() => {
-            pollBusyRef.current = false;
+            inFlight = false;
           });
         return;
       }
       const lastTs = cur.points[cur.points.length - 1].ts;
       getTrajectory(startTs, endTs, MAX_POINTS, lastTs)
         .then((data) => {
-          if (token !== seqRef.current) return;
-          // 增量可能为空（points=[]、startTs/endTs=null）：此时保留原有 span 和视图，
-          // 只更新「最后检查时间」。
-          if (data.points.length) setView((prev) => mergeTrajectory(prev, data));
+          if (!alive || token !== seqRef.current) return;
+          setView((prev) => mergeTrajectory(prev, data, startTs));
           setLastUpdate(Date.now());
         })
         .catch(() => {})
         .finally(() => {
-          pollBusyRef.current = false;
+          inFlight = false;
         });
     };
-    poll();
     const timer = window.setInterval(poll, POLL_MS);
     return () => {
+      alive = false;
       window.clearInterval(timer);
-      pollBusyRef.current = false;
     };
-  }, [active, enabled, playing, pageVisible, range, state.dataVersion]);
+  }, [active, enabled, playing, pageVisible, range]);
 
-  // 回放：按真实时间比例把 progress 从 0 推到 1；提交频率限制在 ~30fps。
   useEffect(() => {
     if (!playing) return;
     let raf = 0;
@@ -242,13 +260,13 @@ export function TrajectoryPage({ active }: Props) {
       const dt = now - last;
       if (dt >= PLAYBACK_FRAME_MS) {
         last = now;
-        setProgress((prev) => Math.min(1, prev + dt / PLAYBACK_MS));
+        setProgress((prev) => Math.min(1, prev + (dt * speed) / PLAYBACK_MS));
       }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [playing]);
+  }, [playing, speed]);
 
   useEffect(() => {
     if (playing && progress >= 1) setPlaying(false);
@@ -262,18 +280,61 @@ export function TrajectoryPage({ active }: Props) {
     };
   }, [points, view]);
 
-  // 估算距离：相邻点 hypot 求和，px → km 按 96 DPI（px*2.54/96/100000）。
+  const shown = useMemo(() => visibleCount(points, progress), [points, progress]);
+  const currentTs = shown > 0 ? points[shown - 1].ts : null;
+
   const distanceKm = useMemo(() => {
-    if (points.length < 2) return 0;
+    if (shown < 2) return 0;
     let px = 0;
-    for (let i = 1; i < points.length; i++) {
+    for (let i = 1; i < shown; i++) {
+      if (points[i].ts - points[i - 1].ts > TRACE_GAP_MS) continue;
       px += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
     }
     return (px * 2.54) / 96 / 100000;
-  }, [points]);
+  }, [points, shown]);
 
-  const shown = useMemo(() => visibleCount(points, progress), [points, progress]);
-  const currentTs = shown > 0 ? points[shown - 1].ts : null;
+  const handleToggleTrace = (target?: boolean) => {
+    if (traceBusy) return;
+    const next = target !== undefined ? target : !enabled;
+    setTraceBusy(true);
+    setTraceEnabled(next)
+      .then((actual) => {
+        setEnabled(actual);
+        dispatch({
+          type: 'toast',
+          message: actual ? '已开启鼠标轨迹记录（仅存本机）。' : '已关闭鼠标轨迹记录，已有历史仍可查看。'
+        });
+        if (actual) setReloadKey((k) => k + 1);
+      })
+      .catch((err: unknown) => {
+        dispatch({
+          type: 'toast',
+          message: '切换轨迹记录失败：' + (err instanceof Error ? err.message : String(err))
+        });
+      })
+      .finally(() => setTraceBusy(false));
+  };
+
+  const handleClear = () => {
+    if (clearBusy) return;
+    setClearBusy(true);
+    clearTrajectory()
+      .then(() => {
+        setView({ points: [], truncated: false, startTs: null, endTs: null });
+        setProgress(1);
+        setPlaying(false);
+        setConfirmClear(false);
+        setReloadKey((k) => k + 1);
+        dispatch({ type: 'toast', message: '已清除全部鼠标轨迹数据。' });
+      })
+      .catch((err: unknown) => {
+        dispatch({
+          type: 'toast',
+          message: '清除轨迹失败：' + (err instanceof Error ? err.message : String(err))
+        });
+      })
+      .finally(() => setClearBusy(false));
+  };
 
   const togglePlay = () => {
     if (!points.length) return;
@@ -300,43 +361,136 @@ export function TrajectoryPage({ active }: Props) {
     setFitKey((k) => k + 1);
   };
 
-  const goSettings = () => {
-    window.location.hash = '#/settings';
-  };
+  const screenText = layout ? `${layout.monitors.length} 块屏 · ${layout.virtualWidth}×${layout.virtualHeight}` : '';
 
-  const screenText = layout ? layout.monitors.length + ' 块屏 · ' + layout.virtualWidth + '×' + layout.virtualHeight : '';
+  const content = (
+    <>
+      <div className="hp-card traj-toolbar">
+        <div className="traj-toolbar-left">
+          <div className="traj-switch-group">
+            <Switch
+              id="trajRecordSwitch"
+              label="记录鼠标轨迹"
+              checked={enabled === true}
+              disabled={enabled === null || traceBusy}
+              onChange={() => handleToggleTrace()}
+            />
+            <span className="traj-switch-label">记录鼠标轨迹</span>
+            {enabled === false ? (
+              <span className="traj-live is-paused"><i />已关闭</span>
+            ) : enabled === null ? (
+              <span className="traj-live is-loading"><i />读取中…</span>
+            ) : playing ? (
+              <span className="traj-live is-paused"><i />回放中</span>
+            ) : loading ? (
+              <span className="traj-live is-loading"><i />同步中…</span>
+            ) : (
+              <span
+                className="traj-live"
+                title={lastUpdate ? '最后更新 ' + fmtClock(lastUpdate) : undefined}
+              >
+                <i />实时 · {fmtAgo(lastUpdate, liveNow)}
+              </span>
+            )}
+          </div>
+        </div>
 
-  return (
-    <section className={'page' + (active ? ' active' : '')} data-page="trajectory" aria-label="移动轨迹">
-      <header className="g-head">
-        <h1>移动轨迹</h1>
-        <p className="traj-note">
-          轨迹仅保存在本机，不参与分享卡，并随数据保留期清理；在设置中关闭后不再采集新的轨迹。
-        </p>
-      </header>
+        <div className="traj-toolbar-right">
+          <div className="seg" role="group" aria-label="画布适配模式">
+            <button type="button" aria-pressed={fitMode === 'all'} onClick={fitContent}>全部点</button>
+            <button type="button" aria-pressed={fitMode === 'screen'} onClick={fitScreen}>适应屏幕</button>
+          </div>
+          <button
+            type="button"
+            className={'tbtn' + (showMonitors ? ' is-on' : '')}
+            aria-pressed={showMonitors}
+            onClick={() => setShowMonitors((v) => !v)}
+          >
+            屏幕边界
+          </button>
+          {confirmClear ? (
+            <div className="traj-confirm-inline" role="alertdialog" aria-label="确认清除轨迹">
+              <span>确认清除全部轨迹？</span>
+              <button
+                type="button"
+                className="tbtn danger"
+                disabled={clearBusy}
+                onClick={handleClear}
+              >
+                {clearBusy ? '清除中…' : '确认清除'}
+              </button>
+              <button
+                type="button"
+                className="tbtn"
+                disabled={clearBusy}
+                onClick={() => setConfirmClear(false)}
+              >
+                取消
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="tbtn danger"
+              disabled={clearBusy || !hasPoints}
+              onClick={() => setConfirmClear(true)}
+            >
+              清除轨迹
+            </button>
+          )}
+        </div>
+      </div>
+
+      {enabled === false && hasPoints && (
+        <div className="traj-banner-amber" role="status">
+          <span className="traj-banner-dot" aria-hidden="true" />
+          <span className="traj-banner-copy">
+            轨迹记录已关闭：当前仅展示已有历史数据，不再采集新轨迹。
+          </span>
+          <button
+            type="button"
+            className="tbtn traj-banner-btn"
+            disabled={traceBusy}
+            onClick={() => handleToggleTrace(true)}
+          >
+            开启记录
+          </button>
+        </div>
+      )}
+
+      {error && hasPoints && (
+        <div className="traj-error">读取轨迹失败：{error}（下方仍为上一次成功的数据）</div>
+      )}
 
       {error && !hasPoints ? (
-        <div className="traj-empty">
+        <div className="hp-card traj-empty">
           <div className="traj-empty-title">读取轨迹失败</div>
           <div className="traj-empty-note">{error}</div>
           <button className="mask-btn" type="button" onClick={() => setReloadKey((k) => k + 1)}>重试</button>
         </div>
       ) : enabled === null ? (
-        <div className="traj-empty">
+        <div className="hp-card traj-empty">
           <div className="traj-empty-note">正在读取轨迹…</div>
         </div>
-      ) : enabled === false ? (
-        <div className="traj-empty">
+      ) : enabled === false && !hasPoints ? (
+        <div className="hp-card traj-empty">
           <div className="traj-empty-title">未开启轨迹记录</div>
           <div className="traj-empty-note">
-            开启后会记录光标位置与时间，仅存本机，不参与分享卡，随保留期清理；默认关闭。
+            开启后会记录光标位置与时间，仅保存在本机，不参与分享卡，随保留期自动清理。
           </div>
-          <button className="mask-btn" type="button" onClick={goSettings}>去设置开启</button>
+          <button
+            className="mask-btn"
+            type="button"
+            disabled={traceBusy}
+            onClick={() => handleToggleTrace(true)}
+          >
+            开启轨迹记录
+          </button>
         </div>
       ) : !hasPoints ? (
-        <div className="traj-empty">
+        <div className="hp-card traj-empty">
           <div className="traj-empty-title">还没有轨迹数据</div>
-          <div className="traj-empty-note">移动鼠标后再来看。</div>
+          <div className="traj-empty-note">已开启记录，移动鼠标后画布会自动更新。</div>
         </div>
       ) : (
         <>
@@ -344,7 +498,7 @@ export function TrajectoryPage({ active }: Props) {
             <div className="traj-stat">
               <span>点数</span>
               <b className="mono">{points.length.toLocaleString('en-US')}</b>
-              {view?.truncated ? <em className="traj-chip">数据已抽稀</em> : null}
+              {view?.truncated ? <em className="traj-chip">已抽稀</em> : null}
             </div>
             <div className="traj-stat">
               <span>时段</span>
@@ -355,42 +509,30 @@ export function TrajectoryPage({ active }: Props) {
               <b className="mono">{fmtDistance(distanceKm)}</b>
             </div>
             <div className="traj-spacer" />
-            <div className="traj-stat">
-              <span>当前时间</span>
-              <b className="mono">{currentTs !== null ? fmtClock(currentTs) : '—'}</b>
-            </div>
+            {screenText ? <span className="traj-meta-pill mono">{screenText}</span> : null}
+            <span className="traj-meta-pill mono">{zoom.toFixed(1)}×</span>
           </div>
 
-          {error ? <div className="traj-error">读取轨迹失败：{error}（下面是上一次成功的数据）</div> : null}
-
-          <div className="panel traj-panel">
-            <div className="ph">
-              <span className="ph-title">轨迹画布</span>
-              <span className="ph-meta traj-ph-hint">滚轮缩放 · 拖动平移 · 双击适配</span>
-              {screenText ? <span className="ph-meta traj-ph-screen">{screenText}</span> : null}
+          <div className="hp-card traj-panel">
+            <div className="traj-panel-head">
+              <span className="traj-panel-title">轨迹画布</span>
+              <span className="traj-panel-hint">滚轮缩放 · 拖动平移 · 双击适配</span>
               <div className="ph-spacer" />
-              {playing ? (
-                <span className="traj-live is-paused"><i />回放中 · 暂停实时刷新</span>
-              ) : loading ? (
-                <span className="traj-live is-loading"><i />读取中…</span>
-              ) : (
-                <span
-                  className="traj-live"
-                  title={lastUpdate ? '最后更新 ' + fmtClock(lastUpdate) : undefined}
-                ><i />实时 · {fmtAgo(lastUpdate, liveNow)}</span>
-              )}
-              <span className="ph-meta mono traj-zoom">{zoom.toFixed(1)}×</span>
-              <button className="tbtn" type="button" onClick={fitContent}>适配内容</button>
-              <button className="tbtn" type="button" onClick={fitScreen}>适配屏幕</button>
+              <span className="traj-panel-time mono">
+                当前 {currentTs !== null ? fmtClock(currentTs) : '—'}
+              </span>
             </div>
+
             <TrajectoryCanvas
               points={points}
-              layout={layout}
+              layout={showMonitors ? layout : null}
               progress={progress}
               fitKey={fitKey}
               fitMode={fitMode}
               onZoomChange={setZoom}
+              onFitModeChange={setFitMode}
             />
+
             <div className="traj-controls">
               <button
                 className="tbtn traj-play"
@@ -400,6 +542,18 @@ export function TrajectoryPage({ active }: Props) {
               >
                 {playing ? '暂停' : progress >= 1 ? '重新播放' : '播放'}
               </button>
+              <div className="seg traj-speed-seg" role="group" aria-label="回放倍速">
+                {PLAYBACK_SPEEDS.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    aria-pressed={speed === s}
+                    onClick={() => setSpeed(s)}
+                  >
+                    {s}×
+                  </button>
+                ))}
+              </div>
               <input
                 className="traj-range"
                 type="range"
@@ -418,6 +572,16 @@ export function TrajectoryPage({ active }: Props) {
           </div>
         </>
       )}
+    </>
+  );
+
+  if (embedded) {
+    return <div className="traj-embedded" aria-label="移动轨迹">{content}</div>;
+  }
+
+  return (
+    <section className={'page' + (active ? ' active' : '')} data-page="trajectory" aria-label="移动轨迹">
+      {content}
     </section>
   );
 }

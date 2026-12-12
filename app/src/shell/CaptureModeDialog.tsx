@@ -85,8 +85,10 @@ export function CaptureModeDialog({ modeStatus, busy, applyMode }: Props) {
             toast('已选择完整采集；如弹出 UAC 请点“是”。');
           }
         } else if (choice === 'standard') {
+          setPendingFull(false);
           toast('已选择普通采集：不会弹出 UAC，管理员窗口中的输入无法记录。');
         } else {
+          setPendingFull(false);
           toast('本次使用普通采集，下次启动会再次询问。');
         }
       })

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { liveStore } from './liveStore';
+import { liveStore, seqOfData } from './liveStore';
 import type { LiveAppUsage } from '../ipc/types';
 
 /**
@@ -87,14 +87,14 @@ function addDeltas(prev: LiveOverlay, d: ReturnType<typeof liveStore.getDeltas>)
   ];
   const clicksTotal = prev.clicksTotal + d.clicks[0] + d.clicks[1] + d.clicks[2] + d.clicks[3] + d.clicks[4];
   const grid = prev.grid.size ? new Map(prev.grid) : new Map<string, number>();
-  d.grid.forEach(([x, y]) => {
+  d.grid.forEach(([x, y, count]) => {
     const k = x + ',' + y;
-    grid.set(k, (grid.get(k) || 0) + 1);
+    grid.set(k, (grid.get(k) || 0) + count);
   });
   const moveGrid = new Map(prev.moveGrid);
-  d.moveGrid.forEach(([x, y]) => {
+  d.moveGrid.forEach(([x, y, count]) => {
     const k = x + ',' + y;
-    moveGrid.set(k, (moveGrid.get(k) || 0) + 1);
+    moveGrid.set(k, (moveGrid.get(k) || 0) + count);
   });
   const pairs = new Map(prev.pairs);
   d.pairs.forEach((delta, pair) => {
@@ -137,7 +137,7 @@ export function useLiveOverlay(resetToken: unknown, enabled = true): LiveOverlay
   // “新 base + 旧 overlay”，数字瞬间跳增几十再回落（正是用户看到的回退）。
   if (tokenRef.current !== resetToken) {
     tokenRef.current = resetToken;
-    baselineRef.current = liveStore.getSeq();
+    baselineRef.current = seqOfData(resetToken) ?? liveStore.getSeq();
     overlayRef.current = emptyOverlay();
   }
 

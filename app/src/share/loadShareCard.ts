@@ -89,9 +89,10 @@ export async function loadShareCard(range: ShareRange, includeApps: boolean): Pr
 }
 
 export function formatDuration(seconds: number): string {
-  if (!seconds) return '0m';
-  const h = Math.floor(seconds / 3600);
-  const m = Math.round((seconds % 3600) / 60);
+  if (!seconds || seconds <= 0) return '0m';
+  const totalMin = Math.round(seconds / 60);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
   if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
   return `${m}m`;
 }

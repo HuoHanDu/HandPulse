@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useApp } from '../app/store';
 import {
   getCustomDetail, getCustomKeyStats, getCustomMouseStats, getCustomPadStats
 } from '../ipc/client';
 import { DetailTable } from '../charts/DetailTable';
+import { displayKey } from '../keyboard/layout';
 import type { DetailPage, KeyStat, MouseStats, PadStats } from '../ipc/types';
 
 interface Props {
@@ -31,6 +32,10 @@ function startOfToday(): Date {
   return d;
 }
 
+function endOfDay(d: Date): Date {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 0, 0);
+}
+
 function rangeSeconds(start: string, end: string): [number, number] | null {
   const startTs = Math.floor(new Date(start).getTime() / 1000);
   const endTs = Math.floor(new Date(end).getTime() / 1000) + 60;
@@ -45,9 +50,10 @@ const MOUSE_ROWS: Array<[keyof MouseStats['clicks'] | 'wheelUp' | 'wheelDown' | 
 
 export function DataPage({ active }: Props) {
   const { dispatch } = useApp();
-  const today = startOfToday();
-  const [start, setStart] = useState(toInput(today));
-  const [end, setEnd] = useState(toInput(new Date(today.getTime() + 86400000 - 60000)));
+  const [start, setStart] = useState(() => toInput(startOfToday()));
+  const [end, setEnd] = useState(() => toInput(endOfDay(new Date())));
+  const userEditedRef = useRef(false);
+  const [querySeq, setQuerySeq] = useState(0);
   const [tab, setTab] = useState<Tab>('overview');
   const [page, setPage] = useState(0);
   const [detail, setDetail] = useState<DetailPage | null>(null);
@@ -56,6 +62,15 @@ export function DataPage({ active }: Props) {
   const [pad, setPad] = useState<PadStats | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  // 未手动修改过日期时，重新进入页面自动同步到当天（避免跨午夜仍停在昨天）。
+  useEffect(() => {
+    if (!active || userEditedRef.current) return;
+    const nextStart = toInput(startOfToday());
+    const nextEnd = toInput(endOfDay(new Date()));
+    setStart((prev) => (prev === nextStart ? prev : nextStart));
+    setEnd((prev) => (prev === nextEnd ? prev : nextEnd));
+  }, [active]);
 
   useEffect(() => {
     if (!active) return;
@@ -91,7 +106,7 @@ export function DataPage({ active }: Props) {
     };
     void run();
     return () => { alive = false; };
-  }, [active, start, end, tab, page]);
+  }, [active, start, end, tab, page, querySeq]);
 
   const setQuick = (kind: 'today' | 'yesterday' | 'week' | 'month') => {
     const now = new Date();
@@ -99,14 +114,15 @@ export function DataPage({ active }: Props) {
     let to = now;
     if (kind === 'yesterday') {
       from.setDate(from.getDate() - 1);
-      to = new Date(startOfToday().getTime() - 60000);
+      to = endOfDay(from);
     } else if (kind === 'week') {
       from.setDate(from.getDate() - 6);
     } else if (kind === 'month') {
       from.setDate(from.getDate() - 29);
     }
+    userEditedRef.current = kind !== 'today';
     setStart(toInput(from));
-    setEnd(toInput(to));
+    setEnd(toInput(kind === 'today' ? endOfDay(now) : to));
     setPage(0);
   };
 
@@ -115,27 +131,46 @@ export function DataPage({ active }: Props) {
   const padTotal = pad?.total ?? 0;
 
   return (
-    <section className={'page' + (active ? ' active' : '')} data-page="data" aria-label="数据浏览">
-      <header className="g-head">
-        <h1>数据浏览</h1>
-      </header>
-
+    <div className="data-embed" data-page="data" aria-label="历史明细">
       <div className="panel data-filter">
         <div className="data-filter-row">
           <label className="data-field">
             <span>开始</span>
-            <input type="datetime-local" value={start} onChange={(e) => { setStart(e.target.value); setPage(0); }} />
+            <input
+              type="datetime-local"
+              value={start}
+              onChange={(e) => {
+                userEditedRef.current = true;
+                setStart(e.target.value);
+                setPage(0);
+              }}
+            />
           </label>
           <label className="data-field">
             <span>结束</span>
-            <input type="datetime-local" value={end} onChange={(e) => { setEnd(e.target.value); setPage(0); }} />
+            <input
+              type="datetime-local"
+              value={end}
+              onChange={(e) => {
+                userEditedRef.current = true;
+                setEnd(e.target.value);
+                setPage(0);
+              }}
+            />
           </label>
           <div className="data-quick">
             <button className="tbtn" type="button" onClick={() => setQuick('today')}>今天</button>
             <button className="tbtn" type="button" onClick={() => setQuick('yesterday')}>昨天</button>
             <button className="tbtn" type="button" onClick={() => setQuick('week')}>近 7 天</button>
             <button className="tbtn" type="button" onClick={() => setQuick('month')}>近 30 天</button>
-            <button className="tbtn primary" type="button" onClick={() => dispatch({ type: 'toast', message: '已按当前范围刷新。' })}>查询</button>
+            <button
+              className="tbtn primary"
+              type="button"
+              onClick={() => {
+                setQuerySeq((q) => q + 1);
+                dispatch({ type: 'toast', message: '已按当前范围刷新。' });
+              }}
+            >查询</button>
           </div>
         </div>
         <div className="data-tabs" role="tablist" aria-label="数据类型">
@@ -177,7 +212,7 @@ export function DataPage({ active }: Props) {
           <div className="tablewrap">
             {keys.filter((k) => k.count > 0).map((k) => (
               <div className="t-row data-key-row" key={k.keyId}>
-                <span className="t-time">{k.label}</span>
+                <span className="t-time">{displayKey(k.label)}</span>
                 <span>{k.count.toLocaleString('en-US')}</span>
                 <span>{(k.ratio * 100).toFixed(1)}%</span>
                 <span>{k.holdAvgMs} ms</span>
@@ -209,7 +244,7 @@ export function DataPage({ active }: Props) {
               );
             })}
           </div>
-          {!loading && !mouse?.clicks.total && !mouse?.moveKm ? <div className="data-empty">这个范围内没有鼠标记录。</div> : null}
+          {!loading && !mouse?.clicks.total && !mouse?.moveKm && !mouse?.wheel[0] && !mouse?.wheel[1] ? <div className="data-empty">这个范围内没有鼠标记录。</div> : null}
         </div>
       )}
 
@@ -233,6 +268,6 @@ export function DataPage({ active }: Props) {
           <div className="pager"><span className="pg-spacer" />共 {padTotal.toLocaleString('en-US')} 次手柄按键</div>
         </div>
       )}
-    </section>
+    </div>
   );
 }

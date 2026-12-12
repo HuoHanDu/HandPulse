@@ -1,23 +1,370 @@
-/* 自绘 Windows 标题栏（decorations:false） */
-.titlebar{
-  position:relative;z-index:20;height:var(--titlebar-h);
-  display:flex;align-items:center;background:#000;
-  border-bottom:1px solid rgba(255,255,255,.075);
-  user-select:none;-webkit-user-select:none;
-  padding-left:14px;
+/* 统一 48px 无边框顶栏（合并标题栏 + 时间控制 + 状态弹层 + 窗口控制） */
+.topbar{
+  position:relative;
+  z-index:30;
+  flex:0 0 var(--topbar-h);
+  height:var(--topbar-h);
+  display:flex;
+  align-items:center;
+  gap:14px;
+  padding-left:16px;
+  background:#000;
+  border-bottom:1px solid var(--line);
+  user-select:none;
+  -webkit-user-select:none;
+  min-width:0;
 }
-.tb-brand{display:flex;align-items:center;gap:9px;min-width:0}
-.tb-mark{display:inline-flex;align-items:flex-end;gap:2px;height:13px;width:15px}
-.tb-mark i{display:block;width:3px;border-radius:1px;background:#2997ff}
-.tb-mark i:nth-child(1){height:7px;opacity:.55}
-.tb-mark i:nth-child(2){height:13px}
-.tb-mark i:nth-child(3){height:9px;opacity:.75}
-.tb-name{font-size:13px;color:#d7d7dc;letter-spacing:.01em;white-space:nowrap}
-.tb-spacer{flex:1 1 auto;height:100%}
-.tb-controls{display:flex;align-items:stretch;height:100%}
+
+.topbar-left{
+  display:flex;
+  align-items:center;
+  gap:10px;
+  min-width:0;
+  flex:0 0 auto;
+}
+.topbar-brand{
+  width:18px;
+  height:18px;
+  display:grid;
+  place-items:center;
+  flex:0 0 18px;
+}
+.topbar-mark{
+  display:inline-flex;
+  align-items:flex-end;
+  gap:2px;
+  height:14px;
+  width:15px;
+}
+.topbar-mark i{
+  display:block;
+  width:3px;
+  border-radius:1.5px;
+  background:var(--accent);
+}
+.topbar-mark i:nth-child(1){height:7px;opacity:.55}
+.topbar-mark i:nth-child(2){height:14px}
+.topbar-mark i:nth-child(3){height:10px;opacity:.78}
+
+.topbar-sep{
+  width:1px;
+  height:14px;
+  background:rgba(255,255,255,.14);
+  flex:0 0 1px;
+}
+.topbar-title{
+  font-size:15px;
+  font-weight:600;
+  letter-spacing:-0.015em;
+  color:var(--text);
+  white-space:nowrap;
+}
+
+.topbar-range{
+  display:flex;
+  align-items:center;
+  margin-left:6px;
+  flex:0 0 auto;
+}
+.topbar-range .seg{
+  height:30px;
+  padding:2px;
+}
+.topbar-range .seg button{
+  padding:0 11px;
+  font-size:12px;
+}
+
+.topbar-spacer{
+  flex:1 1 auto;
+  height:100%;
+  min-width:12px;
+}
+
+.topbar-right{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  height:100%;
+  flex:0 0 auto;
+}
+
+/* 采集与隐私状态胶囊 + 弹层 */
+.topbar-popover-wrap{
+  position:relative;
+  display:flex;
+  align-items:center;
+}
+.topbar-status{
+  display:inline-flex;
+  align-items:center;
+  gap:7px;
+  height:30px;
+  padding:0 11px;
+  border-radius:999px;
+  background:var(--panel-3);
+  border:1px solid var(--line);
+  font-size:12px;
+  font-weight:500;
+  color:var(--text-2);
+  white-space:nowrap;
+  transition:background .14s ease,border-color .14s ease,color .14s ease;
+}
+.topbar-status:hover,
+.topbar-status.is-open{
+  background:#17171a;
+  border-color:rgba(255,255,255,.18);
+  color:var(--text);
+}
+.topbar-caret{
+  color:var(--text-3);
+  transition:transform .16s ease;
+}
+.topbar-status.is-open .topbar-caret{
+  transform:rotate(180deg);
+}
+
+.topbar-popover{
+  position:absolute;
+  top:calc(100% + 8px);
+  right:0;
+  z-index:80;
+  width:308px;
+  background:#0d0d10;
+  border:1px solid rgba(255,255,255,.14);
+  border-radius:14px;
+  box-shadow:0 24px 64px rgba(0,0,0,.78);
+  overflow:hidden;
+  user-select:none;
+}
+.pop-sec{
+  padding:12px 14px;
+  border-bottom:1px solid var(--line-soft);
+}
+.pop-status-line{
+  display:flex;
+  align-items:center;
+  gap:8px;
+}
+.pop-status-label{
+  font-size:13px;
+  font-weight:600;
+  color:var(--text);
+}
+.pop-badge{
+  margin-left:auto;
+  height:20px;
+  padding:0 8px;
+  border-radius:999px;
+  display:inline-flex;
+  align-items:center;
+  font-size:11px;
+  color:var(--text-2);
+  background:rgba(255,255,255,.07);
+  border:1px solid rgba(255,255,255,.08);
+}
+.pop-btn-row{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  margin-top:10px;
+}
+.pop-action{
+  flex:1 1 0;
+  height:30px;
+  padding:0 10px;
+  border-radius:8px;
+  border:1px solid rgba(255,255,255,.12);
+  background:#151519;
+  color:var(--text);
+  font-size:12px;
+  font-weight:500;
+  white-space:nowrap;
+  transition:background .14s ease,border-color .14s ease;
+}
+.pop-action:hover:not(:disabled){
+  background:#1e1e24;
+  border-color:rgba(255,255,255,.24);
+}
+.pop-action.is-primary{
+  background:var(--accent);
+  border-color:var(--accent);
+  color:#001320;
+  font-weight:600;
+}
+.pop-action.is-primary:hover:not(:disabled){
+  filter:brightness(1.08);
+}
+.pop-action.is-warn{
+  background:rgba(245,166,35,.16);
+  border-color:rgba(245,166,35,.48);
+  color:#fcd34d;
+}
+.pop-action.is-warn:hover:not(:disabled){
+  background:rgba(245,166,35,.24);
+}
+.pop-action:disabled{
+  opacity:.45;
+  cursor:not-allowed;
+}
+
+.pop-row-head{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  margin-bottom:8px;
+}
+.pop-sec-label{
+  font-size:12px;
+  font-weight:500;
+  color:var(--text-2);
+}
+.pop-sec-hint{
+  font-size:11px;
+  color:var(--text-3);
+}
+.pop-mode-seg{
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  gap:3px;
+  padding:3px;
+  border-radius:9px;
+  background:#151518;
+  border:1px solid var(--line-soft);
+}
+.pop-mode-seg button{
+  height:28px;
+  border-radius:6px;
+  font-size:12px;
+  font-weight:500;
+  color:var(--text-3);
+  transition:background .14s ease,color .14s ease;
+}
+.pop-mode-seg button:hover:not(:disabled){
+  color:var(--text);
+}
+.pop-mode-seg button[aria-pressed="true"]{
+  background:rgba(41,151,255,.18);
+  color:var(--accent-soft);
+  box-shadow:inset 0 0 0 1px rgba(41,151,255,.35);
+}
+.pop-mode-seg button:disabled{
+  opacity:.45;
+  cursor:not-allowed;
+}
+
+.pop-toggles{
+  display:flex;
+  flex-direction:column;
+  gap:11px;
+}
+.pop-toggle-row{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+}
+.pop-toggle-copy{
+  display:flex;
+  flex-direction:column;
+  min-width:0;
+}
+.pop-toggle-copy span{
+  font-size:13px;
+  color:var(--text);
+  line-height:1.3;
+}
+.pop-toggle-copy small{
+  font-size:11px;
+  color:var(--text-3);
+  margin-top:1px;
+}
+.topbar-popover .switch{
+  width:38px;
+  height:22px;
+  border-radius:11px;
+  flex:0 0 38px;
+}
+.topbar-popover .switch span{
+  width:16px;
+  height:16px;
+  top:2px;
+  left:2px;
+}
+.topbar-popover .switch[aria-checked="true"] span{
+  transform:translateX(16px);
+}
+
+.pop-foot{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  padding:10px 14px;
+  background:rgba(255,255,255,.02);
+}
+.pop-foot-btn{
+  height:26px;
+  padding:0 10px;
+  border-radius:7px;
+  border:1px solid var(--line);
+  background:transparent;
+  color:var(--text-2);
+  font-size:12px;
+  transition:background .14s ease,color .14s ease,border-color .14s ease;
+}
+.pop-foot-btn:hover{
+  background:rgba(255,255,255,.06);
+  border-color:rgba(255,255,255,.2);
+  color:var(--text);
+}
+.pop-foot-link{
+  font-size:12px;
+  font-weight:500;
+  color:var(--accent-soft);
+  padding:4px 4px;
+  border-radius:6px;
+}
+.pop-foot-link:hover{
+  color:#fff;
+}
+
+/* 分享卡片按钮 */
+.topbar-share{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  height:30px;
+  padding:0 11px;
+  border-radius:999px;
+  background:var(--panel-3);
+  border:1px solid var(--line);
+  color:var(--text-2);
+  font-size:12px;
+  font-weight:500;
+  white-space:nowrap;
+  transition:background .14s ease,border-color .14s ease,color .14s ease;
+}
+.topbar-share:hover{
+  background:#17171a;
+  border-color:rgba(255,255,255,.2);
+  color:var(--text);
+}
+
+/* Windows 窗口控制按钮 */
+.tb-controls{
+  display:flex;
+  align-items:stretch;
+  height:100%;
+  margin-left:4px;
+}
 .tb-btn{
-  width:42px;height:100%;display:grid;place-items:center;
-  color:#b9b9c0;background:transparent;border-radius:0;
+  width:44px;
+  height:100%;
+  display:grid;
+  place-items:center;
+  color:#b9b9c0;
+  background:transparent;
+  border-radius:0;
   transition:background .12s ease,color .12s ease;
 }
 .tb-btn:hover{background:rgba(255,255,255,.09);color:#fff}

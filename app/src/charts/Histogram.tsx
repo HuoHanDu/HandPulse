@@ -84,10 +84,9 @@ export function Histogram({ chart, empty, onReadout }: Props) {
   if (!log) {
     for (let v = 0; v <= ymax + 0.001; v += step) yTicks.push(Number(v.toFixed(6)));
   } else {
-    [1, 10, 100, 1000, 10000].forEach(t => {
-      if (Math.log10(t + 1) > ymax) return;
+    for (let t = 1; Math.log10(t + 1) <= ymax + 1e-9; t *= 10) {
       yTicks.push(t);
-    });
+    }
   }
   const bars = vals.map((val, i) => {
     const frac = empty ? 0 : (log ? Math.log10(val + 1) / ymax : val / ymax);
@@ -113,7 +112,7 @@ export function Histogram({ chart, empty, onReadout }: Props) {
           <>
             <text x={W - mg.r} y={mg.t - 10} textAnchor="end" fontSize="12" fill="#8a94a1">纵轴为对数刻度（1–{nf(max)}）</text>
             {yTicks.map(t => {
-              const yy = mg.t + ph - (Math.log10(t) / ymax) * ph;
+              const yy = mg.t + ph - (Math.log10(t + 1) / ymax) * ph;
               return (
                 <g key={t}>
                   <line x1={mg.l} y1={yy.toFixed(1)} x2={W - mg.r} y2={yy.toFixed(1)} stroke="#1b1e23" />

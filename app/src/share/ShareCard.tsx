@@ -1,5 +1,5 @@
 import { forwardRef, useMemo } from 'react';
-import { KEYS } from '../keyboard/layout';
+import { KEYS, displayKey } from '../keyboard/layout';
 import type { ShareCardData } from './loadShareCard';
 import { formatDuration, formatKm } from './loadShareCard';
 
@@ -201,7 +201,7 @@ export const ShareCard = forwardRef<SVGSVGElement, Props>(function ShareCard({ d
 
       <text x={64} y={contentY - 7} fill={MUTED} fontSize={9} letterSpacing="2">键盘热区</text>
       <text x={hasApps ? 714 : 1016} y={contentY - 7} textAnchor={hasApps ? 'start' : 'end'} fill={FAINT} fontSize={9} letterSpacing="1">
-        {data.keys.length ? `最高 ${topKeys[0]?.label ?? '—'} · ${topKeys[0]?.count.toLocaleString('en-US') ?? 0} 次` : '暂无按键'}
+        {data.keys.length ? `最高 ${topKeys[0] ? displayKey(topKeys[0].label) : '—'} · ${topKeys[0]?.count.toLocaleString('en-US') ?? 0} 次` : '暂无按键'}
       </text>
       <HeatStrip keys={data.keys} x={64} y={contentY} width={heatW} height={heatH} />
 
@@ -212,7 +212,7 @@ export const ShareCard = forwardRef<SVGSVGElement, Props>(function ShareCard({ d
           {topKeys.map((k, i) => (
             <g key={k.label} transform={`translate(748,${contentY + 18 + i * 47})`}>
               <text x={0} y={0} fill={FAINT} fontFamily={MONO} fontSize={9}>0{i + 1}</text>
-              <text x={27} y={0} fill={INK} fontFamily={SANS} fontSize={12}>{k.label}</text>
+              <text x={27} y={0} fill={INK} fontFamily={SANS} fontSize={12}>{displayKey(k.label)}</text>
               <rect x={27} y={10} width={180} height={3} fill="rgba(255,255,255,0.09)" />
               <rect x={27} y={10} width={180 * Math.min(1, k.count / maxKey)} height={3} fill={BLUE} />
               <text x={268} y={0} textAnchor="end" fill={INK} fontFamily={MONO} fontSize={11}>
@@ -230,7 +230,7 @@ export const ShareCard = forwardRef<SVGSVGElement, Props>(function ShareCard({ d
           {topKeys.map((k, i) => (
             <g key={k.label} transform={`translate(64,${lowerY + 24 + i * 48})`}>
               <text x={0} y={0} fill={FAINT} fontFamily={MONO} fontSize={9}>0{i + 1}</text>
-              <text x={28} y={0} fill={INK} fontFamily={SANS} fontSize={12}>{k.label}</text>
+              <text x={28} y={0} fill={INK} fontFamily={SANS} fontSize={12}>{displayKey(k.label)}</text>
               <rect x={28} y={10} width={310} height={3} fill="rgba(255,255,255,0.09)" />
               <rect x={28} y={10} width={310 * Math.min(1, k.count / maxKey)} height={3} fill={BLUE} />
               <text x={404} y={0} textAnchor="end" fill={INK} fontFamily={MONO} fontSize={11}>
@@ -245,7 +245,7 @@ export const ShareCard = forwardRef<SVGSVGElement, Props>(function ShareCard({ d
           <text x={1016} y={lowerY + 28} textAnchor="end" fill={INK} fontFamily={MONO} fontSize={12}>{adRate}%</text>
           {topPairs.map((p, i) => (
             <g key={p.a + p.b} transform={`translate(0,${lowerY + 60 + i * 29})`}>
-              <text x={520} y={0} fill="#b8c1cc" fontSize={11}>{truncate(p.a, 8)} + {truncate(p.b, 8)}</text>
+              <text x={520} y={0} fill="#b8c1cc" fontSize={11}>{truncate(displayKey(p.a), 8)} + {truncate(displayKey(p.b), 8)}</text>
               <line x1={650} y1={-4} x2={920} y2={-4} stroke="#343b45" strokeDasharray="1 4" />
               <text x={1016} y={0} textAnchor="end" fill={INK} fontFamily={MONO} fontSize={11}>
                 {p.count.toLocaleString('en-US')} 次
@@ -278,7 +278,7 @@ export const ShareCard = forwardRef<SVGSVGElement, Props>(function ShareCard({ d
           <text x={1016} y={lowerY + 28} textAnchor="end" fill={INK} fontFamily={MONO} fontSize={12}>{adRate}%</text>
           {topPairs.map((p, i) => (
             <g key={p.a + p.b} transform={`translate(0,${lowerY + 60 + i * 29})`}>
-              <text x={520} y={0} fill="#b8c1cc" fontSize={11}>{truncate(p.a, 8)} + {truncate(p.b, 8)}</text>
+              <text x={520} y={0} fill="#b8c1cc" fontSize={11}>{truncate(displayKey(p.a), 8)} + {truncate(displayKey(p.b), 8)}</text>
               <line x1={650} y1={-4} x2={920} y2={-4} stroke="#343b45" strokeDasharray="1 4" />
               <text x={1016} y={0} textAnchor="end" fill={INK} fontFamily={MONO} fontSize={11}>
                 {p.count.toLocaleString('en-US')} 次
@@ -337,14 +337,17 @@ export const ShareCard = forwardRef<SVGSVGElement, Props>(function ShareCard({ d
           <text x={64} y={dayY} fill={MUTED} fontSize={9} letterSpacing="2">本周节奏</text>
           <text x={1016} y={dayY} textAnchor="end" fill={FAINT} fontSize={9} letterSpacing="1">每日操作次数</text>
           {data.days.map((d, i) => {
-            const barH = 78 * d.actions / maxDay;
+            const maxBarH = 78;
+            const barH = d.actions > 0 ? Math.max(2, maxBarH * d.actions / maxDay) : 0;
+            const baselineY = 14 + maxBarH;
+            const barY = baselineY - barH;
             return (
               <g key={i} transform={`translate(${64 + i * 138},${dayY + 24})`}>
-                <text x={0} y={0} fill={MUTED} fontFamily={MONO} fontSize={8}>
+                <text x={59} y={barY - 6} textAnchor="middle" fill={MUTED} fontFamily={MONO} fontSize={8}>
                   {(d.actions / 1000).toFixed(1)}k
                 </text>
-                <rect x={0} y={10} width={118} height={barH} fill="rgba(76,141,255,0.45)" />
-                <text x={59} y={barH + 26} textAnchor="middle" fill={FAINT} fontSize={8}>{d.label}</text>
+                <rect x={0} y={barY} width={118} height={barH} fill="rgba(76,141,255,0.45)" />
+                <text x={59} y={baselineY + 16} textAnchor="middle" fill={FAINT} fontSize={8}>{d.label}</text>
               </g>
             );
           })}

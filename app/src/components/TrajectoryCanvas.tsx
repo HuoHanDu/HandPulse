@@ -25,6 +25,8 @@ const BUCKETS = 24;
 const GRID = 48;
 /** 平移/缩放后至少留在视口内的屏幕像素，避免内容被拖丢。 */
 const KEEP_VISIBLE = 80;
+/** 相邻采样点间隔超过该阈值（ms）视为暂停/休眠断点，不画跨屏飞线。 */
+export const TRACE_GAP_MS = 3000;
 
 const START_COLOR = '#35d0a5';
 const END_COLOR = '#ff9f0a';
@@ -145,9 +147,11 @@ export interface TrajectoryCanvasProps {
   fitMode: 'all' | 'screen';
   /** 缩放倍数（相对适配视图）变化回调。 */
   onZoomChange?: (zoom: number) => void;
+  /** 画布主动切换适配模式（如双击适配内容）时通知父组件同步。 */
+  onFitModeChange?: (mode: 'all' | 'screen') => void;
 }
 
-export function TrajectoryCanvas({ points, layout, progress, fitKey, fitMode, onZoomChange }: TrajectoryCanvasProps) {
+export function TrajectoryCanvas({ points, layout, progress, fitKey, fitMode, onZoomChange, onFitModeChange }: TrajectoryCanvasProps) {
   const { ref: wrapRef, w, h } = useSize<HTMLDivElement>();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const viewRef = useRef<View>({ scale: 1, tx: 0, ty: 0 });
@@ -196,9 +200,9 @@ export function TrajectoryCanvas({ points, layout, progress, fitKey, fitMode, on
   const computeFitRef = useRef(computeFit);
   computeFitRef.current = computeFit;
 
-  /** 把视图限制在屏幕（或内容）范围附近：至少保留 KEEP_VISIBLE 像素可见。 */
+  /** 把视图限制在内容（屏幕 ∪ 轨迹，若无则回退屏幕）范围附近：至少保留 KEEP_VISIBLE 像素可见。 */
   const clampView = useCallback((view: View): View => {
-    const box = screenBox ?? contentBox;
+    const box = contentBox ?? screenBox;
     if (!box || w <= 0 || h <= 0) return view;
     const keepX = Math.min(KEEP_VISIBLE, Math.max(24, w * 0.12));
     const keepY = Math.min(KEEP_VISIBLE, Math.max(24, h * 0.12));
@@ -329,6 +333,7 @@ export function TrajectoryCanvas({ points, layout, progress, fitKey, fitMode, on
     const paths: Path2D[] = [];
     for (let i = 0; i < BUCKETS; i++) paths.push(new Path2D());
     const addSeg = (a: TracePoint, b: TracePoint) => {
+      if (b.ts - a.ts > TRACE_GAP_MS) return;
       const t = Math.min(1, Math.max(0, (b.ts - timeSpan.start) / span));
       const bi = Math.min(BUCKETS - 1, Math.max(0, Math.floor(t * BUCKETS)));
       const path = paths[bi];
@@ -463,6 +468,7 @@ export function TrajectoryCanvas({ points, layout, progress, fitKey, fitMode, on
     const fit = computeFitRef.current('all');
     fitRef.current = fit;
     viewRef.current = fit;
+    onFitModeChange?.('all');
     onZoomChange?.(1);
     drawRef.current();
   };
