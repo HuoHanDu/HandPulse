@@ -6,6 +6,7 @@
 //! - 实时帧出口失败时只清空订阅，采集线程继续跑；
 //! - 暂停时丢弃事件并清空 pressed，恢复后不会出现“卡住的键”。
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::time::Instant;
@@ -35,7 +36,7 @@ pub struct Shared {
     /// 是否记录鼠标轨迹（用户显式开启；默认关闭）。
     pub trace_enabled: AtomicBool,
     /// 待发送的轨迹点；由 helper 会话循环抽空。
-    pub trace_buf: Mutex<Vec<TracePoint>>,
+    pub trace_buf: Mutex<VecDeque<TracePoint>>,
     /// 缓冲满/未连接时丢弃的轨迹点数。
     pub trace_dropped: AtomicU64,
     pub started: Instant,
@@ -57,7 +58,7 @@ impl Shared {
             shutdown_request: AtomicBool::new(false),
             shutdown_ack: AtomicBool::new(false),
             trace_enabled: AtomicBool::new(false),
-            trace_buf: Mutex::new(Vec::new()),
+            trace_buf: Mutex::new(VecDeque::new()),
             trace_dropped: AtomicU64::new(0),
             started: Instant::now(),
         })

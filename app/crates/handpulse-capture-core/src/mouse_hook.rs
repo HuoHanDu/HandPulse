@@ -6,28 +6,25 @@
 #![cfg(windows)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW,
-    TranslateMessage, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 use super::{MouseBtn, RawEvent, Shared};
 
-static HOOK_TX: OnceLock<Mutex<Option<Sender<RawEvent>>>> = OnceLock::new();
+static HOOK_TX: OnceLock<Sender<RawEvent>> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
-}
-
-fn sender() -> &'static Mutex<Option<Sender<RawEvent>>> {
-    HOOK_TX.get_or_init(|| Mutex::new(None))
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -36,9 +33,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         let data = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         let at = Instant::now();
         let button = |btn: MouseBtn, down: bool| {
-            if let Ok(guard) = sender().lock()
-                && let Some(tx) = guard.as_ref()
-            {
+            if let Some(tx) = HOOK_TX.get() {
                 let _ = tx.try_send(RawEvent::Button { btn, down, at });
             }
         };
@@ -62,11 +57,9 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     button(btn, down);
                 }
             }
-            WM_MOUSEWHEEL => {
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let delta = ((data.mouseData >> 16) as u16) as i16;
-                if let Ok(guard) = sender().lock()
-                    && let Some(tx) = guard.as_ref()
-                {
+                if let Some(tx) = HOOK_TX.get() {
                     let _ = tx.try_send(RawEvent::Wheel { delta, at });
                 }
             }
@@ -77,9 +70,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 }
 
 pub fn run(_shared: Arc<Shared>, tx: Sender<RawEvent>) {
-    if let Ok(mut slot) = sender().lock() {
-        *slot = Some(tx);
-    }
+    let _ = HOOK_TX.set(tx);
     let hook = match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(hook_proc), None, 0) } {
         Ok(hook) => hook,
         Err(err) => {
@@ -91,7 +82,7 @@ pub fn run(_shared: Arc<Shared>, tx: Sender<RawEvent>) {
     let mut msg = MSG::default();
     loop {
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        if !ret.as_bool() {
+        if ret.0 <= 0 {
             break;
         }
         unsafe {
@@ -99,6 +90,6 @@ pub fn run(_shared: Arc<Shared>, tx: Sender<RawEvent>) {
             DispatchMessageW(&msg);
         }
     }
-    let _ = hook;
+    let _ = unsafe { UnhookWindowsHookEx(hook) };
     ACTIVE.store(false, Ordering::Relaxed);
 }

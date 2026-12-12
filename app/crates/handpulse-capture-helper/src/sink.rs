@@ -94,6 +94,9 @@ impl LiveSink for PipeLiveSink {
     }
 }
 
+/// 合并实时帧时 `grid` / `move_grid` 的最大条目数，防止持续背压导致帧超过 MAX_FRAME_LEN（4MB）。
+const MAX_COALESCED_GRID_LEN: usize = 2048;
+
 /// 合并两帧实时增量；所有字段都是“本帧新增”，因此加法即可。
 fn merge_live(mut prev: LiveFrame, next: LiveFrame) -> LiveFrame {
     prev.keys = merge_counts(prev.keys, &next.keys);
@@ -104,8 +107,8 @@ fn merge_live(mut prev: LiveFrame, next: LiveFrame) -> LiveFrame {
     prev.wheel[1] = prev.wheel[1].saturating_add(next.wheel[1]);
     prev.dx = prev.dx.saturating_add(next.dx);
     prev.dy = prev.dy.saturating_add(next.dy);
-    prev.grid.extend(next.grid);
-    prev.move_grid.extend(next.move_grid);
+    extend_capped(&mut prev.grid, next.grid, MAX_COALESCED_GRID_LEN);
+    extend_capped(&mut prev.move_grid, next.move_grid, MAX_COALESCED_GRID_LEN);
     prev.pairs = merge_counts(prev.pairs, &next.pairs);
     prev.pair_gap = merge_counts(prev.pair_gap, &next.pair_gap);
     prev.apps = merge_apps(prev.apps, next.apps);
@@ -113,6 +116,14 @@ fn merge_live(mut prev: LiveFrame, next: LiveFrame) -> LiveFrame {
     prev.ts = next.ts.max(prev.ts);
     prev.seq = next.seq;
     prev
+}
+
+fn extend_capped(target: &mut Vec<(u8, u8)>, extra: Vec<(u8, u8)>, cap: usize) {
+    if target.len() >= cap {
+        return;
+    }
+    let remaining = cap - target.len();
+    target.extend(extra.into_iter().take(remaining));
 }
 
 fn merge_counts<K: Eq + Hash + Copy>(base: Vec<(K, u32)>, extra: &[(K, u32)]) -> Vec<(K, u32)> {
@@ -236,5 +247,18 @@ mod tests {
         assert_eq!(second.clicks, [3, 0, 0, 0, 0]);
         assert_eq!(second.dx, 11);
         let _ = KbPayload::default();
+    }
+
+    #[test]
+    fn merge_live_caps_grid_and_move_grid_len() {
+        let mut a = live_frame(1, 10, 0, 0);
+        a.grid = vec![(1, 2); MAX_COALESCED_GRID_LEN - 10];
+        a.move_grid = vec![(3, 4); MAX_COALESCED_GRID_LEN];
+        let mut b = live_frame(2, 10, 0, 0);
+        b.grid = vec![(5, 6); 500];
+        b.move_grid = vec![(7, 8); 500];
+        let merged = merge_live(a, b);
+        assert_eq!(merged.grid.len(), MAX_COALESCED_GRID_LEN);
+        assert_eq!(merged.move_grid.len(), MAX_COALESCED_GRID_LEN);
     }
 }

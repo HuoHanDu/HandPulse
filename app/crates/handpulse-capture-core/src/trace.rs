@@ -56,8 +56,8 @@ pub trait TraceSink: Send + Sync {
 
 /// 纯函数：是否需要记录一个新的轨迹点。
 ///
-/// 规则：第一次采样总是记录；之后间隔 ≥ [`TRACE_MIN_INTERVAL_MS`] 或位移
-/// ≥ [`TRACE_MIN_DISTANCE_PX`] 才记录，避免 1kHz 鼠标把库撑爆。
+/// 规则：第一次采样总是记录；之后必须同时满足间隔 ≥ [`TRACE_MIN_INTERVAL_MS`]
+/// 且位移 ≥ [`TRACE_MIN_DISTANCE_PX`] 才记录，避免静止/微抖或 1kHz 鼠标把库撑爆。
 pub fn trace_should_sample(
     last_ts: Option<i64>,
     last_pos: Option<(i32, i32)>,
@@ -67,8 +67,8 @@ pub fn trace_should_sample(
     let (Some(last_ts), Some((last_x, last_y))) = (last_ts, last_pos) else {
         return true;
     };
-    if now_ts.saturating_sub(last_ts) >= TRACE_MIN_INTERVAL_MS {
-        return true;
+    if now_ts.saturating_sub(last_ts) < TRACE_MIN_INTERVAL_MS {
+        return false;
     }
     let dx = (pos.0 - last_x) as f64;
     let dy = (pos.1 - last_y) as f64;
@@ -107,34 +107,34 @@ mod tests {
     }
 
     #[test]
-    fn sample_when_enough_time_passed() {
+    fn requires_both_interval_and_distance() {
+        // 时间够且位移够 -> 采样
         assert!(trace_should_sample(
+            Some(1000),
+            Some((10, 10)),
+            1000 + TRACE_MIN_INTERVAL_MS,
+            (14, 10)
+        ));
+        // 时间够但零位移 -> 不采样
+        assert!(!trace_should_sample(
             Some(1000),
             Some((10, 10)),
             1000 + TRACE_MIN_INTERVAL_MS,
             (10, 10)
         ));
+        // 时间够但位移不足 -> 不采样
+        assert!(!trace_should_sample(
+            Some(1000),
+            Some((10, 10)),
+            1000 + TRACE_MIN_INTERVAL_MS,
+            (12, 10)
+        ));
+        // 位移够但间隔不足 -> 不采样
         assert!(!trace_should_sample(
             Some(1000),
             Some((10, 10)),
             1000 + TRACE_MIN_INTERVAL_MS - 1,
-            (11, 10)
-        ));
-    }
-
-    #[test]
-    fn sample_when_moved_enough() {
-        assert!(trace_should_sample(
-            Some(1000),
-            Some((10, 10)),
-            1001,
-            (14, 10)
-        ));
-        assert!(!trace_should_sample(
-            Some(1000),
-            Some((10, 10)),
-            1001,
-            (12, 10)
+            (30, 10)
         ));
     }
 }

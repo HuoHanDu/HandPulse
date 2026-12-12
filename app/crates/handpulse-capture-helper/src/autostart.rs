@@ -163,12 +163,9 @@ fn xml_escape(value: &str) -> String {
 pub fn register_task(with_logon: bool) -> Result<(), HelperError> {
     let exe = std::env::current_exe()
         .map_err(|e| HelperError::Internal(format!("无法定位采集组件路径：{e}")))?;
-    // UserId 优先用 SID：中文计算机名/用户名在 GBK 控制台输出里会被 UTF-8 解码破坏，
-    // 直接写用户名会得到非法 XML 值（schtasks 报 (10,31):UserId:）。
-    // Task Scheduler 的 XML 支持 SID，且 SID 是纯 ASCII，最稳。
+    // UserId 直接用 Win32 进程令牌查询到的用户 SID（纯 ASCII，避免中文用户名/编码与外部命令依赖）。
     let user = current_user_sid()
-        .map(Ok)
-        .unwrap_or_else(current_user_name)?;
+        .ok_or_else(|| HelperError::Internal("无法通过系统令牌获取当前用户 SID".into()))?;
     let xml = task_xml(&exe.to_string_lossy(), &user, with_logon);
     // 日志沿用各自的 CLI 名字，方便按模式排查（登录任务仍是 "configure-autostart"）。
     let mode = if with_logon {
@@ -177,19 +174,25 @@ pub fn register_task(with_logon: bool) -> Result<(), HelperError> {
         "register-capture-task"
     };
     crate::diag::log(format!(
-        "{mode} with_logon={with_logon} exe={} user={user}",
-        exe.display()
+        "{mode} with_logon={with_logon} exe={}",
+        crate::diag::redact_path(&exe)
     ));
-    let xml_path =
-        std::env::temp_dir().join(format!("handpulse-capture-task-{}.xml", std::process::id()));
-    write_utf16_file(&xml_path, &xml)
+    let tmp_dir = admin_tmp_dir()?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let xml_path = tmp_dir.join(format!(
+        "handpulse-capture-task-{}-{nanos}.xml",
+        std::process::id()
+    ));
+    write_utf16_file_new(&xml_path, &xml)
         .map_err(|e| HelperError::Internal(format!("写入任务配置失败：{e}")))?;
     let args = create_args(&xml_path.to_string_lossy());
     let out = run_schtasks(&args);
     let _ = std::fs::remove_file(&xml_path);
     let out = out.map_err(|e| HelperError::Internal(format!("无法调用任务计划程序：{e}")))?;
     if !out.status.success() {
-        crate::diag::log(format!("task xml that failed:\n{xml}"));
         return Err(HelperError::Internal(format!(
             "注册计划任务失败：{}",
             output_message(&out)
@@ -241,6 +244,44 @@ pub fn remove() -> Result<(), HelperError> {
     Err(HelperError::Internal("仅 Windows 支持计划任务".into()))
 }
 
+#[cfg(windows)]
+fn system32_exe(name: &str) -> std::path::PathBuf {
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if len > 0 && len < buf.len() {
+        let dir = String::from_utf16_lossy(&buf[..len]);
+        std::path::PathBuf::from(dir).join(name)
+    } else if let Some(root) = std::env::var_os("SystemRoot") {
+        std::path::PathBuf::from(root).join("System32").join(name)
+    } else {
+        std::path::PathBuf::from(r"C:\Windows\System32").join(name)
+    }
+}
+
+/// 管理员专用临时目录：`%ProgramData%\HandPulse\tmp`，收紧 ACL 为仅 SYSTEM / Administrators。
+#[cfg(windows)]
+fn admin_tmp_dir() -> Result<std::path::PathBuf, HelperError> {
+    let base = std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    let dir = base.join("HandPulse").join("tmp");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| HelperError::Internal(format!("创建临时目录失败：{e}")))?;
+    let args: Vec<std::ffi::OsString> = vec![
+        dir.clone().into_os_string(),
+        "/inheritance:r".into(),
+        "/grant:r".into(),
+        "*S-1-5-18:(OI)(CI)(F)".into(),
+        "*S-1-5-32-544:(OI)(CI)(F)".into(),
+    ];
+    let _ = hidden_command(&system32_exe("icacls.exe"))
+        .args(&args)
+        .output();
+    Ok(dir)
+}
+
 /// 收紧计划任务文件 ACL。
 ///
 /// `%SystemRoot%\System32\Tasks\<task>` 是任务定义文件：
@@ -250,13 +291,7 @@ pub fn remove() -> Result<(), HelperError> {
 /// 失败只记录日志，不影响任务本身（任务仍然可用）。
 #[cfg(windows)]
 pub fn harden_task_acl() {
-    let Some(root) = std::env::var_os("SystemRoot") else {
-        return;
-    };
-    let task_file = std::path::PathBuf::from(root)
-        .join("System32")
-        .join("Tasks")
-        .join(CAPTURE_TASK);
+    let task_file = system32_exe("Tasks").join(CAPTURE_TASK);
     if !task_file.is_file() {
         return;
     }
@@ -272,7 +307,10 @@ pub fn harden_task_acl() {
         "*S-1-5-32-544:(F)".into(),
     ];
     args.push(format!("*{sid}:(R)").into());
-    match hidden_command("icacls.exe").args(&args).output() {
+    match hidden_command(&system32_exe("icacls.exe"))
+        .args(&args)
+        .output()
+    {
         Ok(output) if output.status.success() => {
             crate::diag::log("task acl hardened");
         }
@@ -286,20 +324,10 @@ pub fn harden_task_acl() {}
 
 #[cfg(windows)]
 fn current_user_sid() -> Option<String> {
-    let output = hidden_command("whoami.exe")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = decode_console(&output.stdout);
-    // 输出形如："domain\\user","S-1-5-21-...-1001"
-    let sid = text.split(',').nth(1)?.trim().trim_matches('"').to_string();
-    sid.starts_with("S-1-").then_some(sid)
+    handpulse_capture_ipc::security::current_user_sid().ok()
 }
 
-/// 把控制台程序的输出按系统 OEM 代码页解码（whoami / schtasks 都是 OEM 输出）。
+/// 把控制台程序的输出按系统 OEM 代码页解码（schtasks / icacls 都是 OEM 输出）。
 #[cfg(windows)]
 fn decode_console(bytes: &[u8]) -> String {
     use windows::Win32::Globalization::{
@@ -327,7 +355,7 @@ fn decode_console(bytes: &[u8]) -> String {
 }
 
 #[cfg(windows)]
-fn hidden_command(program: &str) -> std::process::Command {
+fn hidden_command(program: &Path) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(program);
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -343,10 +371,8 @@ fn task_exists(task: &str) -> Result<bool, HelperError> {
 
 #[cfg(windows)]
 fn run_schtasks(args: &[String]) -> std::io::Result<std::process::Output> {
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new("schtasks.exe")
+    hidden_command(&system32_exe("schtasks.exe"))
         .args(args)
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
 }
 
@@ -368,32 +394,18 @@ fn output_message(out: &std::process::Output) -> String {
 }
 
 #[cfg(windows)]
-fn current_user_name() -> Result<String, HelperError> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("whoami.exe")
-        .creation_flags(0x0800_0000)
-        .output()
-        .map_err(|e| HelperError::Internal(format!("无法获取当前用户名：{e}")))?;
-    if !out.status.success() {
-        return Err(HelperError::Internal(format!(
-            "无法获取当前用户名：{}",
-            output_message(&out)
-        )));
-    }
-    let user = decode_console(&out.stdout).trim().to_string();
-    if user.is_empty() {
-        return Err(HelperError::Internal("当前用户名为空".into()));
-    }
-    Ok(user)
-}
+fn write_utf16_file_new(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
 
-#[cfg(windows)]
-fn write_utf16_file(path: &Path, text: &str) -> std::io::Result<()> {
     let mut bytes = vec![0xFF, 0xFE];
     for unit in text.encode_utf16() {
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
-    std::fs::write(path, bytes)
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(&bytes)
 }
 
 #[cfg(test)]

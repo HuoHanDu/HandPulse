@@ -1,7 +1,9 @@
 //! 前台窗口 exe 识别：只取进程 basename，不读窗口标题。
 //!
-//! 默认关闭；由设置页显式开启。结果缓存 1 秒，避免对每个输入事件都做
-//! OpenProcess / QueryFullProcessImageName。
+//! 统计功能默认关闭；由设置页显式开启。
+//! 隐私保护（[`is_sensitive_foreground`]）始终生效，即使前台统计关闭也不记录密码管理器、
+//! 锁屏、凭据框与屏幕键盘期间的键鼠输入，且不记录/持久化进程名。
+//! 缓存按 `HWND` 键入（附带 2 秒兜底 TTL），避免窗口切换后的 1 秒内误归因。
 
 #![cfg(windows)]
 
@@ -22,78 +24,126 @@ use windows::core::PWSTR;
 
 const GRID_W: i32 = 32;
 const GRID_H: i32 = 18;
+const CACHE_FALLBACK_TTL: Duration = Duration::from_secs(2);
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
 struct Cache {
+    hwnd_raw: isize,
     checked_at: Instant,
-    app: Option<String>,
+    exe_name: Option<String>,
+    is_sensitive: bool,
 }
 
 fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(|| {
         Mutex::new(Cache {
-            checked_at: Instant::now() - Duration::from_secs(2),
-            app: None,
+            hwnd_raw: 0,
+            checked_at: Instant::now() - CACHE_FALLBACK_TTL,
+            exe_name: None,
+            is_sensitive: false,
         })
     })
 }
 
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
+    if let Ok(mut c) = cache().lock() {
+        c.hwnd_raw = 0;
+        if !enabled {
+            c.exe_name = None;
+        }
+    }
 }
 
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// 系统壳/锁屏/已知敏感程序不参与统计。
-fn is_ignored(name: &str) -> bool {
+/// 敏感前台程序（锁屏/UAC/凭据框/屏幕键盘/密码管理器）：始终触发隐私保护，跳过输入采集。
+fn is_sensitive_exe(name: &str) -> bool {
     matches!(
         name,
         "lockapp.exe"
             | "logonui.exe"
             | "consent.exe"
             | "winlogon.exe"
-            | "csrss.exe"
-            | "dwm.exe"
-            | "searchhost.exe"
-            | "shellexperiencehost.exe"
-            | "startmenuexperiencehost.exe"
+            | "credentialuibroker.exe"
+            | "osk.exe"
+            | "tabtip.exe"
             | "keepass.exe"
             | "keepassxc.exe"
             | "1password.exe"
             | "bitwarden.exe"
             | "lastpass.exe"
+            | "enpass.exe"
+            | "dashlane.exe"
+            | "nordpass.exe"
+            | "roboform.exe"
     )
 }
 
-/// 当前前台 exe basename；缓存 1 秒。权限不足/锁屏/敏感程序返回 None。
+/// 系统壳/锁屏/已知敏感程序不参与前台应用统计。
+fn is_ignored(name: &str) -> bool {
+    is_sensitive_exe(name)
+        || matches!(
+            name,
+            "csrss.exe"
+                | "dwm.exe"
+                | "searchhost.exe"
+                | "shellexperiencehost.exe"
+                | "startmenuexperiencehost.exe"
+        )
+}
+
+/// 始终生效的隐私保护：当前前台是否处于锁屏、凭据框、屏幕键盘或密码管理器。
+///
+/// 即使 [`enabled()`] 为 `false` 也会工作，且不会记录、返回或持久化进程名。
+pub fn is_sensitive_foreground() -> bool {
+    current_cached(enabled()).1
+}
+
+/// 当前前台 exe basename；按 HWND 缓存（附带 2 秒兜底 TTL）。权限不足/锁屏/敏感程序返回 None。
 pub fn current_app() -> Option<String> {
     if !enabled() {
         return None;
     }
-    let mut c = cache().lock().ok()?;
-    if c.checked_at.elapsed() < Duration::from_secs(1) {
-        return c.app.clone();
-    }
-    c.checked_at = Instant::now();
-    c.app = query_foreground();
-    c.app.clone()
+    current_cached(true).0
 }
 
-fn query_foreground() -> Option<String> {
+fn current_cached(keep_name: bool) -> (Option<String>, bool) {
     let hwnd: HWND = unsafe { GetForegroundWindow() };
-    if hwnd.0.is_null() {
-        return None;
+    let hwnd_raw = hwnd.0 as isize;
+    if hwnd_raw == 0 {
+        return (None, false);
     }
+    let Ok(mut c) = cache().lock() else {
+        return (None, false);
+    };
+    if c.hwnd_raw == hwnd_raw && c.checked_at.elapsed() < CACHE_FALLBACK_TTL {
+        return (
+            if keep_name { c.exe_name.clone() } else { None },
+            c.is_sensitive,
+        );
+    }
+    let (exe_name, is_sensitive) = query_foreground_info(hwnd, keep_name);
+    c.hwnd_raw = hwnd_raw;
+    c.checked_at = Instant::now();
+    c.exe_name = if keep_name { exe_name.clone() } else { None };
+    c.is_sensitive = is_sensitive;
+    (exe_name, is_sensitive)
+}
+
+fn query_foreground_info(hwnd: HWND, keep_name: bool) -> (Option<String>, bool) {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid == 0 {
-        return None;
+        return (None, false);
     }
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return (None, false);
+    };
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
     let result = unsafe {
@@ -105,15 +155,25 @@ fn query_foreground() -> Option<String> {
         )
     };
     let _ = unsafe { CloseHandle(handle) };
-    result.ok()?;
-    let path = String::from_utf16_lossy(&buf[..len as usize]);
-    let name = Path::new(&path)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_lowercase())?;
-    if name.is_empty() || is_ignored(&name) {
-        return None;
+    if result.is_err() {
+        return (None, false);
     }
-    Some(name)
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    let Some(name) = Path::new(&path)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_lowercase())
+    else {
+        return (None, false);
+    };
+    if name.is_empty() {
+        return (None, false);
+    }
+    let sensitive = is_sensitive_exe(&name);
+    if !keep_name || is_ignored(&name) {
+        (None, sensitive)
+    } else {
+        (Some(name), sensitive)
+    }
 }
 
 /// 当前光标在前台窗口客户区中的归一化网格（32×18，客户端坐标，不含标题栏/边框）。

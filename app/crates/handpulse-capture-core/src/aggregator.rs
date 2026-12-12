@@ -41,6 +41,15 @@ const STREAK_GAP_MS: u64 = 5000;
 const MOUSE_TOKEN_BASE: u16 = 104;
 const PAIR_WINDOW_MS: u64 = 350;
 const RECENT_CAP: usize = 8;
+/// 单次按键按住时长上限（60s），同时用于定期清理丢失抬起事件的卡键。
+const MAX_HOLD_MS: u64 = 60_000;
+const STUCK_KEY_TTL: Duration = Duration::from_secs(60);
+/// `first_min` 未设置哨兵（避免 `00:00` 即 0 分钟被误判为未设置）。
+const UNSET_MIN: u32 = u32::MAX;
+/// 前台应用活跃时长门限：最近 30 秒内有输入才计入前台时长，避免 AFK 虚增。
+const APP_ACTIVE_IDLE_MS: u64 = 30_000;
+const MOVE_SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
+const MOVE_LINE_IDLE_RESET: Duration = Duration::from_millis(500);
 
 struct RecentInput {
     token: u16,
@@ -70,6 +79,11 @@ fn foreground_current() -> Option<String> {
 }
 
 #[cfg(windows)]
+fn is_sensitive_foreground() -> bool {
+    foreground::is_sensitive_foreground()
+}
+
+#[cfg(windows)]
 fn foreground_client_grid() -> Option<(u8, u8)> {
     foreground::cursor_grid_in_client().map(|(x, y)| (x as u8, y as u8))
 }
@@ -77,6 +91,11 @@ fn foreground_client_grid() -> Option<(u8, u8)> {
 #[cfg(not(windows))]
 fn foreground_current() -> Option<String> {
     None
+}
+
+#[cfg(not(windows))]
+fn is_sensitive_foreground() -> bool {
+    false
 }
 
 #[cfg(not(windows))]
@@ -120,7 +139,6 @@ impl FrameAcc {
 struct BucketAcc {
     ts: i64,
     granularity: u32,
-    start: Instant,
     counts: HashMap<u16, u32>,
     hold_sum: HashMap<u16, u64>,
     hold_max: HashMap<u16, u64>,
@@ -146,7 +164,6 @@ impl Default for BucketAcc {
         Self {
             ts: 0,
             granularity: 60,
-            start: Instant::now(),
             counts: HashMap::new(),
             hold_sum: HashMap::new(),
             hold_max: HashMap::new(),
@@ -170,16 +187,15 @@ impl Default for BucketAcc {
 }
 
 impl BucketAcc {
-    fn new(granularity: u32, now: Instant) -> Self {
+    fn new(granularity: u32) -> Self {
         Self {
             ts: align_ts(granularity),
             granularity,
-            start: now,
             ..Self::default()
         }
     }
-    fn reset(&mut self, granularity: u32, now: Instant) {
-        *self = Self::new(granularity, now);
+    fn reset(&mut self, granularity: u32) {
+        *self = Self::new(granularity);
     }
 
     fn has_kb(&self) -> bool {
@@ -303,7 +319,6 @@ pub struct Aggregator {
     pub last_event_ms: u64,
     pub seconds: VecDeque<SecondSample>,
     pub buckets: VecDeque<Bucket>,
-    current_bucket: Bucket,
     second_acc: SecondSample,
     second_start: Instant,
     session_start: Instant,
@@ -387,8 +402,14 @@ fn now_secs() -> i64 {
 }
 
 fn new_session_id() -> u64 {
-    // 进程内唯一；重启后 id 不同，允许同一分钟的不完整桶合并。
-    now_ms() ^ ((std::process::id() as u64) << 32)
+    // 进程内唯一且非 0；重启后 id 不同，允许同一分钟的不完整桶合并。
+    let id = now_ms() ^ ((std::process::id() as u64) << 32);
+    if id == 0 { 1 } else { id }
+}
+
+fn advance_session_id(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 { 1 } else { next }
 }
 
 fn minute_of_day_now() -> u32 {
@@ -430,7 +451,7 @@ impl Aggregator {
             hold_sum: [0; KEY_COUNT],
             hold_max: [0; KEY_COUNT],
             hold_n: [0; KEY_COUNT],
-            first_min: [0; KEY_COUNT],
+            first_min: [UNSET_MIN; KEY_COUNT],
             last_min: [0; KEY_COUNT],
             clicks: [0; 5],
             wheel: [0; 2],
@@ -449,13 +470,12 @@ impl Aggregator {
             last_event_ms: 0,
             seconds: VecDeque::with_capacity(SECOND_CAP),
             buckets: VecDeque::new(),
-            current_bucket: Bucket::default(),
             second_acc: SecondSample::default(),
             second_start: now,
             session_start: now,
             last_flush: now,
             frame: FrameAcc::default(),
-            bucket: BucketAcc::new(granularity, now),
+            bucket: BucketAcc::new(granularity),
             last_key_at: None,
             last_input_at: None,
             last_move_sample: None,
@@ -481,10 +501,15 @@ impl Aggregator {
         if paused && !self.paused {
             self.pressed.clear();
             self.recent.clear();
-            // 暂停会跨过一段未知轨迹：恢复后不要用旧格子连线。
+            // 暂停会跨过一段未知轨迹：恢复后不要用旧格子连线，并清空待发轨迹。
             self.last_move_cell = None;
             self.last_app_move_cell = None;
             self.last_app_move_app = None;
+            self.trace_last_ts = None;
+            self.trace_last_pos = None;
+            if let Some(shared) = &self.trace_shared {
+                shared.trace_buf.lock().clear();
+            }
         }
         self.paused = paused;
     }
@@ -500,7 +525,7 @@ impl Aggregator {
         self.hold_sum = [0; KEY_COUNT];
         self.hold_max = [0; KEY_COUNT];
         self.hold_n = [0; KEY_COUNT];
-        self.first_min = [0; KEY_COUNT];
+        self.first_min = [UNSET_MIN; KEY_COUNT];
         self.last_min = [0; KEY_COUNT];
         self.clicks = [0; 5];
         self.wheel = [0; 2];
@@ -520,18 +545,27 @@ impl Aggregator {
         self.frame.reset();
         self.seconds.clear();
         self.buckets.clear();
-        self.current_bucket = Bucket::default();
         self.second_start = now;
         self.session_start = now;
         self.last_key_at = None;
         self.last_input_at = None;
         self.recent.clear();
         self.last_move_sample = None;
+        self.last_move_cell = None;
+        self.last_app_move_cell = None;
+        self.last_app_move_app = None;
+        self.trace_last_ts = None;
+        self.trace_last_pos = None;
+        if let Some(shared) = &self.trace_shared {
+            shared.trace_buf.lock().clear();
+        }
+        #[cfg(windows)]
+        super::gamepad::reset_counts();
         self.speed_window_px = 0.0;
         self.speed_window_start = now;
         self.streak_start = None;
         self.longest_streak_ms = 0;
-        self.bucket.reset(self.granularity, now);
+        self.bucket.reset(self.granularity);
     }
 
     fn record_pair(&mut self, token: u16, at: Instant) {
@@ -667,6 +701,9 @@ impl Aggregator {
         let Some((x, y)) = mouse_cursor_pos() else {
             return;
         };
+        if self.trace_last_pos == Some((x, y)) {
+            return;
+        }
         if !trace_should_sample(self.trace_last_ts, self.trace_last_pos, now_ts, (x, y)) {
             return;
         }
@@ -674,15 +711,25 @@ impl Aggregator {
         self.trace_last_pos = Some((x, y));
         let mut buf = shared.trace_buf.lock();
         if buf.len() >= TRACE_BUFFER_CAP {
-            buf.remove(0);
+            buf.pop_front();
             shared.trace_dropped.fetch_add(1, Ordering::Relaxed);
         }
-        buf.push(TracePoint { ts: now_ts, x, y });
+        buf.push_back(TracePoint { ts: now_ts, x, y });
     }
 
     fn record_app_duration(&mut self, now: Instant) {
         #[cfg(windows)]
         if foreground::enabled() {
+            let idle_limit = Duration::from_millis(APP_ACTIVE_IDLE_MS);
+            let active = self
+                .last_input_at
+                .is_some_and(|last| now.saturating_duration_since(last) <= idle_limit)
+                || self
+                    .last_move_sample
+                    .is_some_and(|last| now.saturating_duration_since(last) <= idle_limit);
+            if !active {
+                return;
+            }
             let elapsed = now.saturating_duration_since(self.last_flush).as_millis() as u64;
             if elapsed > 0
                 && let Some(app) = foreground::current_app()
@@ -715,6 +762,21 @@ impl Aggregator {
         if self.paused {
             return;
         }
+        if is_sensitive_foreground() {
+            if let RawEvent::Key {
+                key_id: Some(id),
+                down: false,
+                ..
+            } = ev
+            {
+                self.pressed.remove(&id);
+            }
+            self.recent.clear();
+            self.last_move_cell = None;
+            self.last_app_move_cell = None;
+            self.last_app_move_app = None;
+            return;
+        }
         self.last_event_ms = now_ms();
         if self.frame.event_ats.len() < MAX_EVENT_ATS {
             let at = match ev {
@@ -737,12 +799,16 @@ impl Aggregator {
             } => {
                 let Some(id) = key_id else {
                     let _ = unmapped;
-                    self.unmapped += 1;
+                    if down {
+                        self.unmapped += 1;
+                    }
                     return;
                 };
                 let id = id as usize;
                 if id >= KEY_COUNT {
-                    self.unmapped += 1;
+                    if down {
+                        self.unmapped += 1;
+                    }
                     return;
                 }
                 if down {
@@ -756,7 +822,7 @@ impl Aggregator {
                     }
                     self.counts[id] += 1;
                     let minute = minute_of_day_now();
-                    if self.first_min[id] == 0 {
+                    if self.first_min[id] == UNSET_MIN {
                         self.first_min[id] = minute;
                     }
                     self.last_min[id] = minute;
@@ -768,7 +834,8 @@ impl Aggregator {
                     if chorded {
                         bucket.chord += 1;
                     }
-                    let ts = now_secs();
+                    // 对齐到分钟边界，避免落盘时间戳暴露秒级按键节奏。
+                    let ts = (now_secs() / 60) * 60;
                     bucket.first.entry(id as u16).or_insert(ts);
                     bucket.last.insert(id as u16, ts);
                     if let Some(prev) = self.last_key_at {
@@ -780,7 +847,8 @@ impl Aggregator {
                     self.record_app_key(id as u16);
                     self.touch_input(at);
                 } else if let Some(start) = self.pressed.remove(&(id as u16)) {
-                    let hold = at.duration_since(start).as_millis() as u64;
+                    let hold = (at.saturating_duration_since(start).as_millis() as u64)
+                        .min(MAX_HOLD_MS);
                     self.hold_sum[id] += hold;
                     self.hold_n[id] += 1;
                     if hold > self.hold_max[id] {
@@ -826,14 +894,13 @@ impl Aggregator {
                     self.wheel[0] += 1;
                     self.bucket.wheel[0] += 1;
                     self.frame.wheel[0] += 1;
+                    self.record_app_wheel();
                 }
                 while self.wheel_accum <= -120 {
                     self.wheel_accum += 120;
                     self.wheel[1] += 1;
                     self.bucket.wheel[1] += 1;
                     self.frame.wheel[1] += 1;
-                }
-                if delta != 0 {
                     self.record_app_wheel();
                 }
                 self.touch_input(at);
@@ -848,14 +915,24 @@ impl Aggregator {
                 self.frame.move_px += dist;
                 self.record_app_move(dist);
                 // 移动热力采样：50ms 一次，避免高频鼠标事件里频繁 GetCursorPos。
-                // 0.9.30 起相邻采样点之间补线（线段栅格化），快速移动不再断点。
+                // 0.9.30 起相邻采样点之间补线（线段栅格化），快速移动不再断点；
+                // 空闲超过 500ms 重置起点，且跳过已计过的起点格 prev 避免重复计数。
                 if self.last_move_sample.is_none_or(|last| {
-                    at.saturating_duration_since(last) >= Duration::from_millis(50)
+                    at.saturating_duration_since(last) >= MOVE_SAMPLE_INTERVAL
                 }) && let Some((gx, gy)) = cursor_grid()
                 {
+                    if self.last_move_sample.is_some_and(|last| {
+                        at.saturating_duration_since(last) > MOVE_LINE_IDLE_RESET
+                    }) {
+                        self.last_move_cell = None;
+                        self.last_app_move_cell = None;
+                        self.last_app_move_app = None;
+                    }
                     let current = (gx, gy);
-                    let cells = match self.last_move_cell {
-                        Some(prev) if prev != current => grid_line(prev, current),
+                    let cells: Vec<(u8, u8)> = match self.last_move_cell {
+                        Some(prev) if prev != current => {
+                            grid_line(prev, current).into_iter().skip(1).collect()
+                        }
                         _ => vec![current],
                     };
                     for (cx, cy) in &cells {
@@ -871,8 +948,10 @@ impl Aggregator {
                     if let Some((agx, agy)) = foreground_client_grid() {
                         let app = foreground_app_name();
                         let same_app = app.is_some() && app == self.last_app_move_app;
-                        let app_cells = match (same_app, self.last_app_move_cell) {
-                            (true, Some(prev)) if prev != (agx, agy) => grid_line(prev, (agx, agy)),
+                        let app_cells: Vec<(u8, u8)> = match (same_app, self.last_app_move_cell) {
+                            (true, Some(prev)) if prev != (agx, agy) => {
+                                grid_line(prev, (agx, agy)).into_iter().skip(1).collect()
+                            }
                             _ => vec![(agx, agy)],
                         };
                         for (cx, cy) in app_cells {
@@ -946,7 +1025,10 @@ impl Aggregator {
                 }
             }
         }
-        self.bucket.reset(self.granularity, Instant::now());
+        self.bucket.reset(self.granularity);
+        // 每次关闭桶后推进 session_id，确保同一分钟因暂停/复位/改粒度产生的
+        // 下一个不完整桶拥有不同 session_id，落库时按增量合并而不是被当作重放丢弃。
+        self.session_id = advance_session_id(self.session_id);
         self.recent.clear();
         *shared.live_bucket.lock() = Some(self.bucket.current());
     }
@@ -956,7 +1038,7 @@ impl Aggregator {
         let now = Instant::now();
         let paused = shared.paused.load(Ordering::Relaxed);
         if paused {
-            if self.bucket.has_kb() || self.bucket.has_mouse() {
+            if self.bucket.has_kb() || self.bucket.has_mouse() || self.bucket.has_pad() {
                 self.close_bucket(shared);
             }
             self.frame.reset();
@@ -967,11 +1049,15 @@ impl Aggregator {
             return;
         }
 
+        // 清理超过 60s 未抬起的残留按键（例如 UAC/窗口切换丢失 key-up），防止永久卡键。
+        self.pressed
+            .retain(|_, start| now.saturating_duration_since(*start) <= STUCK_KEY_TTL);
+
         self.record_app_duration(now);
 
         // 峰值速度按 100ms 窗口计算，避免两次相邻 flush 间隔过小导致 px/s 虚高
         self.speed_window_px += self.frame.move_px;
-        let win = now.duration_since(self.speed_window_start);
+        let win = now.saturating_duration_since(self.speed_window_start);
         if win >= Duration::from_millis(100) {
             let speed = self.speed_window_px / win.as_secs_f64();
             self.peak_speed = self.peak_speed.max(speed);
@@ -984,7 +1070,10 @@ impl Aggregator {
         }
 
         for at in self.frame.event_ats.drain(..) {
-            let ms = now.duration_since(at).as_millis().min(u32::MAX as u128) as u32;
+            let ms = now
+                .saturating_duration_since(at)
+                .as_millis()
+                .min(u32::MAX as u128) as u32;
             if self.latencies.len() >= LATENCY_CAP {
                 self.latencies.pop_front();
             }
@@ -1041,7 +1130,7 @@ impl Aggregator {
         self.second_acc.clicks += frame.clicks.iter().sum::<u32>();
         self.second_acc.wheel += (frame.wheel[0] + frame.wheel[1]).max(0) as u32;
         self.second_acc.move_px += self.frame.move_px;
-        if now.duration_since(self.second_start) >= Duration::from_secs(1) {
+        if now.saturating_duration_since(self.second_start) >= Duration::from_secs(1) {
             let sample = std::mem::take(&mut self.second_acc);
             if self.seconds.len() >= SECOND_CAP {
                 self.seconds.pop_front();
@@ -1050,25 +1139,14 @@ impl Aggregator {
             self.second_start = now;
         }
 
-        self.current_bucket.keys += frame.keys.iter().map(|(_, d)| *d as u64).sum::<u64>();
-        self.current_bucket.clicks += frame.clicks.iter().map(|v| *v as u64).sum::<u64>();
-        self.current_bucket.wheel += (frame.wheel[0] + frame.wheel[1]).max(0) as u64;
-        self.current_bucket.move_px += self.frame.move_px;
-        if now.duration_since(self.bucket.start) >= Duration::from_secs(1) {
-            if self.buckets.len() >= 10 {
-                self.buckets.pop_front();
-            }
-            self.buckets.push_back(self.current_bucket.clone());
-            self.current_bucket = Bucket::default();
-        }
-
-        // 桶边界
+        // 桶边界（含时钟回拨保护：now_s < bucket.ts 时也干净滚桶）
         let wanted = shared.bucket_seconds.load(Ordering::Relaxed);
+        let now_s = now_secs();
         if wanted != self.granularity {
             self.close_bucket(shared);
             self.granularity = wanted;
-            self.bucket.reset(wanted, now);
-        } else if now_secs() >= self.bucket.ts + self.granularity as i64 {
+            self.bucket.reset(wanted);
+        } else if now_s >= self.bucket.ts + self.granularity as i64 || now_s < self.bucket.ts {
             self.close_bucket(shared);
         }
         *shared.live_bucket.lock() = Some(self.bucket.current());

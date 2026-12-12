@@ -357,7 +357,7 @@ fn flush_trace(outbound: &Outbound, shared: &Shared) {
         if buf.is_empty() {
             return;
         }
-        std::mem::take(&mut *buf)
+        Vec::from(std::mem::take(&mut *buf))
     };
     if let Some(chunk) = TraceChunk::from_points(points) {
         let _ = outbound.try_send(HelperMessage::Trace(chunk));
@@ -447,7 +447,7 @@ impl StateTicker {
                                 if buf.is_empty() {
                                     None
                                 } else {
-                                    Some(std::mem::take(&mut *buf))
+                                    Some(Vec::from(std::mem::take(&mut *buf)))
                                 }
                             };
                             if let Some(points) = points

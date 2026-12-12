@@ -150,9 +150,17 @@ fn run() -> Result<ExitCode, String> {
                 config.simulate,
                 config.client_timeout.as_secs()
             );
+            let accept_deadline = std::time::Instant::now() + config.client_timeout;
             // 客户端校验失败（陌生进程连管道）只重试等待，不能让 helper 退出：
-            // 否则同用户任意进程连一次管道就能打断采集（DoS）。
+            // 否则同用户任意进程连一次管道就能打断采集（DoS）；但总等待时间受限于 client_timeout，
+            // 防止非特权进程反复连接将 helper 永久吊活。
             let result = loop {
+                let remaining =
+                    accept_deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break Err(HelperError::ClientTimeout);
+                }
+                options.client_timeout = remaining;
                 match run_helper(&options) {
                     Ok(outcome) => break Ok(outcome),
                     Err(HelperError::ClientRejected) => {
@@ -175,9 +183,12 @@ fn run() -> Result<ExitCode, String> {
                     Ok(ExitCode::SUCCESS)
                 }
                 Err(err) => {
-                    let code = exit_code_for(&err);
                     say!("[handpulse-capture] {err}");
-                    Ok(ExitCode::from(code))
+                    if err.is_expected_end() {
+                        Ok(ExitCode::SUCCESS)
+                    } else {
+                        Ok(ExitCode::from(exit_code_for(&err)))
+                    }
                 }
             }
         }
@@ -185,10 +196,10 @@ fn run() -> Result<ExitCode, String> {
 }
 
 fn exit_code_for(err: &HelperError) -> u8 {
-    match err {
-        HelperError::AlreadyRunning => 2,
-        HelperError::ClientTimeout | HelperError::HelloTimeout => 3,
-        _ => 1,
+    if err.is_expected_end() {
+        0
+    } else {
+        1
     }
 }
 
@@ -293,7 +304,7 @@ fn print_help() {
 /// 单实例：同名命名互斥量；进程存活期间持有（不 CloseHandle）。
 #[cfg(windows)]
 fn acquire_single_instance() -> bool {
-    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::core::{HSTRING, PCWSTR};
 
@@ -304,7 +315,13 @@ fn acquire_single_instance() -> bool {
             let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
             !already
         }
-        Err(_) => true,
+        Err(err) => {
+            // 高权限实例已持有同名互斥量时，普通权限 CreateMutexW 会报 ERROR_ACCESS_DENIED，
+            // 必须视为已有实例在运行。
+            let denied = (err.code().0 as u32) == (0x8007_0000 | ERROR_ACCESS_DENIED.0)
+                || unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+            !denied
+        }
     }
 }
 

@@ -277,12 +277,25 @@ pub struct CurrentBucket {
     pub mouse: MousePayload,
 }
 
+/// 单桶解压后的最大允许体积（16 MiB），防止恶意/损坏 zstd 流造成 OOM。
+const MAX_DECODED_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let json = serde_json::to_vec(value).context("payload JSON 序列化失败")?;
     zstd::stream::encode_all(&json[..], 3).context("payload zstd 压缩失败")
 }
 
 pub fn decode<T: for<'de> Deserialize<'de>>(blob: &[u8]) -> Result<T> {
-    let json = zstd::stream::decode_all(blob).context("payload zstd 解压失败")?;
+    use std::io::Read;
+
+    let decoder = zstd::stream::read::Decoder::new(blob).context("payload zstd 解压初始化失败")?;
+    let mut json = Vec::new();
+    decoder
+        .take((MAX_DECODED_PAYLOAD_BYTES + 1) as u64)
+        .read_to_end(&mut json)
+        .context("payload zstd 解压失败")?;
+    if json.len() > MAX_DECODED_PAYLOAD_BYTES {
+        anyhow::bail!("payload zstd 解压体积超过上限（>{MAX_DECODED_PAYLOAD_BYTES} 字节）");
+    }
     serde_json::from_slice(&json).context("payload JSON 反序列化失败")
 }

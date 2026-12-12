@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// 纯函数：判断客户端镜像是否可信（大小写不敏感；允许 helper 自己，供 echo 工具使用）。
+/// 纯函数：判断客户端镜像是否可信（大小写不敏感；release 只允许主程序，debug/test 额外允许 helper 供测试工具使用）。
 pub fn is_expected_client(actual: &Path, main_exe: &Path, helper_exe: &Path) -> bool {
     fn normalize(path: &Path) -> String {
         path.to_string_lossy()
@@ -23,7 +23,16 @@ pub fn is_expected_client(actual: &Path, main_exe: &Path, helper_exe: &Path) -> 
             .to_lowercase()
     }
     let actual = normalize(actual);
-    actual == normalize(main_exe) || actual == normalize(helper_exe)
+    if actual == normalize(main_exe) {
+        return true;
+    }
+    #[cfg(any(debug_assertions, test))]
+    if actual == normalize(helper_exe) {
+        return true;
+    }
+    #[cfg(not(any(debug_assertions, test)))]
+    let _ = helper_exe;
+    false
 }
 
 /// 读取指定进程的镜像路径。
@@ -72,8 +81,8 @@ pub fn verify_client(pid: u32) -> Result<(), String> {
     } else {
         Err(format!(
             "拒绝未知客户端：{}（只允许 {}）",
-            actual.display(),
-            main.display()
+            crate::diag::redact_path(&actual),
+            crate::diag::redact_path(&main)
         ))
     }
 }

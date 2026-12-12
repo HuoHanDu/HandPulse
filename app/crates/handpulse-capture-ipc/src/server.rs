@@ -6,7 +6,9 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW};
 use windows::Win32::System::Pipes::{
@@ -41,7 +43,7 @@ impl PipeServer {
         let handle = unsafe {
             CreateNamedPipeW(
                 PCWSTR(wide.as_ptr()),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 PIPE_BUFFER,
@@ -71,7 +73,7 @@ impl PipeServer {
 
     /// 等待客户端连接；超时返回 [`IpcError::ClientTimeout`]。
     pub fn accept(mut self, timeout: Duration) -> Result<PipeConnection, IpcError> {
-        let event = unsafe { CreateEventW(None, false, false, None) }?;
+        let event = unsafe { CreateEventW(None, true, false, None) }?;
         let mut overlapped = OVERLAPPED {
             hEvent: event,
             ..Default::default()

@@ -36,7 +36,7 @@ impl Drop for PipeSecurity {
 /// 生成 helper 管道用的 SECURITY_ATTRIBUTES。
 pub(crate) fn pipe_security() -> Result<PipeSecurity, IpcError> {
     let sid = current_user_sid_string()?;
-    let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})");
+    let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})");
     let sddl_wide = HSTRING::from(sddl);
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     unsafe {
@@ -57,6 +57,11 @@ pub(crate) fn pipe_security() -> Result<PipeSecurity, IpcError> {
         attributes,
         descriptor,
     })
+}
+
+/// 读取当前进程令牌的用户 SID 字符串（例如 `S-1-5-21-...-1001`）。
+pub fn current_user_sid() -> Result<String, IpcError> {
+    current_user_sid_string()
 }
 
 fn current_user_sid_string() -> Result<String, IpcError> {

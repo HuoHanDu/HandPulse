@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use windows::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 use crate::IpcError;
@@ -75,6 +75,16 @@ impl PipeConnection {
         Ok(pid)
     }
 
+    /// 通过 `GetNamedPipeServerProcessId` 读取内核认证的服务端 PID（客户端防伪造管道校验用）。
+    pub fn query_server_pid(&self) -> Result<u32, IpcError> {
+        let mut pid = 0u32;
+        unsafe { GetNamedPipeServerProcessId(self.pipe.0, &mut pid)? };
+        if pid == 0 {
+            return Err(IpcError::Internal("服务端 PID 为 0".into()));
+        }
+        Ok(pid)
+    }
+
     pub fn split(self) -> Result<(FrameReader, FrameWriter), IpcError> {
         let reader = FrameReader::new(self.pipe.clone(), self.client_pid)?;
         let writer = FrameWriter::new(self.pipe)?;
@@ -92,7 +102,7 @@ pub struct FrameReader {
 
 impl FrameReader {
     fn new(pipe: Arc<PipeHandle>, client_pid: u32) -> Result<Self, IpcError> {
-        let event = unsafe { CreateEventW(None, false, false, None) }?;
+        let event = unsafe { CreateEventW(None, true, false, None) }?;
         Ok(Self {
             pipe,
             decoder: FrameDecoder::new(),
@@ -166,7 +176,7 @@ pub struct FrameWriter {
 
 impl FrameWriter {
     fn new(pipe: Arc<PipeHandle>) -> Result<Self, IpcError> {
-        let event = unsafe { CreateEventW(None, false, false, None) }?;
+        let event = unsafe { CreateEventW(None, true, false, None) }?;
         Ok(Self { pipe, event })
     }
 
@@ -244,10 +254,13 @@ fn wait_and_finish(
         unsafe {
             let _ = CancelIoEx(handle, Some(overlapped as *const _));
         }
-        let mut cancelled = 0u32;
-        // 必须等取消完成，避免栈上的 OVERLAPPED 先失效。
-        unsafe {
-            let _ = GetOverlappedResult(handle, overlapped, &mut cancelled, true);
+        let mut transferred = 0u32;
+        // 必须等取消完成，避免栈上的 OVERLAPPED 先失效；
+        // 若 I/O 在 CancelIoEx 生效前已完成并传输了字节，必须返回给调用方，
+        // 否则丢弃已读/已写字节会破坏后续帧边界。
+        let result = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, true) };
+        if result.is_ok() && transferred > 0 {
+            return Ok(transferred as usize);
         }
         return Err(match direction {
             Direction::Read => IpcError::ReadTimeout,

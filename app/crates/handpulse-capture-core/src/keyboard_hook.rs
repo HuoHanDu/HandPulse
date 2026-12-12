@@ -1,36 +1,36 @@
-//! 全局低级键盘钩子：作为 Raw Input 的键盘兜底。
+//! 全局低级键盘钩子：桌面层物理键采集。
 //!
 //! 游戏全屏或独占输入时，后台 Raw Input 可能收不到键盘；WH_KEYBOARD_LL
-//! 在桌面层仍能拿到物理键。Raw Input 继续保留，聚合器会合并重复的按下沿。
+//! 在桌面层仍能拿到物理键。当本钩子活跃时，Raw Input 跳过键盘事件，避免双源竞态。
 
 #![cfg(windows)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW,
-    TranslateMessage, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 use super::keymap::Keymap;
 use super::{RawEvent, Shared};
 
 const LLKHF_EXTENDED: u32 = 0x01;
+const VK_PAUSE: u32 = 0x13;
+const VK_NUMLOCK: u32 = 0x90;
+const VK_PACKET: u32 = 0xE7;
 
-static HOOK_TX: OnceLock<Mutex<Option<Sender<RawEvent>>>> = OnceLock::new();
+static HOOK_TX: OnceLock<Sender<RawEvent>> = OnceLock::new();
 static KEYMAP: OnceLock<Arc<Keymap>> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
-}
-
-fn sender() -> &'static Mutex<Option<Sender<RawEvent>>> {
-    HOOK_TX.get_or_init(|| Mutex::new(None))
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -39,14 +39,20 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         let data = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
         let up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
-        if down || up {
+        if (down || up) && data.scanCode != 0 && data.vkCode != VK_PACKET {
             let at = Instant::now();
-            let extended = data.flags.0 & LLKHF_EXTENDED != 0;
-            let scan = data.scanCode.min(u16::MAX as u32) as u16;
+            // WH_KEYBOARD_LL 对 NumLock / Pause 的 LLKHF_EXTENDED 标志与 qwerty-104.json 相反，
+            // 按虚拟键码显式规范化。
+            let (scan, extended) = match data.vkCode {
+                VK_NUMLOCK => (0x45u16, false),
+                VK_PAUSE => (0x45u16, true),
+                _ => (
+                    data.scanCode.min(u16::MAX as u32) as u16,
+                    data.flags.0 & LLKHF_EXTENDED != 0,
+                ),
+            };
             let key_id = KEYMAP.get().and_then(|km| km.id_for(scan, extended));
-            if let Ok(guard) = sender().lock()
-                && let Some(tx) = guard.as_ref()
-            {
+            if let Some(tx) = HOOK_TX.get() {
                 let _ = tx.try_send(RawEvent::Key {
                     key_id,
                     down,
@@ -61,9 +67,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 
 pub fn run(_shared: Arc<Shared>, tx: Sender<RawEvent>, keymap: Arc<Keymap>) {
     let _ = KEYMAP.set(keymap);
-    if let Ok(mut slot) = sender().lock() {
-        *slot = Some(tx);
-    }
+    let _ = HOOK_TX.set(tx);
     let hook = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0) } {
         Ok(hook) => hook,
         Err(err) => {
@@ -75,7 +79,7 @@ pub fn run(_shared: Arc<Shared>, tx: Sender<RawEvent>, keymap: Arc<Keymap>) {
     let mut msg = MSG::default();
     loop {
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        if !ret.as_bool() {
+        if ret.0 <= 0 {
             break;
         }
         unsafe {
@@ -83,6 +87,6 @@ pub fn run(_shared: Arc<Shared>, tx: Sender<RawEvent>, keymap: Arc<Keymap>) {
             DispatchMessageW(&msg);
         }
     }
-    let _ = hook;
+    let _ = unsafe { UnhookWindowsHookEx(hook) };
     ACTIVE.store(false, Ordering::Relaxed);
 }

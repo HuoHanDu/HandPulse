@@ -1,14 +1,16 @@
 //! 诊断日志 + 无控制台启动支持。
 //!
 //! helper 是 GUI 子系统程序：计划任务 / `runas` 启动时不应该弹出 cmd 窗口。
-//! 代价是没有控制台，所以关键事件写到
-//! `%LOCALAPPDATA%\HandPulse\logs\capture-helper.log`；
+//! 代价是没有控制台，所以关键事件写到诊断日志：
+//! - 提升权限（管理员）时写入 `%ProgramData%\HandPulse\logs\capture-helper.log`，
+//!   避免写入普通用户可写的 `%LOCALAPPDATA%` 引发 NTFS junction/symlink 提权；
+//! - 普通权限时写入 `%LOCALAPPDATA%\HandPulse\logs\capture-helper.log`；
 //! 从命令行启动（父进程有控制台）时再把标准输出/错误接回控制台，
 //! 保留 `--help` / `--echo-test` 的可用性。
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -17,10 +19,83 @@ static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static CONSOLE: AtomicBool = AtomicBool::new(false);
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// 日志目录：`%LOCALAPPDATA%\HandPulse\logs`。
+/// 当前进程是否处于管理员提升令牌（Win32 `TokenElevation`）。
+#[cfg(windows)]
+fn is_process_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn is_process_elevated() -> bool {
+    false
+}
+
+/// 脱敏路径中的用户目录前缀（`%USERPROFILE%`），避免日志泄露明文用户名。
+pub fn redact_path(path: &Path) -> String {
+    redact_user_profile(&path.display().to_string())
+}
+
+fn redact_user_profile(text: &str) -> String {
+    let Ok(profile) = std::env::var("USERPROFILE") else {
+        return text.to_string();
+    };
+    if profile.is_empty() {
+        return text.to_string();
+    }
+    let norm_profile = profile.replace('/', "\\");
+    let norm_text = text.replace('/', "\\");
+    let p_len = norm_profile.len();
+    if norm_text.len() >= p_len
+        && norm_text.is_char_boundary(p_len)
+        && norm_text[..p_len].eq_ignore_ascii_case(&norm_profile)
+    {
+        return format!("%USERPROFILE%{}", &norm_text[p_len..]);
+    }
+    let extended_prefix = format!(r"\\?\{norm_profile}");
+    let ep_len = extended_prefix.len();
+    if norm_text.len() >= ep_len
+        && norm_text.is_char_boundary(ep_len)
+        && norm_text[..ep_len].eq_ignore_ascii_case(&extended_prefix)
+    {
+        return format!(r"\\?\%USERPROFILE%{}", &norm_text[ep_len..]);
+    }
+    text.to_string()
+}
+
+/// 日志目录：提权时 `%ProgramData%\HandPulse\logs`，普通权限时 `%LOCALAPPDATA%\HandPulse\logs`。
 pub fn log_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(|value| PathBuf::from(value).join("HandPulse").join("logs"))
+    if is_process_elevated() {
+        let base = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        Some(base.join("HandPulse").join("logs"))
+    } else {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|value| PathBuf::from(value).join("HandPulse").join("logs"))
+    }
 }
 
 /// 初始化日志与 panic 钩子；重复调用无副作用。
@@ -35,16 +110,14 @@ pub fn init() {
         return;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let exe = std::env::current_exe()
+        .map(|p| redact_path(&p))
+        .unwrap_or_else(|e| format!("<{e}>"));
     log(format!(
-        "start pid={} exe={} args={args:?} user={}\\{}",
+        "start pid={} elevated={} exe={exe} args={args:?}",
         std::process::id(),
-        std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|e| format!("<{e}>")),
-        std::env::var("USERDOMAIN").unwrap_or_default(),
-        std::env::var("USERNAME").unwrap_or_default(),
+        is_process_elevated(),
     ));
-    log(format!("whoami: {}", whoami()));
 
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -141,29 +214,4 @@ fn rotate(path: &PathBuf) {
     if too_big {
         let _ = fs::rename(path, path.with_extension("log.1"));
     }
-}
-
-#[cfg(windows)]
-fn whoami() -> String {
-    use std::os::windows::process::CommandExt;
-    let output = std::process::Command::new("whoami.exe")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output();
-    match output {
-        Ok(output) if output.status.success() => {
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        }
-        Ok(output) => format!("whoami 退出码 {:?}", output.status.code()),
-        Err(err) => format!("whoami 失败：{err}"),
-    }
-}
-
-#[cfg(not(windows))]
-fn whoami() -> String {
-    format!(
-        "{}\\{}",
-        std::env::var("USERDOMAIN").unwrap_or_default(),
-        std::env::var("USERNAME").unwrap_or_default()
-    )
 }
