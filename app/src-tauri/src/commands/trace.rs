@@ -47,9 +47,13 @@ pub async fn get_trajectory(
     state: State<'_, CaptureHandle>,
 ) -> Result<TrajectoryView, String> {
     let db = get_db(&state)?;
+    // 先快照未落盘的内存轨迹点，再查 SQLite：与 hp-writer 先落库再 drain 配合，保证无可见性空洞。
+    let pending = state.pending_trace.lock().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let conn = db.open_read().map_err(|e| format!("打开数据库失败：{e}"))?;
-        trace::query_range(&conn, start_ts, end_ts, max_points, since_ts).map_err(|e| e.to_string())
+        db.with_read_conn(|conn| {
+            trace::query_range_with_pending(conn, start_ts, end_ts, max_points, since_ts, &pending)
+        })
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("查询线程失败：{e}"))?
@@ -65,6 +69,7 @@ pub fn clear_trajectory(state: State<'_, CaptureHandle>) -> Result<(), String> {
         let _ = state.sync_trace_enabled(false);
     }
     state.shared.trace_buf.lock().clear();
+    state.pending_trace.lock().clear();
     let result = state.clear_trajectory();
     if was_enabled {
         let _ = state.sync_trace_enabled(true);

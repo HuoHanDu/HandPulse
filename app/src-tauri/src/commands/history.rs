@@ -241,7 +241,7 @@ pub async fn get_detail(
 #[tauri::command]
 pub async fn get_data_version(state: State<'_, CaptureHandle>) -> Result<u64, String> {
     let db = get_db(&state)?;
-    blocking(move || db.data_version().map_err(|e| e.to_string())).await
+    Ok(db.cached_data_version())
 }
 
 #[tauri::command]
@@ -284,6 +284,7 @@ pub fn clear_all_data(state: State<'_, CaptureHandle>) -> Result<(), String> {
     }
     // 同步清理主程序侧本地缓存，确保断开状态下 UI 也不会残留旧会话数据。
     *state.shared.live_bucket.lock() = None;
+    state.pending_trace.lock().clear();
     {
         let mut snap = state.shared.snapshot.lock();
         snap.session = Default::default();

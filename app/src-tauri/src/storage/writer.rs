@@ -1,11 +1,13 @@
 //! Writer 线程：独占 SQLite 写连接，后台落盘 + 预聚合 + 保留期清理。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{Local, TimeZone, Timelike};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use handpulse_capture_core::{TraceChunk, TracePoint};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
@@ -13,25 +15,49 @@ use super::payload::{Device, KbPayload, MousePayload, PadPayload, PersistBucket,
 use super::trace;
 use super::{bump_data_version, purge_tx, read_meta_u64, retention_cutoff_ts};
 
+/// 轨迹内存批处理上限：累计达到该点数立刻合块落库。
+const TRACE_BATCH_MAX_POINTS: usize = 1024;
+/// 轨迹内存批处理最大延迟：有未落盘轨迹点时最多攒 5 秒再合块落库（减少约 10× WAL 提交）。
+const TRACE_BATCH_MAX_DELAY: Duration = Duration::from_secs(5);
+/// 无未落盘轨迹点时的通道休眠超时（兼顾每小时保留期清理检查）。
+const IDLE_RECV_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub enum WriteMsg {
     Bucket(Box<PersistBucket>),
     /// 鼠标轨迹块（0.9.30 POC）；落库失败只记 storage_error，不影响采集。
-    Trace(handpulse_capture_core::TraceChunk),
+    Trace(TraceChunk),
     Clear(Sender<Result<(), String>>),
     ClearTrace(Sender<Result<(), String>>),
     Purge,
     Shutdown(Sender<()>),
 }
 
+/// 降低后台落盘线程优先级，确保压缩与 SQLite 提交不抢占前台应用/游戏 CPU。
+#[cfg(windows)]
+fn set_below_normal_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_below_normal_priority() {}
+
 /// 启动 writer 线程；调用方持有 sender（Aggregator 克隆一份）与 JoinHandle（退出时 join）。
 pub fn spawn(
     path: std::path::PathBuf,
     storage_error: Arc<Mutex<Option<String>>>,
+    data_version: Arc<AtomicU64>,
+    pending_trace: Arc<Mutex<Vec<TracePoint>>>,
 ) -> (Sender<WriteMsg>, std::thread::JoinHandle<()>) {
     let (tx, rx) = crossbeam_channel::bounded(1024);
     let handle = std::thread::Builder::new()
         .name("hp-writer".into())
         .spawn(move || {
+            set_below_normal_priority();
             let conn = match Connection::open(&path) {
                 Ok(c) => c,
                 Err(err) => {
@@ -47,7 +73,7 @@ pub fn spawn(
             if let Ok(ret) = read_meta_u64(&conn, "retention_days") {
                 let _ = purge_all(&conn, ret.unwrap_or(30) as u32);
             }
-            run(conn, rx, storage_error);
+            run(conn, rx, storage_error, data_version, pending_trace);
         })
         .expect("spawn hp-writer");
     (tx, handle)
@@ -61,33 +87,145 @@ fn purge_all(conn: &Connection, retention_days: u32) -> Result<()> {
     Ok(())
 }
 
-fn run(mut conn: Connection, rx: Receiver<WriteMsg>, storage_error: Arc<Mutex<Option<String>>>) {
+/// 将内存批处理的未落盘轨迹点合并为单个 chunk 写入 SQLite。
+///
+/// 先快照写入再 drain 前缀，配合读端「先快照 pending 再查 SQLite」消除并发刷新可见性空洞。
+fn flush_pending_trace(
+    conn: &Connection,
+    compressor: &mut Option<zstd::bulk::Compressor<'static>>,
+    pending_trace: &Arc<Mutex<Vec<TracePoint>>>,
+    pending_since: &mut Option<Instant>,
+    storage_error: &Arc<Mutex<Option<String>>>,
+) {
+    let mut snapshot = {
+        let buf = pending_trace.lock();
+        if buf.is_empty() {
+            *pending_since = None;
+            return;
+        }
+        buf.clone()
+    };
+    let count = snapshot.len();
+    snapshot.sort_by_key(|p| p.ts);
+    let Some(chunk) = TraceChunk::from_points(snapshot) else {
+        *pending_since = None;
+        return;
+    };
+    let res = match compressor.as_mut() {
+        Some(comp) => trace::insert_chunk_with(conn, comp, &chunk),
+        None => trace::insert_chunk(conn, &chunk),
+    };
+    match res {
+        Ok(()) => {
+            *storage_error.lock() = None;
+            let mut buf = pending_trace.lock();
+            let drain_len = count.min(buf.len());
+            buf.drain(..drain_len);
+            *pending_since = if buf.is_empty() {
+                None
+            } else {
+                Some(Instant::now())
+            };
+        }
+        Err(err) => {
+            *storage_error.lock() = Some(format!("写入轨迹失败：{err}"));
+            let mut buf = pending_trace.lock();
+            if buf.len() >= TRACE_BATCH_MAX_POINTS * 4 {
+                let drain_len = count.min(buf.len());
+                buf.drain(..drain_len);
+                if buf.is_empty() {
+                    *pending_since = None;
+                }
+            }
+        }
+    }
+}
+
+fn run(
+    mut conn: Connection,
+    rx: Receiver<WriteMsg>,
+    storage_error: Arc<Mutex<Option<String>>>,
+    data_version: Arc<AtomicU64>,
+    pending_trace: Arc<Mutex<Vec<TracePoint>>>,
+) {
     let mut last_purge = Instant::now();
+    // 整个 writer 线程生命周期复用同一个 zstd level-1 Compressor，避免每次落盘分配 ~1 MiB CCtx。
+    let mut trace_compressor = trace::new_compressor().ok();
+    let mut pending_since: Option<Instant> = None;
+
     loop {
-        match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(WriteMsg::Bucket(bucket)) => match apply_bucket(&mut conn, &bucket) {
-                Ok(()) => *storage_error.lock() = None,
+        let timeout = match pending_since {
+            Some(since) => TRACE_BATCH_MAX_DELAY.saturating_sub(since.elapsed()),
+            None => IDLE_RECV_TIMEOUT,
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(WriteMsg::Bucket(bucket)) => match apply_bucket_versioned(&mut conn, &bucket) {
+                Ok(Some(version)) => {
+                    data_version.store(version, Ordering::Release);
+                    *storage_error.lock() = None;
+                }
+                Ok(None) => *storage_error.lock() = None,
                 Err(err) => *storage_error.lock() = Some(format!("写入数据库失败：{err}")),
             },
-            Ok(WriteMsg::Trace(chunk)) => match trace::insert_chunk(&conn, &chunk) {
-                Ok(()) => *storage_error.lock() = None,
-                Err(err) => *storage_error.lock() = Some(format!("写入轨迹失败：{err}")),
-            },
-            Ok(WriteMsg::Clear(ack)) => {
-                let res = clear_conn(&mut conn).map_err(|e| e.to_string());
-                if res.is_ok() {
-                    *storage_error.lock() = None;
+            Ok(WriteMsg::Trace(chunk)) => {
+                if !chunk.points.is_empty() {
+                    let should_flush = {
+                        let mut buf = pending_trace.lock();
+                        if buf.is_empty() {
+                            pending_since = Some(Instant::now());
+                        }
+                        buf.extend_from_slice(&chunk.points);
+                        buf.len() >= TRACE_BATCH_MAX_POINTS
+                            || pending_since.is_some_and(|s| s.elapsed() >= TRACE_BATCH_MAX_DELAY)
+                    };
+                    if should_flush {
+                        flush_pending_trace(
+                            &conn,
+                            &mut trace_compressor,
+                            &pending_trace,
+                            &mut pending_since,
+                            &storage_error,
+                        );
+                    }
                 }
+                continue;
+            }
+            Ok(WriteMsg::Clear(ack)) => {
+                pending_trace.lock().clear();
+                pending_since = None;
+                let res = match clear_conn_versioned(&mut conn) {
+                    Ok(version) => {
+                        data_version.store(version, Ordering::Release);
+                        *storage_error.lock() = None;
+                        Ok(())
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
                 let _ = ack.send(res);
+                continue;
             }
             Ok(WriteMsg::ClearTrace(ack)) => {
-                let res = clear_trace_conn(&mut conn).map_err(|e| e.to_string());
-                if res.is_ok() {
-                    *storage_error.lock() = None;
-                }
+                pending_trace.lock().clear();
+                pending_since = None;
+                let res = match clear_trace_conn_versioned(&mut conn) {
+                    Ok(version) => {
+                        data_version.store(version, Ordering::Release);
+                        *storage_error.lock() = None;
+                        Ok(())
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
                 let _ = ack.send(res);
+                continue;
             }
             Ok(WriteMsg::Purge) => {
+                flush_pending_trace(
+                    &conn,
+                    &mut trace_compressor,
+                    &pending_trace,
+                    &mut pending_since,
+                    &storage_error,
+                );
                 let ret = read_meta_u64(&conn, "retention_days")
                     .ok()
                     .flatten()
@@ -97,14 +235,31 @@ fn run(mut conn: Connection, rx: Receiver<WriteMsg>, storage_error: Arc<Mutex<Op
                     Err(err) => *storage_error.lock() = Some(format!("清理旧数据失败：{err}")),
                 }
                 last_purge = Instant::now();
+                continue;
             }
             Ok(WriteMsg::Shutdown(ack)) => {
-                // channel 是 FIFO：收到 Shutdown 时之前的桶已处理完，截断 WAL 避免残留。
+                // channel 是 FIFO：先刷完内存批处理的轨迹点，再截断 WAL 避免数据丢失或残留。
+                flush_pending_trace(
+                    &conn,
+                    &mut trace_compressor,
+                    &pending_trace,
+                    &mut pending_since,
+                    &storage_error,
+                );
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                 let _ = ack.send(());
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {
+                if pending_since.is_some_and(|s| s.elapsed() >= TRACE_BATCH_MAX_DELAY) {
+                    flush_pending_trace(
+                        &conn,
+                        &mut trace_compressor,
+                        &pending_trace,
+                        &mut pending_since,
+                        &storage_error,
+                    );
+                }
                 // 启动清理 + 运行中每小时检查（04:00 的语义由清理窗口覆盖）
                 if last_purge.elapsed() >= Duration::from_secs(3600) {
                     let ret = read_meta_u64(&conn, "retention_days")
@@ -117,11 +272,29 @@ fn run(mut conn: Connection, rx: Receiver<WriteMsg>, storage_error: Arc<Mutex<Op
                     }
                     last_purge = Instant::now();
                 }
+                continue;
             }
             Err(RecvTimeoutError::Disconnected) => {
+                flush_pending_trace(
+                    &conn,
+                    &mut trace_compressor,
+                    &pending_trace,
+                    &mut pending_since,
+                    &storage_error,
+                );
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                 break;
             }
+        }
+        // 处理完 Bucket 等消息后若批处理窗口已到，顺带落盘。
+        if pending_since.is_some_and(|s| s.elapsed() >= TRACE_BATCH_MAX_DELAY) {
+            flush_pending_trace(
+                &conn,
+                &mut trace_compressor,
+                &pending_trace,
+                &mut pending_since,
+                &storage_error,
+            );
         }
     }
 }
@@ -154,7 +327,12 @@ fn remove_residual_backups(conn: &Connection) {
 }
 
 /// 只供 writer 自身使用；避免 Db::clear_all 再开写连接。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn clear_conn(conn: &mut Connection) -> Result<()> {
+    clear_conn_versioned(conn).map(|_| ())
+}
+
+fn clear_conn_versioned(conn: &mut Connection) -> Result<u64> {
     let tx = conn.transaction()?;
     tx.execute_batch(
         "DELETE FROM bucket;
@@ -169,21 +347,21 @@ pub fn clear_conn(conn: &mut Connection) -> Result<()> {
     )?;
     // 轨迹与其它统计一起清空（用户可在「轨迹」页单独清除，见 clear_trace_conn）。
     trace::clear(&tx)?;
-    bump_data_version(&tx)?;
+    let version = bump_data_version(&tx)?;
     tx.commit()?;
     conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
     remove_residual_backups(conn);
-    Ok(())
+    Ok(version)
 }
 
 /// 只清空轨迹表并回收磁盘/WAL 空间（由 hp-writer 串行执行，避免写锁冲突）。
-pub fn clear_trace_conn(conn: &mut Connection) -> Result<()> {
+fn clear_trace_conn_versioned(conn: &mut Connection) -> Result<u64> {
     let tx = conn.transaction()?;
     trace::clear(&tx)?;
-    bump_data_version(&tx)?;
+    let version = bump_data_version(&tx)?;
     tx.commit()?;
     conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
-    Ok(())
+    Ok(version)
 }
 
 /// 落一个桶：事务内写 bucket + 预聚合。
@@ -191,9 +369,14 @@ pub fn clear_trace_conn(conn: &mut Connection) -> Result<()> {
 /// 同一分钟内正常关闭→重开→再关闭会产生两个不完整桶；这里把新 payload
 /// 合并到旧 payload，并把**新 payload 的增量**加到预聚合。旧桶行不能被
 /// `INSERT OR REPLACE` 覆盖，否则最近一分钟会“回档”。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn apply_bucket(conn: &mut Connection, bucket: &PersistBucket) -> Result<()> {
+    apply_bucket_versioned(conn, bucket).map(|_| ())
+}
+
+fn apply_bucket_versioned(conn: &mut Connection, bucket: &PersistBucket) -> Result<Option<u64>> {
     if bucket.device == Device::Pad {
-        return apply_pad(conn, bucket);
+        return apply_pad_versioned(conn, bucket);
     }
     let tx = conn.transaction()?;
     let existing: Option<Vec<u8>> = tx
@@ -208,7 +391,7 @@ pub fn apply_bucket(conn: &mut Connection, bucket: &PersistBucket) -> Result<()>
         Some(old_payload) => {
             if is_replay(bucket.device, &old_payload, &bucket.payload)? {
                 // 同一个桶被重放（例如退出流程重复投递）：不要合并，也不要再加预聚合。
-                return Ok(());
+                return Ok(None);
             }
             let merged = merge_payload(bucket.device, &old_payload, &bucket.payload)?;
             let actions = payload_actions(bucket.device, &merged)?;
@@ -241,9 +424,9 @@ pub fn apply_bucket(conn: &mut Connection, bucket: &PersistBucket) -> Result<()>
         }
         Device::Pad => {}
     }
-    bump_data_version(&tx)?;
+    let version = bump_data_version(&tx)?;
     tx.commit()?;
-    Ok(())
+    Ok(Some(version))
 }
 
 fn merge_payload(device: Device, old: &[u8], new: &[u8]) -> Result<Vec<u8>> {
@@ -295,7 +478,7 @@ fn payload_actions(device: Device, blob: &[u8]) -> Result<u64> {
 }
 
 /// 手柄桶没有预聚合，直接合并进 pad_bucket；Data 页按自定义范围再聚合。
-fn apply_pad(conn: &mut Connection, bucket: &PersistBucket) -> Result<()> {
+fn apply_pad_versioned(conn: &mut Connection, bucket: &PersistBucket) -> Result<Option<u64>> {
     let tx = conn.transaction()?;
     let old: Option<Vec<u8>> = tx
         .query_row(
@@ -307,7 +490,7 @@ fn apply_pad(conn: &mut Connection, bucket: &PersistBucket) -> Result<()> {
     let payload = match old {
         Some(old) => {
             if is_replay(Device::Pad, &old, &bucket.payload)? {
-                return Ok(());
+                return Ok(None);
             }
             merge_payload(Device::Pad, &old, &bucket.payload)?
         }
@@ -317,9 +500,9 @@ fn apply_pad(conn: &mut Connection, bucket: &PersistBucket) -> Result<()> {
         "INSERT OR REPLACE INTO pad_bucket(ts,granularity,device,payload) VALUES(?1,?2,'pad',?3)",
         rusqlite::params![bucket.ts, bucket.granularity, payload],
     )?;
-    bump_data_version(&tx)?;
+    let version = bump_data_version(&tx)?;
     tx.commit()?;
-    Ok(())
+    Ok(Some(version))
 }
 
 fn local_hour_start(ts: i64) -> i64 {
@@ -686,5 +869,110 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM trace_chunk", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn writer_batches_traces_and_syncs_data_version() {
+        let dir = std::env::temp_dir().join(format!(
+            "handpulse-writer-batch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = crate::storage::Db::open(dir.join("test.db")).unwrap();
+        let initial_ver = db.cached_data_version();
+        assert_eq!(initial_ver, db.data_version().unwrap());
+
+        // set_settings 必须同步更新原子 data_version
+        db.set_settings(30, 30).unwrap();
+        assert_eq!(db.cached_data_version(), initial_ver + 1);
+        assert_eq!(db.cached_data_version(), db.data_version().unwrap());
+
+        let storage_error = Arc::new(Mutex::new(None));
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let (tx, handle) = spawn(
+            db.path().to_path_buf(),
+            storage_error.clone(),
+            db.data_version_handle(),
+            pending.clone(),
+        );
+
+        let now_ms = Local::now().timestamp_millis();
+        tx.send(WriteMsg::Trace(TraceChunk {
+            start_ts: now_ms,
+            points: vec![
+                TracePoint {
+                    ts: now_ms,
+                    x: 10,
+                    y: 20,
+                },
+                TracePoint {
+                    ts: now_ms + 10,
+                    x: 20,
+                    y: 30,
+                },
+            ],
+        }))
+        .unwrap();
+        tx.send(WriteMsg::Trace(TraceChunk {
+            start_ts: now_ms + 20,
+            points: vec![TracePoint {
+                ts: now_ms + 20,
+                x: 30,
+                y: 40,
+            }],
+        }))
+        .unwrap();
+
+        // Shutdown 会把两批内存轨迹合并为 1 行刷盘，再做 WAL checkpoint
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        tx.send(WriteMsg::Shutdown(ack_tx)).unwrap();
+        ack_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+
+        assert!(pending.lock().is_empty());
+        let (rows, pts_len): (i64, usize) = db
+            .with_read_conn(|conn| {
+                let rows: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM trace_chunk", [], |r| r.get(0))?;
+                let view = trace::query_range(conn, now_ms - 10, now_ms + 100, None, None)?;
+                Ok((rows, view.points.len()))
+            })
+            .unwrap();
+        assert_eq!(rows, 1, "两小块应合并为 1 次 SQLite 写入");
+        assert_eq!(pts_len, 3);
+
+        // 再启动一次验证 ClearTrace 清空内存 pending + 推进原子 data_version
+        let (tx, handle) = spawn(
+            db.path().to_path_buf(),
+            storage_error,
+            db.data_version_handle(),
+            pending.clone(),
+        );
+        tx.send(WriteMsg::Trace(TraceChunk {
+            start_ts: now_ms + 50,
+            points: vec![TracePoint {
+                ts: now_ms + 50,
+                x: 50,
+                y: 60,
+            }],
+        }))
+        .unwrap();
+        let (clear_tx, clear_rx) = crossbeam_channel::bounded(1);
+        tx.send(WriteMsg::ClearTrace(clear_tx)).unwrap();
+        clear_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+
+        assert!(pending.lock().is_empty());
+        assert_eq!(db.cached_data_version(), initial_ver + 2);
+        assert_eq!(db.cached_data_version(), db.data_version().unwrap());
+
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        tx.send(WriteMsg::Shutdown(ack_tx)).unwrap();
+        ack_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

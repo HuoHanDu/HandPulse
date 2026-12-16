@@ -88,6 +88,8 @@ pub struct CaptureHandle {
     pub shared: Arc<Shared>,
     pub db: Option<Arc<Db>>,
     pub init_error: Option<String>,
+    /// 与 `hp-writer` 共享的未落盘轨迹点缓冲；`get_trajectory` 实时合并，避免 5 秒批处理延迟。
+    pub pending_trace: Arc<Mutex<Vec<handpulse_capture_core::TracePoint>>>,
     writer_tx: Mutex<Option<Sender<WriteMsg>>>,
     writer_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// helper 模式下的客户端；初始化失败时为 None。
@@ -126,6 +128,7 @@ impl CaptureHandle {
             shared: Shared::new(bucket_seconds),
             db,
             init_error,
+            pending_trace: Arc::new(Mutex::new(Vec::new())),
             writer_tx: Mutex::new(None),
             writer_handle: Mutex::new(None),
             client: Mutex::new(None),
@@ -143,8 +146,12 @@ impl CaptureHandle {
 
     pub fn start(&self) {
         let writer_tx = if let Some(db) = &self.db {
-            let (tx, handle) =
-                spawn_writer(db.path().to_path_buf(), self.shared.storage_error.clone());
+            let (tx, handle) = spawn_writer(
+                db.path().to_path_buf(),
+                self.shared.storage_error.clone(),
+                db.data_version_handle(),
+                self.pending_trace.clone(),
+            );
             *self.writer_tx.lock() = Some(tx.clone());
             *self.writer_handle.lock() = Some(handle);
             Some(tx)

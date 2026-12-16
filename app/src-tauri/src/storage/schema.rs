@@ -101,15 +101,15 @@ CREATE TABLE IF NOT EXISTS agg_mouse_day (
 );
 "#;
 
-/// v2：鼠标轨迹块。`points` 是 zstd(postcard(Vec<TracePoint>))，
-/// `start_ts` 既是主键也是范围索引；`end_ts` 用于保留期清理。
+/// v2：鼠标轨迹块。`points` 是 zstd(delta-varint v2 或历史 postcard)，
+/// `start_ts` 作为 `INTEGER PRIMARY KEY` 已自带 rowid B-tree 范围索引；`end_ts` 索引用于范围查询与保留期清理。
 const MIGRATION_V2: &str = r#"
 CREATE TABLE IF NOT EXISTS trace_chunk (
   start_ts INTEGER PRIMARY KEY,
   end_ts   INTEGER NOT NULL,
   points   BLOB NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_trace_chunk_ts ON trace_chunk(start_ts);
+DROP INDEX IF EXISTS idx_trace_chunk_ts;
 CREATE INDEX IF NOT EXISTS idx_trace_chunk_end_ts ON trace_chunk(end_ts);
 "#;
 
@@ -238,9 +238,9 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM pad_bucket", [], |r| r.get(0))
             .unwrap();
         assert_eq!(pad, 0);
-        // v2 的轨迹表与索引
+        // v2 的轨迹表与索引（start_ts 是 INTEGER PRIMARY KEY，不再建冗余 idx_trace_chunk_ts）
         assert!(has_table(&c, "trace_chunk"));
-        assert!(has_index(&c, "idx_trace_chunk_ts"));
+        assert!(!has_index(&c, "idx_trace_chunk_ts"));
         assert!(has_index(&c, "idx_trace_chunk_end_ts"));
         assert_eq!(meta_value(&c, "schema_version"), "2");
         // 再次迁移 no-op
@@ -269,7 +269,7 @@ mod tests {
         migrate(&mut c).unwrap();
         assert_eq!(user_version(&c), 2);
         assert!(has_table(&c, "trace_chunk"));
-        assert!(has_index(&c, "idx_trace_chunk_ts"));
+        assert!(!has_index(&c, "idx_trace_chunk_ts"));
         assert!(has_index(&c, "idx_trace_chunk_end_ts"));
         assert_eq!(meta_value(&c, "schema_version"), "2");
         // 现有数据不丢
@@ -322,6 +322,19 @@ mod tests {
             .unwrap();
         let err = migrate(&mut c).unwrap_err().to_string();
         assert!(err.contains("高于当前程序支持"));
+    }
+
+    #[test]
+    fn migrate_drops_redundant_trace_start_ts_index() {
+        let mut c = mem();
+        migrate(&mut c).unwrap();
+        // 模拟老库存在冗余的 idx_trace_chunk_ts 索引
+        c.execute_batch("CREATE INDEX idx_trace_chunk_ts ON trace_chunk(start_ts);")
+            .unwrap();
+        assert!(has_index(&c, "idx_trace_chunk_ts"));
+        migrate(&mut c).unwrap();
+        assert!(!has_index(&c, "idx_trace_chunk_ts"));
+        assert!(has_index(&c, "idx_trace_chunk_end_ts"));
     }
 
     #[test]

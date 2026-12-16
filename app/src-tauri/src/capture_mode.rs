@@ -8,7 +8,8 @@
 //!   UI/命令只修改偏好并立刻返回状态，不阻塞等待 UAC；
 //! - `full + 没有任务` 时最多自动请求一次 UAC（`uac_attempted` 去抖），取消后不再骚扰，
 //!   必须由用户主动点「启动采集组件 / 提升采集权限」才重置；
-//! - 任务状态（是否存在 / 是否有登录触发）用 5 秒缓存，避免状态轮询反复 spawn `schtasks`。
+//! - 任务状态（是否存在 / 是否有登录触发）用 5 分钟缓存并在所有变更路径主动失效，
+//!   避免后台轮询反复 spawn `schtasks.exe`。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,8 +28,9 @@ use crate::capture_prefs::{CONSENT_SCHEMA, CaptureMode, CapturePrefs};
 const STARTING_TTL: Duration = Duration::from_secs(8);
 /// 两次自动拉起之间的最小间隔：崩溃/失败时不要无限刷进程或计划任务。
 const LAUNCH_INTERVAL: Duration = Duration::from_secs(5);
-/// 任务状态缓存时间（`get_capture_mode_status` 每秒轮询，`schtasks` 是子进程）。
-const TASK_CACHE_TTL: Duration = Duration::from_secs(5);
+/// 任务状态缓存时间（5 分钟）：所有变更路径主动调用 `invalidate_task_cache()`，
+/// 空闲/游戏期间零 `schtasks.exe` 子进程尖峰。
+const TASK_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// 采集模式状态（IPC 返回，camelCase）。
 #[derive(Clone, Debug, Serialize)]

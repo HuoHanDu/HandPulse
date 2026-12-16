@@ -7,14 +7,22 @@ pub mod trace;
 pub mod writer;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow};
+use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
 
-/// 采集/查询共享的数据库句柄；每次读写各自开连接，避免跨线程共用 Connection。
+/// 采集/查询共享的数据库句柄。
+///
+/// - `data_version` 原子缓存与 `meta.data_version` 同步，热点轮询零 SQLite 文件打开；
+/// - `read_conn` 复用的只读连接供 `with_read_conn` 复用 prepared statement 缓存。
 #[derive(Clone)]
 pub struct Db {
     path: PathBuf,
+    data_version: Arc<AtomicU64>,
+    read_conn: Arc<Mutex<Option<Connection>>>,
 }
 
 impl Db {
@@ -24,14 +32,30 @@ impl Db {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("创建数据库目录失败: {}", parent.display()))?;
         }
-        let db = Self { path };
+        let db = Self {
+            path,
+            data_version: Arc::new(AtomicU64::new(1)),
+            read_conn: Arc::new(Mutex::new(None)),
+        };
         let mut conn = db.open_write()?;
         schema::migrate(&mut conn)?;
+        let version = read_meta_u64(&conn, "data_version")?.unwrap_or(1);
+        db.data_version.store(version, Ordering::Release);
         Ok(db)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// 供 `hp-writer` 共享的 `data_version` 原子句柄，落盘成功后同步推进。
+    pub fn data_version_handle(&self) -> Arc<AtomicU64> {
+        self.data_version.clone()
+    }
+
+    /// 内存原子读取当前 `data_version`（~1ns，零 SQLite 连接/文件句柄开销）。
+    pub fn cached_data_version(&self) -> u64 {
+        self.data_version.load(Ordering::Acquire)
     }
 
     pub fn open_write(&self) -> Result<Connection> {
@@ -54,9 +78,18 @@ impl Db {
         Ok(conn)
     }
 
+    /// 复用单个只读连接执行高频查询，避免每次查询重新 open 文件句柄并让 `prepare_cached` 命中缓存。
+    pub fn with_read_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut guard = self.read_conn.lock();
+        if guard.is_none() {
+            *guard = Some(self.open_read()?);
+        }
+        let conn = guard.as_ref().expect("read_conn initialized");
+        f(conn)
+    }
+
     pub fn get_settings(&self) -> Result<Settings> {
-        let conn = self.open_read()?;
-        read_settings(&conn)
+        self.with_read_conn(read_settings)
     }
 
     pub fn set_settings(&self, bucket_seconds: u32, retention_days: u32) -> Result<Settings> {
@@ -70,14 +103,15 @@ impl Db {
         let tx = conn.unchecked_transaction()?;
         set_meta(&tx, "bucket_seconds", &bucket_seconds.to_string())?;
         set_meta(&tx, "retention_days", &retention_days.to_string())?;
-        bump_data_version(&tx)?;
+        let next = bump_data_version(&tx)?;
         tx.commit()?;
+        self.data_version.store(next, Ordering::Release);
         read_settings(&conn)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn data_version(&self) -> Result<u64> {
-        let conn = self.open_read()?;
-        Ok(read_meta_u64(&conn, "data_version")?.unwrap_or(1))
+        self.with_read_conn(|conn| Ok(read_meta_u64(conn, "data_version")?.unwrap_or(1)))
     }
 }
 

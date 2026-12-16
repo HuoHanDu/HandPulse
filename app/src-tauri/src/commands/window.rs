@@ -360,11 +360,13 @@ fn set_autostart_blocking(app: tauri::AppHandle, enabled: bool) -> Result<bool, 
         // 反过来的话，用户取消 UAC 时 HKCU Run 已经写入，开关会显示失败但下次仍自启。
         if mode == CaptureMode::Full {
             let helper = crate::autostart::helper_exe(&exe)?;
-            crate::autostart::ensure_task_logon(&helper, true)?;
+            let res = crate::autostart::ensure_task_logon(&helper, true);
             crate::capture_mode::invalidate_task_cache();
+            res?;
         }
         // 主程序登录启动项（普通权限）
         crate::autostart::set_hkcu_run(&exe)?;
+        crate::capture_mode::invalidate_task_cache();
         if mode == CaptureMode::Full {
             // 立即拉一次采集组件；失败不影响开关，客户端会自动重试。
             let _ = crate::autostart::run_capture_task();
@@ -377,8 +379,11 @@ fn set_autostart_blocking(app: tauri::AppHandle, enabled: bool) -> Result<bool, 
         if task_registered && crate::autostart::capture_task_logon_enabled().unwrap_or(false) {
             // 保留按需任务（完整采集仍可用），只去掉登录触发。
             let helper = crate::autostart::helper_exe(&exe)?;
-            crate::autostart::ensure_task_logon(&helper, false)
-                .map_err(|e| format!("已关闭主程序自启，但采集组件登录任务未能改回按需：{e}"))?;
+            let res = crate::autostart::ensure_task_logon(&helper, false)
+                .map_err(|e| format!("已关闭主程序自启，但采集组件登录任务未能改回按需：{e}"));
+            crate::capture_mode::invalidate_task_cache();
+            res?;
+        } else {
             crate::capture_mode::invalidate_task_cache();
         }
         Ok(false)
