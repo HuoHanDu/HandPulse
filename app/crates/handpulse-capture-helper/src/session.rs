@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use handpulse_capture_core::{BucketSink, LiveSink, Shared, TraceChunk};
+use handpulse_capture_core::{BucketSink, GamepadState, LiveSink, Shared, TraceChunk};
 use handpulse_capture_ipc::{FrameReader, IpcError, PipeServer, default_endpoint};
 use handpulse_capture_protocol::Frame;
 use handpulse_capture_protocol::{
@@ -417,7 +417,23 @@ fn ensure_dpi_awareness() {
 #[cfg(not(windows))]
 fn ensure_dpi_awareness() {}
 
-/// 状态推送线程：手柄 10Hz；Stats / SessionSummary / SessionSnapshot / CurrentBucket 1Hz。
+#[cfg(windows)]
+fn set_below_normal_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+/// 冷轨迹落盘分片间隔：live UI 已通过 `LiveFrame.trace` 在 <20ms 内拿到点，
+/// 冷 `TraceChunk` 管道分片拉长至 1.5s 或攒满 256 点再发，兼顾低开销与 e2e 2s 心跳窗口。
+const TRACE_FLUSH_INTERVAL: Duration = Duration::from_millis(1500);
+const TRACE_FLUSH_BATCH_LEN: usize = 256;
+
+/// 状态推送线程：手柄状态变更触发（已连接时 1Hz 保活，未连接 0 帧/秒）；
+/// Stats / SessionSummary / SessionSnapshot / CurrentBucket 1Hz。
 ///
 /// 主程序的 `get_capture_stats` / `get_session_summary` / `get_current_bucket` 都读这份缓存，
 /// 不需要为每个命令向 helper 发请求。
@@ -433,41 +449,59 @@ impl StateTicker {
         let handle = std::thread::Builder::new()
             .name("hp-helper-state".into())
             .spawn(move || {
+                #[cfg(windows)]
+                set_below_normal_priority();
+
                 let mut last_state = Instant::now();
                 let mut last_trace = Instant::now();
+                let mut was_trace_enabled = false;
+                let mut last_pad: Option<GamepadState> = None;
+                let mut last_pad_sent = Instant::now();
                 while !thread_stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(100));
 
-                    // 鼠标轨迹：每 500ms 把缓冲打包成一块发出；未开启时丢弃缓冲。
-                    if last_trace.elapsed() >= Duration::from_millis(500) {
-                        last_trace = Instant::now();
-                        if shared.trace_enabled.load(Ordering::Relaxed) {
-                            let points = {
-                                let mut buf = shared.trace_buf.lock();
-                                if buf.is_empty() {
-                                    None
-                                } else {
-                                    Some(Vec::from(std::mem::take(&mut *buf)))
-                                }
-                            };
-                            if let Some(points) = points
-                                && let Some(chunk) = TraceChunk::from_points(points)
+                    // 冷鼠标轨迹分片：攒满 256 点或满 1.5s 打包发送；关闭时仅在切换沿清一次缓冲。
+                    if shared.trace_enabled.load(Ordering::Relaxed) {
+                        was_trace_enabled = true;
+                        let time_due = last_trace.elapsed() >= TRACE_FLUSH_INTERVAL;
+                        let points = {
+                            let mut buf = shared.trace_buf.lock();
+                            if buf.is_empty() {
+                                None
+                            } else if time_due || buf.len() >= TRACE_FLUSH_BATCH_LEN {
+                                Some(Vec::from(std::mem::take(&mut *buf)))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(points) = points {
+                            last_trace = Instant::now();
+                            if let Some(chunk) = TraceChunk::from_points(points)
                                 && let Ok(frame) = HelperMessage::Trace(chunk).encode()
                             {
                                 let _ = tx.try_send(frame);
                             }
-                        } else {
-                            shared.trace_buf.lock().clear();
                         }
+                    } else if was_trace_enabled {
+                        was_trace_enabled = false;
+                        shared.trace_buf.lock().clear();
                     }
 
-                    // 手柄实时状态（XInput 轮询很便宜，10Hz 足够 UI 平滑）。
+                    // 复用 gamepad 后台线程发布的最新状态（零 XInputGetState 重复调用）；
+                    // 仅在状态变化、首拍或已连接时的 1Hz 保活才发帧，无手柄连接时 0 空闲帧/秒。
                     #[cfg(windows)]
-                    let pad = handpulse_capture_core::gamepad::poll();
+                    let pad = handpulse_capture_core::gamepad::latest_state();
                     #[cfg(not(windows))]
-                    let pad = handpulse_capture_core::GamepadState::default();
-                    if let Ok(frame) = HelperMessage::Gamepad(pad).encode() {
-                        let _ = tx.try_send(frame);
+                    let pad = GamepadState::default();
+                    let pad_changed = last_pad.as_ref() != Some(&pad);
+                    let pad_keepalive =
+                        pad.connected && last_pad_sent.elapsed() >= Duration::from_secs(1);
+                    if pad_changed || pad_keepalive {
+                        if let Ok(frame) = HelperMessage::Gamepad(pad.clone()).encode() {
+                            let _ = tx.try_send(frame);
+                        }
+                        last_pad = Some(pad);
+                        last_pad_sent = Instant::now();
                     }
 
                     if last_state.elapsed() < Duration::from_secs(1) {

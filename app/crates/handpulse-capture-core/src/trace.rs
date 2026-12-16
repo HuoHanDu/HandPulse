@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 pub const TRACE_MIN_INTERVAL_MS: i64 = 8;
 /// 抽稀：两次采样最小光标位移（像素）。
 pub const TRACE_MIN_DISTANCE_PX: f64 = 4.0;
+/// 抽稀：两次采样最小光标位移平方（`4px * 4px`），供纯整数快路径使用。
+pub const TRACE_MIN_DISTANCE_SQ_I64: i64 = 16;
 /// helper 侧缓冲上限：未连接/来不及发送时最多缓存这么多点，超出丢最旧。
 pub const TRACE_BUFFER_CAP: usize = 4096;
 
@@ -54,6 +56,14 @@ pub trait TraceSink: Send + Sync {
     fn send(&self, chunk: TraceChunk) -> bool;
 }
 
+/// 纯整数快路径：判定光标位移平方是否 ≥ [`TRACE_MIN_DISTANCE_SQ_I64`]（无浮点转换）。
+#[inline]
+pub fn trace_dist_ge_min(last: (i32, i32), cur: (i32, i32)) -> bool {
+    let dx = i64::from(cur.0) - i64::from(last.0);
+    let dy = i64::from(cur.1) - i64::from(last.1);
+    dx * dx + dy * dy >= TRACE_MIN_DISTANCE_SQ_I64
+}
+
 /// 纯函数：是否需要记录一个新的轨迹点。
 ///
 /// 规则：第一次采样总是记录；之后必须同时满足间隔 ≥ [`TRACE_MIN_INTERVAL_MS`]
@@ -64,15 +74,13 @@ pub fn trace_should_sample(
     now_ts: i64,
     pos: (i32, i32),
 ) -> bool {
-    let (Some(last_ts), Some((last_x, last_y))) = (last_ts, last_pos) else {
+    let (Some(last_ts), Some(last_pos)) = (last_ts, last_pos) else {
         return true;
     };
     if now_ts.saturating_sub(last_ts) < TRACE_MIN_INTERVAL_MS {
         return false;
     }
-    let dx = (pos.0 - last_x) as f64;
-    let dy = (pos.1 - last_y) as f64;
-    dx * dx + dy * dy >= TRACE_MIN_DISTANCE_PX * TRACE_MIN_DISTANCE_PX
+    trace_dist_ge_min(last_pos, pos)
 }
 
 #[cfg(test)]
@@ -136,5 +144,16 @@ mod tests {
             1000 + TRACE_MIN_INTERVAL_MS - 1,
             (30, 10)
         ));
+    }
+
+    #[test]
+    fn trace_dist_ge_min_uses_exact_integer_threshold() {
+        assert!(!trace_dist_ge_min((0, 0), (0, 0)));
+        assert!(!trace_dist_ge_min((0, 0), (3, 2))); // 9 + 4 = 13 < 16
+        assert!(trace_dist_ge_min((0, 0), (4, 0))); // 16 == 16
+        assert!(trace_dist_ge_min((0, 0), (3, 3))); // 9 + 9 = 18 >= 16
+        // 负坐标（左侧副屏）与大位移不能溢出 i32
+        assert!(trace_dist_ge_min((-1920, -1080), (-1924, -1080)));
+        assert!(trace_dist_ge_min((i32::MIN / 2, 0), (i32::MAX / 2, 0)));
     }
 }

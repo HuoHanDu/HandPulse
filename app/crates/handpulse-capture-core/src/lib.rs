@@ -43,6 +43,6 @@ pub use snapshot::{
 };
 pub use state::Shared;
 pub use trace::{
-    TRACE_BUFFER_CAP, TRACE_MIN_DISTANCE_PX, TRACE_MIN_INTERVAL_MS, TraceChunk, TracePoint,
-    TraceSink, trace_should_sample,
+    TRACE_BUFFER_CAP, TRACE_MIN_DISTANCE_PX, TRACE_MIN_DISTANCE_SQ_I64, TRACE_MIN_INTERVAL_MS,
+    TraceChunk, TracePoint, TraceSink, trace_dist_ge_min, trace_should_sample,
 };

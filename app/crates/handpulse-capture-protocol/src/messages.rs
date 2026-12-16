@@ -362,6 +362,7 @@ mod tests {
                 },
             )],
             current_app: Some("notepad.exe".into()),
+            trace: vec![(1_700_000_000_000, 120, 340)],
         }
     }
 

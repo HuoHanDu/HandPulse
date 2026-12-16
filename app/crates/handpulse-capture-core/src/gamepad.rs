@@ -8,6 +8,9 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows::Win32::UI::Input::XboxController::{
     XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
     XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
@@ -23,7 +26,8 @@ use super::snapshot::GamepadState;
 const STICK_DEADZONE: f32 = 0.24;
 const TRIGGER_PRESS_THRESHOLD: u8 = 40;
 const TRIGGER_RELEASE_THRESHOLD: u8 = 20;
-const POLL_INTERVAL_MS: u64 = 12;
+const POLL_INTERVAL_ACTIVE_MS: u64 = 12;
+const POLL_INTERVAL_IDLE_MS: u64 = 500;
 
 /// 后台线程维护的会话计数；前端只读，避免页面刷新/切换导致计数丢失。
 fn session_counts() -> &'static Mutex<[u64; 17]> {
@@ -31,9 +35,37 @@ fn session_counts() -> &'static Mutex<[u64; 17]> {
     COUNTS.get_or_init(|| Mutex::new([0; 17]))
 }
 
+/// 后台轮询线程发布的最新手柄状态，供 helper 状态线程直接读取，避免重复调 `XInputGetState`。
+fn latest_state_slot() -> &'static Mutex<GamepadState> {
+    static LATEST: OnceLock<Mutex<GamepadState>> = OnceLock::new();
+    LATEST.get_or_init(|| Mutex::new(GamepadState::default()))
+}
+
+/// 读取最近一次后台轮询缓存的手柄状态（不触发 `XInputGetState` 系统调用）。
+pub fn latest_state() -> GamepadState {
+    latest_state_slot()
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default()
+}
+
+#[inline]
+pub(crate) fn poll_interval_ms(any_connected: bool) -> u64 {
+    if any_connected {
+        POLL_INTERVAL_ACTIVE_MS
+    } else {
+        POLL_INTERVAL_IDLE_MS
+    }
+}
+
 pub fn reset_counts() {
     if let Ok(mut counts) = session_counts().lock() {
         *counts = [0; 17];
+    }
+    if let Ok(mut latest) = latest_state_slot().lock()
+        && latest.connected
+    {
+        latest.counts = vec![0; 17];
     }
 }
 
@@ -114,7 +146,12 @@ pub fn poll() -> GamepadState {
 }
 
 /// 后台轮询按键沿，写入 aggregator 当前桶；不依赖窗口焦点。
+///
+/// 无手柄连接时自动退避至 500ms（2 Hz）；一旦检测到任意手柄连接立刻恢复 12ms（83 Hz）。
 pub fn run(shared: Arc<Shared>, tx: crossbeam_channel::Sender<RawEvent>) {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
     let mut previous = [[false; 17]; 4];
     loop {
         if shared.shutdown_request.load(Ordering::Relaxed) {
@@ -122,6 +159,8 @@ pub fn run(shared: Arc<Shared>, tx: crossbeam_channel::Sender<RawEvent>) {
         }
         let paused = shared.paused.load(Ordering::Relaxed);
         let sensitive = super::foreground::is_sensitive_foreground();
+        let mut any_connected = false;
+        let mut first_state: Option<GamepadState> = None;
         for slot in 0..4u32 {
             let mut raw = XINPUT_STATE::default();
             let rc = unsafe { XInputGetState(slot, &mut raw) };
@@ -129,6 +168,7 @@ pub fn run(shared: Arc<Shared>, tx: crossbeam_channel::Sender<RawEvent>) {
                 previous[slot as usize] = [false; 17];
                 continue;
             }
+            any_connected = true;
             let current = extract_buttons(&raw.Gamepad, &previous[slot as usize]);
             if !paused && !sensitive {
                 for (i, (&down, &was_down)) in current
@@ -147,8 +187,65 @@ pub fn run(shared: Arc<Shared>, tx: crossbeam_channel::Sender<RawEvent>) {
                     }
                 }
             }
+            if first_state.is_none() {
+                let g = raw.Gamepad;
+                let (lx, ly) = stick_axes(g.sThumbLX, g.sThumbLY);
+                let (rx, ry) = stick_axes(g.sThumbRX, g.sThumbRY);
+                first_state = Some(GamepadState {
+                    connected: true,
+                    index: slot,
+                    buttons: current.to_vec(),
+                    axes: vec![lx, ly, rx, ry],
+                    triggers: vec![
+                        g.bLeftTrigger as f32 / 255.0,
+                        g.bRightTrigger as f32 / 255.0,
+                    ],
+                    counts: session_counts()
+                        .lock()
+                        .map(|counts| counts.to_vec())
+                        .unwrap_or_default(),
+                });
+            }
             previous[slot as usize] = current;
         }
-        std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+        if let Ok(mut slot) = latest_state_slot().lock() {
+            *slot = first_state.unwrap_or_default();
+        }
+        std::thread::sleep(Duration::from_millis(poll_interval_ms(any_connected)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_poll_interval_backs_off_when_idle() {
+        assert_eq!(poll_interval_ms(true), POLL_INTERVAL_ACTIVE_MS);
+        assert_eq!(poll_interval_ms(false), POLL_INTERVAL_IDLE_MS);
+        assert!(poll_interval_ms(false) >= 500);
+    }
+
+    #[test]
+    fn latest_state_defaults_disconnected_and_reset_clears_counts() {
+        if let Ok(mut slot) = latest_state_slot().lock() {
+            *slot = GamepadState {
+                connected: true,
+                index: 0,
+                buttons: vec![false; 17],
+                axes: vec![0.0; 4],
+                triggers: vec![0.0; 2],
+                counts: vec![5; 17],
+            };
+        }
+        reset_counts();
+        let state = latest_state();
+        assert!(state.connected);
+        assert_eq!(state.counts, vec![0; 17]);
+        // 恢复默认状态，避免污染同进程其他测试。
+        if let Ok(mut slot) = latest_state_slot().lock() {
+            *slot = GamepadState::default();
+        }
+        assert!(!latest_state().connected);
     }
 }

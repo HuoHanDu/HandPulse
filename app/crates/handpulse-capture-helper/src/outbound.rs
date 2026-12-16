@@ -70,16 +70,29 @@ impl Outbound {
     }
 }
 
+#[cfg(windows)]
+fn set_below_normal_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 fn writer_loop(
     mut writer: FrameWriter,
     rx: Receiver<Frame>,
     stop: Arc<AtomicBool>,
     write_timeout: Duration,
 ) -> WriterReport {
+    #[cfg(windows)]
+    set_below_normal_priority();
+
     let mut sent = 0u64;
     let mut dead = false;
     loop {
-        match rx.recv_timeout(Duration::from_millis(50)) {
+        match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(frame) => {
                 if !write_one(&mut writer, &frame, write_timeout) {
                     dead = true;

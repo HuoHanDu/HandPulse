@@ -8,7 +8,7 @@
 #![cfg(windows)]
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -17,23 +17,38 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+    EVENT_SYSTEM_FOREGROUND, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetWindowThreadProcessId, WINEVENT_OUTOFCONTEXT,
 };
 use windows::core::PWSTR;
 
 const GRID_W: i32 = 32;
 const GRID_H: i32 = 18;
 const CACHE_FALLBACK_TTL: Duration = Duration::from_secs(2);
+/// `is_sensitive_foreground()` 无锁快路径有效窗口（毫秒）；
+/// 窗口切换时 `EVENT_SYSTEM_FOREGROUND` 钩子会立刻清零 `LAST_CHECK_MS` 触发即时刷新。
+const SENSITIVE_POLL_WINDOW_MS: u64 = 50;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static SENSITIVE_CACHE: AtomicBool = AtomicBool::new(false);
+/// 上次刷新敏感前台状态的单调毫秒（`0` 表示未初始化或刚被窗口切换事件作废）。
+static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
 struct Cache {
     hwnd_raw: isize,
     checked_at: Instant,
     exe_name: Option<String>,
+    name_loaded: bool,
     is_sensitive: bool,
+}
+
+#[inline]
+fn mono_ms() -> u64 {
+    MONO_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 fn cache() -> &'static Mutex<Cache> {
@@ -42,15 +57,57 @@ fn cache() -> &'static Mutex<Cache> {
             hwnd_raw: 0,
             checked_at: Instant::now() - CACHE_FALLBACK_TTL,
             exe_name: None,
+            name_loaded: false,
             is_sensitive: false,
         })
     })
 }
 
+/// 窗口切换事件触发时立刻作废快路径缓存（无锁、零分配，不阻塞 Raw Input 消息循环）。
+#[inline]
+pub(crate) fn invalidate_cache() {
+    LAST_CHECK_MS.store(0, Ordering::Release);
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    invalidate_cache();
+}
+
+/// 在带消息循环的线程（如 `hp-raw-input`）上注册前台窗口切换事件钩子。
+pub(crate) fn install_win_event_hook() -> HWINEVENTHOOK {
+    unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    }
+}
+
+pub(crate) fn uninstall_win_event_hook(hook: HWINEVENTHOOK) {
+    if !hook.0.is_null() {
+        let _ = unsafe { UnhookWinEvent(hook) };
+    }
+}
+
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
+    invalidate_cache();
     if let Ok(mut c) = cache().lock() {
         c.hwnd_raw = 0;
+        c.name_loaded = false;
         if !enabled {
             c.exe_name = None;
         }
@@ -100,8 +157,45 @@ fn is_ignored(name: &str) -> bool {
 /// 始终生效的隐私保护：当前前台是否处于锁屏、凭据框、屏幕键盘或密码管理器。
 ///
 /// 即使 [`enabled()`] 为 `false` 也会工作，且不会记录、返回或持久化进程名。
+/// 50ms 窗口内纯原子无锁直出（零 `GetForegroundWindow`、零互斥锁、零堆分配）；
+/// 前台切换时由 `EVENT_SYSTEM_FOREGROUND` 钩子即时作废缓存。
+#[inline]
 pub fn is_sensitive_foreground() -> bool {
-    current_cached(enabled()).1
+    let now_ms = mono_ms();
+    let last = LAST_CHECK_MS.load(Ordering::Acquire);
+    if last != 0 && now_ms.saturating_sub(last) < SENSITIVE_POLL_WINDOW_MS {
+        return SENSITIVE_CACHE.load(Ordering::Relaxed);
+    }
+    refresh_sensitive(now_ms)
+}
+
+fn refresh_sensitive(now_ms: u64) -> bool {
+    let hwnd: HWND = unsafe { GetForegroundWindow() };
+    let hwnd_raw = hwnd.0 as isize;
+    if hwnd_raw == 0 {
+        SENSITIVE_CACHE.store(false, Ordering::Relaxed);
+        LAST_CHECK_MS.store(now_ms, Ordering::Release);
+        return false;
+    }
+    let Ok(mut c) = cache().lock() else {
+        return SENSITIVE_CACHE.load(Ordering::Relaxed);
+    };
+    if c.hwnd_raw == hwnd_raw && c.checked_at.elapsed() < CACHE_FALLBACK_TTL {
+        let sensitive = c.is_sensitive;
+        SENSITIVE_CACHE.store(sensitive, Ordering::Relaxed);
+        LAST_CHECK_MS.store(now_ms, Ordering::Release);
+        return sensitive;
+    }
+    // 绝不在这里传 keep_name=true，避免热路径分配/克隆进程名。
+    let (_, is_sensitive) = query_foreground_info(hwnd, false);
+    c.hwnd_raw = hwnd_raw;
+    c.checked_at = Instant::now();
+    c.exe_name = None;
+    c.name_loaded = false;
+    c.is_sensitive = is_sensitive;
+    SENSITIVE_CACHE.store(is_sensitive, Ordering::Relaxed);
+    LAST_CHECK_MS.store(now_ms, Ordering::Release);
+    is_sensitive
 }
 
 /// 当前前台 exe basename；按 HWND 缓存（附带 2 秒兜底 TTL）。权限不足/锁屏/敏感程序返回 None。
@@ -109,30 +203,30 @@ pub fn current_app() -> Option<String> {
     if !enabled() {
         return None;
     }
-    current_cached(true).0
+    current_cached_app()
 }
 
-fn current_cached(keep_name: bool) -> (Option<String>, bool) {
+fn current_cached_app() -> Option<String> {
     let hwnd: HWND = unsafe { GetForegroundWindow() };
     let hwnd_raw = hwnd.0 as isize;
     if hwnd_raw == 0 {
-        return (None, false);
+        return None;
     }
     let Ok(mut c) = cache().lock() else {
-        return (None, false);
+        return None;
     };
-    if c.hwnd_raw == hwnd_raw && c.checked_at.elapsed() < CACHE_FALLBACK_TTL {
-        return (
-            if keep_name { c.exe_name.clone() } else { None },
-            c.is_sensitive,
-        );
+    if c.hwnd_raw == hwnd_raw && c.name_loaded && c.checked_at.elapsed() < CACHE_FALLBACK_TTL {
+        return c.exe_name.clone();
     }
-    let (exe_name, is_sensitive) = query_foreground_info(hwnd, keep_name);
+    let (exe_name, is_sensitive) = query_foreground_info(hwnd, true);
     c.hwnd_raw = hwnd_raw;
     c.checked_at = Instant::now();
-    c.exe_name = if keep_name { exe_name.clone() } else { None };
+    c.exe_name = exe_name.clone();
+    c.name_loaded = true;
     c.is_sensitive = is_sensitive;
-    (exe_name, is_sensitive)
+    SENSITIVE_CACHE.store(is_sensitive, Ordering::Relaxed);
+    LAST_CHECK_MS.store(mono_ms(), Ordering::Release);
+    exe_name
 }
 
 fn query_foreground_info(hwnd: HWND, keep_name: bool) -> (Option<String>, bool) {
@@ -210,4 +304,27 @@ pub fn cursor_grid_in_client() -> Option<(u16, u16)> {
         gx.clamp(0, GRID_W - 1) as u16,
         gy.clamp(0, GRID_H - 1) as u16,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_and_ignored_exe_lists_work() {
+        assert!(is_sensitive_exe("keepassxc.exe"));
+        assert!(is_sensitive_exe("1password.exe"));
+        assert!(!is_sensitive_exe("notepad.exe"));
+        assert!(is_ignored("dwm.exe"));
+        assert!(is_ignored("bitwarden.exe"));
+        assert!(!is_ignored("code.exe"));
+    }
+
+    #[test]
+    fn invalidate_cache_clears_fast_path_timestamp() {
+        LAST_CHECK_MS.store(mono_ms(), Ordering::Release);
+        assert_ne!(LAST_CHECK_MS.load(Ordering::Acquire), 0);
+        invalidate_cache();
+        assert_eq!(LAST_CHECK_MS.load(Ordering::Acquire), 0);
+    }
 }

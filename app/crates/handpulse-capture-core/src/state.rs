@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -29,6 +29,8 @@ pub struct Shared {
     pub snapshot: Mutex<Snapshot>,
     /// 实时帧订阅；由主程序（Phase 1）或 CaptureClient（Phase 2+）设置。
     pub live: Mutex<Option<Arc<dyn LiveSink>>>,
+    /// 快速原子标志：是否存在活跃的实时帧订阅（避免 flush 热路径无谓构造 LiveFrame / trace 拷贝）。
+    pub has_live_sink: AtomicBool,
     pub live_bucket: Mutex<Option<CurrentBucket>>,
     pub bucket_seconds: AtomicU32,
     pub shutdown_request: AtomicBool,
@@ -53,6 +55,7 @@ impl Shared {
             storage_error: Arc::new(Mutex::new(None)),
             snapshot: Mutex::new(Snapshot::default()),
             live: Mutex::new(None),
+            has_live_sink: AtomicBool::new(false),
             live_bucket: Mutex::new(None),
             bucket_seconds: AtomicU32::new(bucket_seconds),
             shutdown_request: AtomicBool::new(false),
@@ -66,6 +69,8 @@ impl Shared {
 
     /// 设置实时帧订阅。传 None 取消订阅（订阅只影响转发，不影响采集）。
     pub fn set_live_sink(&self, sink: Option<Arc<dyn LiveSink>>) {
+        let present = sink.is_some();
         *self.live.lock() = sink;
+        self.has_live_sink.store(present, Ordering::Release);
     }
 }

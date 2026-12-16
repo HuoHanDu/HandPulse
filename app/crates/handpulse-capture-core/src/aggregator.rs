@@ -21,7 +21,7 @@ use super::snapshot::{
     TopKey,
 };
 use super::state::Shared;
-use super::trace::{TRACE_BUFFER_CAP, TRACE_MIN_INTERVAL_MS, TracePoint, trace_should_sample};
+use super::trace::{TRACE_BUFFER_CAP, TRACE_MIN_INTERVAL_MS, TracePoint, trace_dist_ge_min};
 use super::{MouseBtn, RawEvent, now_ms};
 use crate::payload::{
     AppUsage, CurrentBucket, Device, KbPayload, MousePayload, PadPayload, PersistBucket, encode,
@@ -32,8 +32,13 @@ pub const KEY_COUNT: usize = 104;
 pub const GRID_W: usize = 32;
 pub const GRID_H: usize = 18;
 const FLUSH_MS: u64 = 100;
-/// 有事件积压时提前发帧，保证事件→帧发送 p99 < 30ms（G1）；空闲时仍按 100ms 心跳。
-const ACTIVE_FLUSH_MS: u64 = 20;
+/// 有事件或轨迹点积压时 16ms 提前发帧，保证实时鼠标轨迹/输入端到端延迟 < 20ms。
+const ACTIVE_FLUSH_MS: u64 = 16;
+const TRACE_MIN_INTERVAL: Duration = Duration::from_millis(TRACE_MIN_INTERVAL_MS as u64);
+/// `shared.snapshot` 与 `shared.live_bucket` 的常态发布间隔（1 Hz），消除 50 Hz 全量克隆开销。
+const SNAPSHOT_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
+/// 单调时钟到 epoch 毫秒锚点的刷新间隔（1 Hz），避免每事件调用 `SystemTime::now()`。
+const ANCHOR_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const LATENCY_CAP: usize = 1024;
 const SECOND_CAP: usize = 60;
 const MAX_EVENT_ATS: usize = 512;
@@ -85,6 +90,9 @@ fn is_sensitive_foreground() -> bool {
 
 #[cfg(windows)]
 fn foreground_client_grid() -> Option<(u8, u8)> {
+    if !foreground::enabled() {
+        return None;
+    }
     foreground::cursor_grid_in_client().map(|(x, y)| (x as u8, y as u8))
 }
 
@@ -336,8 +344,17 @@ pub struct Aggregator {
     /// 轨迹记录开关与采样状态（由 `run` 从 Shared 同步）。
     trace_enabled: bool,
     trace_shared: Option<Arc<Shared>>,
-    trace_last_ts: Option<i64>,
+    trace_last_at: Option<Instant>,
     trace_last_pos: Option<(i32, i32)>,
+    /// 线程本地轨迹批缓冲：采样零锁追加，每 16ms flush 一次性移入 `Shared::trace_buf` 与 `LiveFrame.trace`。
+    trace_batch: Vec<TracePoint>,
+    /// 单调时钟 → Unix epoch 毫秒锚点，每秒刷新一次，避免热路径调用 `SystemTime::now()`。
+    mono_anchor: Instant,
+    epoch_anchor_ms: i64,
+    last_anchor_refresh: Instant,
+    /// 上次发布 `shared.snapshot` / `shared.live_bucket` 的时间与脏标志。
+    last_snapshot_publish: Instant,
+    snapshot_dirty: bool,
     speed_window_start: Instant,
     speed_window_px: f64,
     streak_start: Option<Instant>,
@@ -361,11 +378,13 @@ pub fn grid_coords(x: i32, y: i32, width: i32, height: i32) -> (u8, u8) {
     (gx, gy)
 }
 
-/// 32×18 网格上从 `a` 到 `b` 的直线经过的格子（含两端，Bresenham）。
-///
-/// 0.9.30 起移动热力图用它把相邻两个 50ms 采样点连成线：快速移动不再只有
-/// 零星几个格子有数，而是整条路径都计入（语义：路径经过该格子的次数）。
-pub fn grid_line(a: (u8, u8), b: (u8, u8)) -> Vec<(u8, u8)> {
+/// 无堆分配 Bresenham 直线遍历；`skip_first = true` 时跳过起点 `a`。
+pub fn for_each_grid_line(
+    a: (u8, u8),
+    b: (u8, u8),
+    skip_first: bool,
+    mut f: impl FnMut(u8, u8),
+) {
     let (mut x0, mut y0) = (a.0 as i32, a.1 as i32);
     let (x1, y1) = (b.0 as i32, b.1 as i32);
     let dx = (x1 - x0).abs();
@@ -373,9 +392,12 @@ pub fn grid_line(a: (u8, u8), b: (u8, u8)) -> Vec<(u8, u8)> {
     let sx = if x0 < x1 { 1 } else { -1 };
     let sy = if y0 < y1 { 1 } else { -1 };
     let mut err = dx + dy;
-    let mut out = Vec::with_capacity((dx.max(-dy) + 1) as usize);
+    let mut first = true;
     loop {
-        out.push((x0 as u8, y0 as u8));
+        if !(skip_first && first) {
+            f(x0 as u8, y0 as u8);
+        }
+        first = false;
         if x0 == x1 && y0 == y1 {
             break;
         }
@@ -389,6 +411,17 @@ pub fn grid_line(a: (u8, u8), b: (u8, u8)) -> Vec<(u8, u8)> {
             y0 += sy;
         }
     }
+}
+
+/// 32×18 网格上从 `a` 到 `b` 的直线经过的格子（含两端，Bresenham）。
+///
+/// 0.9.30 起移动热力图用它把相邻两个 50ms 采样点连成线：快速移动不再只有
+/// 零星几个格子有数，而是整条路径都计入（语义：路径经过该格子的次数）。
+pub fn grid_line(a: (u8, u8), b: (u8, u8)) -> Vec<(u8, u8)> {
+    let dx = (b.0 as i32 - a.0 as i32).abs();
+    let dy = (b.1 as i32 - a.1 as i32).abs();
+    let mut out = Vec::with_capacity((dx.max(dy) + 1) as usize);
+    for_each_grid_line(a, b, false, |x, y| out.push((x, y)));
     out
 }
 
@@ -442,6 +475,7 @@ fn pair_gap_bin(ms: u64) -> usize {
 impl Aggregator {
     pub fn new(keymap: Arc<Keymap>, sink: Option<Arc<dyn BucketSink>>, granularity: u32) -> Self {
         let now = Instant::now();
+        let epoch_now = now_ms() as i64;
         Self {
             keymap,
             sink,
@@ -484,8 +518,14 @@ impl Aggregator {
             last_app_move_app: None,
             trace_enabled: false,
             trace_shared: None,
-            trace_last_ts: None,
+            trace_last_at: None,
             trace_last_pos: None,
+            trace_batch: Vec::with_capacity(16),
+            mono_anchor: now,
+            epoch_anchor_ms: epoch_now,
+            last_anchor_refresh: now,
+            last_snapshot_publish: now,
+            snapshot_dirty: true,
             speed_window_start: now,
             speed_window_px: 0.0,
             streak_start: None,
@@ -497,7 +537,29 @@ impl Aggregator {
         }
     }
 
+    #[inline]
+    fn ts_ms_at(&self, at: Instant) -> i64 {
+        if at >= self.mono_anchor {
+            self.epoch_anchor_ms
+                .saturating_add(at.duration_since(self.mono_anchor).as_millis() as i64)
+        } else {
+            self.epoch_anchor_ms
+                .saturating_sub(self.mono_anchor.duration_since(at).as_millis() as i64)
+        }
+    }
+
+    fn refresh_clock_anchor(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_anchor_refresh) >= ANCHOR_REFRESH_INTERVAL {
+            self.mono_anchor = now;
+            self.epoch_anchor_ms = now_ms() as i64;
+            self.last_anchor_refresh = now;
+        }
+    }
+
     pub fn set_paused(&mut self, paused: bool) {
+        if paused != self.paused {
+            self.snapshot_dirty = true;
+        }
         if paused && !self.paused {
             self.pressed.clear();
             self.recent.clear();
@@ -505,8 +567,9 @@ impl Aggregator {
             self.last_move_cell = None;
             self.last_app_move_cell = None;
             self.last_app_move_app = None;
-            self.trace_last_ts = None;
+            self.trace_last_at = None;
             self.trace_last_pos = None;
+            self.trace_batch.clear();
             if let Some(shared) = &self.trace_shared {
                 shared.trace_buf.lock().clear();
             }
@@ -515,7 +578,7 @@ impl Aggregator {
     }
 
     pub fn has_pending_events(&self) -> bool {
-        !self.frame.event_ats.is_empty()
+        !self.frame.event_ats.is_empty() || !self.trace_batch.is_empty()
     }
 
     pub fn reset_session(&mut self) {
@@ -554,8 +617,13 @@ impl Aggregator {
         self.last_move_cell = None;
         self.last_app_move_cell = None;
         self.last_app_move_app = None;
-        self.trace_last_ts = None;
+        self.trace_last_at = None;
         self.trace_last_pos = None;
+        self.trace_batch.clear();
+        self.mono_anchor = now;
+        self.epoch_anchor_ms = now_ms() as i64;
+        self.last_anchor_refresh = now;
+        self.snapshot_dirty = true;
         if let Some(shared) = &self.trace_shared {
             shared.trace_buf.lock().clear();
         }
@@ -647,29 +715,6 @@ impl Aggregator {
         }
     }
 
-    fn record_app_move_grid(&mut self, gx: u8, gy: u8) {
-        #[cfg(windows)]
-        if let Some(app) = foreground::current_app() {
-            let cell = gy as u16 * 32 + gx as u16;
-            *self
-                .bucket
-                .apps
-                .entry(app.clone())
-                .or_default()
-                .move_grid
-                .entry(cell)
-                .or_default() += 1;
-            *self
-                .frame
-                .apps
-                .entry(app)
-                .or_default()
-                .move_grid
-                .entry(cell)
-                .or_default() += 1;
-        }
-    }
-
     fn record_app_move(&mut self, dist: f64) {
         #[cfg(windows)]
         if let Some(app) = foreground::current_app() {
@@ -679,42 +724,65 @@ impl Aggregator {
         }
     }
 
-    /// 轨迹记录：开启时按 8ms / 4px 抽稀取光标位置，写入 Shared 缓冲。
+    /// 轨迹记录：开启时按 8ms / 4px 抽稀取光标位置，写入线程本地批缓冲。
     ///
-    /// 缓冲由 helper 会话循环抽空并通过管道发给主程序；这里只负责采样，
-    /// 不碰文件/数据库（docs/09 约束）。
-    fn record_trace_point(&mut self) {
+    /// 快路径（关闭或 < 8ms）只需 2 次条件判断直接返回（~1ns），不调用
+    /// `SystemTime::now()`、`GetCursorPos()`、`Arc::clone` 或 `Mutex::lock()`；
+    /// 命中的点在每 16ms `flush()` 时一次加锁移入 `Shared::trace_buf` 并附带进 `LiveFrame.trace`。
+    #[inline]
+    fn record_trace_point(&mut self, at: Instant) {
         if !self.trace_enabled {
             return;
         }
-        let Some(shared) = self.trace_shared.clone() else {
-            return;
-        };
-        // 时间闸门放在 GetCursorPos 之前：1kHz 鼠标下避免每个事件都查光标
-        // （0.9.30 实测轨迹页打开时掉帧，主要是这里与前端大查询叠加）。
-        let now_ts = now_ms() as i64;
-        if let Some(last_ts) = self.trace_last_ts
-            && now_ts.saturating_sub(last_ts) < TRACE_MIN_INTERVAL_MS
+        if let Some(last_at) = self.trace_last_at
+            && at.saturating_duration_since(last_at) < TRACE_MIN_INTERVAL
         {
             return;
         }
         let Some((x, y)) = mouse_cursor_pos() else {
             return;
         };
-        if self.trace_last_pos == Some((x, y)) {
+        if let Some(last_pos) = self.trace_last_pos
+            && !trace_dist_ge_min(last_pos, (x, y))
+        {
             return;
         }
-        if !trace_should_sample(self.trace_last_ts, self.trace_last_pos, now_ts, (x, y)) {
-            return;
-        }
-        self.trace_last_ts = Some(now_ts);
+        let now_ts = self.ts_ms_at(at);
+        self.trace_last_at = Some(at);
         self.trace_last_pos = Some((x, y));
-        let mut buf = shared.trace_buf.lock();
-        if buf.len() >= TRACE_BUFFER_CAP {
-            buf.pop_front();
-            shared.trace_dropped.fetch_add(1, Ordering::Relaxed);
+        self.trace_batch.push(TracePoint { ts: now_ts, x, y });
+    }
+
+    /// 一次性把线程本地 `trace_batch` 移入 `shared.trace_buf`，并在需要时收集为实时帧轨迹。
+    fn flush_trace_batch(&mut self, shared: &Shared, collect_live: bool) -> Vec<(i64, i32, i32)> {
+        if self.trace_batch.is_empty() {
+            return Vec::new();
         }
-        buf.push_back(TracePoint { ts: now_ts, x, y });
+        let mut live_trace = if collect_live {
+            Vec::with_capacity(self.trace_batch.len())
+        } else {
+            Vec::new()
+        };
+        let mut buf = shared.trace_buf.lock();
+        let total = buf.len() + self.trace_batch.len();
+        if total > TRACE_BUFFER_CAP {
+            let overflow = (total - TRACE_BUFFER_CAP).min(buf.len());
+            buf.drain(..overflow);
+            shared
+                .trace_dropped
+                .fetch_add(overflow as u64, Ordering::Relaxed);
+        }
+        for pt in self.trace_batch.drain(..) {
+            if collect_live {
+                live_trace.push((pt.ts, pt.x, pt.y));
+            }
+            if buf.len() >= TRACE_BUFFER_CAP {
+                buf.pop_front();
+                shared.trace_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            buf.push_back(pt);
+        }
+        live_trace
     }
 
     fn record_app_duration(&mut self, now: Instant) {
@@ -777,16 +845,16 @@ impl Aggregator {
             self.last_app_move_app = None;
             return;
         }
-        self.last_event_ms = now_ms();
+        let at = match ev {
+            RawEvent::Key { at, .. }
+            | RawEvent::Button { at, .. }
+            | RawEvent::Wheel { at, .. }
+            | RawEvent::Move { at, .. }
+            | RawEvent::AbsoluteMove { at }
+            | RawEvent::PadButton { at, .. } => at,
+        };
+        self.last_event_ms = self.ts_ms_at(at).max(0) as u64;
         if self.frame.event_ats.len() < MAX_EVENT_ATS {
-            let at = match ev {
-                RawEvent::Key { at, .. } => at,
-                RawEvent::Button { at, .. } => at,
-                RawEvent::Wheel { at, .. } => at,
-                RawEvent::Move { at, .. } => at,
-                RawEvent::AbsoluteMove { at } => at,
-                RawEvent::PadButton { at, .. } => at,
-            };
             self.frame.event_ats.push(at);
         }
         self.events += 1;
@@ -929,41 +997,57 @@ impl Aggregator {
                         self.last_app_move_app = None;
                     }
                     let current = (gx, gy);
-                    let cells: Vec<(u8, u8)> = match self.last_move_cell {
+                    match self.last_move_cell {
                         Some(prev) if prev != current => {
-                            grid_line(prev, current).into_iter().skip(1).collect()
+                            for_each_grid_line(prev, current, true, |cx, cy| {
+                                let cell = cy as usize * GRID_W + cx as usize;
+                                self.move_grid[cell] += 1;
+                                self.bucket.move_grid[cell] += 1;
+                                self.frame.move_grid.push((cx, cy));
+                            });
                         }
-                        _ => vec![current],
-                    };
-                    for (cx, cy) in &cells {
-                        let cell = *cy as usize * GRID_W + *cx as usize;
-                        self.move_grid[cell] += 1;
-                        self.bucket.move_grid[cell] += 1;
-                        self.frame.move_grid.push((*cx, *cy));
+                        _ => {
+                            let cell = current.1 as usize * GRID_W + current.0 as usize;
+                            self.move_grid[cell] += 1;
+                            self.bucket.move_grid[cell] += 1;
+                            self.frame.move_grid.push(current);
+                        }
                     }
                     self.last_move_cell = Some(current);
                     self.last_move_sample = Some(at);
 
-                    // 前台应用网格同样补线，但只在同一个应用内连：切应用时只记单格。
+                    // 前台应用网格同样补线（仅在前台统计开启时由 foreground_client_grid 返回 Some），
+                    // 在同一个应用内连线，且一次哈希查找复用所有路径格子（零 Vec 分配、零重复查前台）。
                     if let Some((agx, agy)) = foreground_client_grid() {
                         let app = foreground_app_name();
                         let same_app = app.is_some() && app == self.last_app_move_app;
-                        let app_cells: Vec<(u8, u8)> = match (same_app, self.last_app_move_cell) {
-                            (true, Some(prev)) if prev != (agx, agy) => {
-                                grid_line(prev, (agx, agy)).into_iter().skip(1).collect()
+                        if let Some(ref app_name) = app {
+                            let bucket_grid =
+                                &mut self.bucket.apps.entry(app_name.clone()).or_default().move_grid;
+                            let frame_grid =
+                                &mut self.frame.apps.entry(app_name.clone()).or_default().move_grid;
+                            match (same_app, self.last_app_move_cell) {
+                                (true, Some(prev)) if prev != (agx, agy) => {
+                                    for_each_grid_line(prev, (agx, agy), true, |cx, cy| {
+                                        let cell = cy as u16 * 32 + cx as u16;
+                                        *bucket_grid.entry(cell).or_default() += 1;
+                                        *frame_grid.entry(cell).or_default() += 1;
+                                    });
+                                }
+                                _ => {
+                                    let cell = agy as u16 * 32 + agx as u16;
+                                    *bucket_grid.entry(cell).or_default() += 1;
+                                    *frame_grid.entry(cell).or_default() += 1;
+                                }
                             }
-                            _ => vec![(agx, agy)],
-                        };
-                        for (cx, cy) in app_cells {
-                            self.record_app_move_grid(cx, cy);
                         }
                         self.last_app_move_cell = Some((agx, agy));
                         self.last_app_move_app = app;
                     }
                 }
 
-                // 轨迹记录（用户显式开启时）：抽稀采光标位置，交给 helper 会话发送。
-                self.record_trace_point();
+                // 轨迹记录（用户显式开启时）：2 指令时间闸门 + 纯整数距离抽稀 + 本地批缓冲。
+                self.record_trace_point(at);
             }
             RawEvent::AbsoluteMove { .. } => {
                 self.mouse_events += 1;
@@ -1031,27 +1115,42 @@ impl Aggregator {
         self.session_id = advance_session_id(self.session_id);
         self.recent.clear();
         *shared.live_bucket.lock() = Some(self.bucket.current());
+        self.snapshot_dirty = true;
     }
 
-    /// 把当前增量封帧、更新快照并通过 LiveSink 发给主程序；发送失败只清订阅。
+    /// 把当前增量封帧、按需更新快照并通过 LiveSink 发给主程序；发送失败只清订阅。
     pub fn flush(&mut self, shared: &Shared) {
         let now = Instant::now();
+        self.refresh_clock_anchor(now);
         let paused = shared.paused.load(Ordering::Relaxed);
+        if paused != self.paused {
+            self.set_paused(paused);
+        }
         if paused {
             if self.bucket.has_kb() || self.bucket.has_mouse() || self.bucket.has_pad() {
                 self.close_bucket(shared);
             }
             self.frame.reset();
+            self.trace_batch.clear();
             self.last_flush = now;
             self.bucket.ts = align_ts(self.granularity);
-            *shared.live_bucket.lock() = Some(self.bucket.current());
-            *shared.snapshot.lock() = self.snapshot(shared);
+            if self.snapshot_dirty
+                || now.saturating_duration_since(self.last_snapshot_publish)
+                    >= SNAPSHOT_PUBLISH_INTERVAL
+            {
+                *shared.live_bucket.lock() = Some(self.bucket.current());
+                *shared.snapshot.lock() = self.snapshot(shared);
+                self.last_snapshot_publish = now;
+                self.snapshot_dirty = false;
+            }
             return;
         }
 
         // 清理超过 60s 未抬起的残留按键（例如 UAC/窗口切换丢失 key-up），防止永久卡键。
-        self.pressed
-            .retain(|_, start| now.saturating_duration_since(*start) <= STUCK_KEY_TTL);
+        if !self.pressed.is_empty() {
+            self.pressed
+                .retain(|_, start| now.saturating_duration_since(*start) <= STUCK_KEY_TTL);
+        }
 
         self.record_app_duration(now);
 
@@ -1080,56 +1179,30 @@ impl Aggregator {
             self.latencies.push_back(ms);
         }
 
-        self.seq += 1;
-        let frame = LiveFrame {
-            seq: self.seq,
-            ts: now_ms(),
-            keys: self.frame.keys.drain().collect(),
-            clicks: self.frame.clicks,
-            wheel: self.frame.wheel,
-            dx: self.frame.dx,
-            dy: self.frame.dy,
-            grid: self.frame.grid.clone(),
-            move_grid: self.frame.move_grid.clone(),
-            pairs: self.frame.pairs.drain().collect(),
-            pair_gap: self.frame.pair_gap.drain().collect(),
-            apps: self
-                .frame
-                .apps
-                .drain()
-                .map(|(name, u)| {
-                    (
-                        name,
-                        LiveAppUsage {
-                            ms: u.ms,
-                            keys: u.keys,
-                            clicks: u.clicks,
-                            wheel: u.wheel,
-                            px: u.px,
-                            buttons: [
-                                u.buttons[0] as u32,
-                                u.buttons[1] as u32,
-                                u.buttons[2] as u32,
-                                u.buttons[3] as u32,
-                                u.buttons[4] as u32,
-                            ],
-                            key_counts: u.key_counts.into_iter().collect(),
-                            pair: u.pair.into_iter().collect(),
-                            pair_gap: u.pair_gap.into_iter().collect(),
-                            click_grid: u.click_grid.into_iter().collect(),
-                            move_grid: u.move_grid.into_iter().collect(),
-                        },
-                    )
-                })
-                .collect(),
-            current_app: foreground_current(),
-        };
+        let has_live_sink = shared.has_live_sink.load(Ordering::Acquire);
+        let trace_flushed = !self.trace_batch.is_empty();
+        let live_trace = self.flush_trace_batch(shared, has_live_sink);
 
-        self.second_acc.ts = now_ms();
-        self.second_acc.keys += frame.keys.iter().map(|(_, d)| *d).sum::<u32>();
-        self.second_acc.clicks += frame.clicks.iter().sum::<u32>();
-        self.second_acc.wheel += (frame.wheel[0] + frame.wheel[1]).max(0) as u32;
-        self.second_acc.move_px += self.frame.move_px;
+        let has_delta = !self.frame.keys.is_empty()
+            || self.frame.clicks != [0; 5]
+            || self.frame.wheel != [0; 2]
+            || self.frame.dx != 0
+            || self.frame.dy != 0
+            || !self.frame.grid.is_empty()
+            || !self.frame.move_grid.is_empty()
+            || !self.frame.pairs.is_empty()
+            || !self.frame.pair_gap.is_empty()
+            || !self.frame.apps.is_empty()
+            || trace_flushed;
+
+        let flush_ts = self.ts_ms_at(now).max(0) as u64;
+        if has_delta {
+            self.second_acc.ts = flush_ts;
+            self.second_acc.keys += self.frame.keys.values().copied().sum::<u32>();
+            self.second_acc.clicks += self.frame.clicks.iter().sum::<u32>();
+            self.second_acc.wheel += (self.frame.wheel[0] + self.frame.wheel[1]).max(0) as u32;
+            self.second_acc.move_px += self.frame.move_px;
+        }
         if now.saturating_duration_since(self.second_start) >= Duration::from_secs(1) {
             let sample = std::mem::take(&mut self.second_acc);
             if self.seconds.len() >= SECOND_CAP {
@@ -1141,7 +1214,7 @@ impl Aggregator {
 
         // 桶边界（含时钟回拨保护：now_s < bucket.ts 时也干净滚桶）
         let wanted = shared.bucket_seconds.load(Ordering::Relaxed);
-        let now_s = now_secs();
+        let now_s = self.ts_ms_at(now) / 1000;
         if wanted != self.granularity {
             self.close_bucket(shared);
             self.granularity = wanted;
@@ -1149,16 +1222,75 @@ impl Aggregator {
         } else if now_s >= self.bucket.ts + self.granularity as i64 || now_s < self.bucket.ts {
             self.close_bucket(shared);
         }
-        *shared.live_bucket.lock() = Some(self.bucket.current());
 
-        *shared.snapshot.lock() = self.snapshot(shared);
-
-        // 只锁一次并复用 guard；发送失败时在同一 guard 里清空订阅，避免 parking_lot 自锁
-        let mut slot = shared.live.lock();
-        if slot.as_ref().is_some_and(|sink| !sink.send(frame)) {
-            *slot = None;
+        // 1 Hz 发布 snapshot 与 live_bucket（首次、关桶、暂停切换、重置时立即发布），
+        // 避免每 16ms/100ms 重复深拷贝 104 键 + 576 网格 + 全部应用统计。
+        if self.snapshot_dirty
+            || now.saturating_duration_since(self.last_snapshot_publish)
+                >= SNAPSHOT_PUBLISH_INTERVAL
+        {
+            *shared.live_bucket.lock() = Some(self.bucket.current());
+            *shared.snapshot.lock() = self.snapshot(shared);
+            self.last_snapshot_publish = now;
+            self.snapshot_dirty = false;
         }
-        drop(slot);
+
+        // 仅在真正有增量时发送 LiveFrame（彻底消除空闲时 10 Hz 空帧与序列化开销）。
+        if has_delta {
+            self.seq += 1;
+            if has_live_sink {
+                let frame = LiveFrame {
+                    seq: self.seq,
+                    ts: flush_ts,
+                    keys: self.frame.keys.drain().collect(),
+                    clicks: self.frame.clicks,
+                    wheel: self.frame.wheel,
+                    dx: self.frame.dx,
+                    dy: self.frame.dy,
+                    grid: std::mem::take(&mut self.frame.grid),
+                    move_grid: std::mem::take(&mut self.frame.move_grid),
+                    pairs: self.frame.pairs.drain().collect(),
+                    pair_gap: self.frame.pair_gap.drain().collect(),
+                    apps: self
+                        .frame
+                        .apps
+                        .drain()
+                        .map(|(name, u)| {
+                            (
+                                name,
+                                LiveAppUsage {
+                                    ms: u.ms,
+                                    keys: u.keys,
+                                    clicks: u.clicks,
+                                    wheel: u.wheel,
+                                    px: u.px,
+                                    buttons: [
+                                        u.buttons[0] as u32,
+                                        u.buttons[1] as u32,
+                                        u.buttons[2] as u32,
+                                        u.buttons[3] as u32,
+                                        u.buttons[4] as u32,
+                                    ],
+                                    key_counts: u.key_counts.into_iter().collect(),
+                                    pair: u.pair.into_iter().collect(),
+                                    pair_gap: u.pair_gap.into_iter().collect(),
+                                    click_grid: u.click_grid.into_iter().collect(),
+                                    move_grid: u.move_grid.into_iter().collect(),
+                                },
+                            )
+                        })
+                        .collect(),
+                    current_app: foreground_current(),
+                    trace: live_trace,
+                };
+                // 只锁一次并复用 guard；发送失败时在同一 guard 里清空订阅，避免 parking_lot 自锁
+                let mut slot = shared.live.lock();
+                if slot.as_ref().is_some_and(|sink| !sink.send(frame)) {
+                    *slot = None;
+                    shared.has_live_sink.store(false, Ordering::Release);
+                }
+            }
+        }
 
         self.frame.reset();
         self.last_flush = now;
@@ -1286,17 +1418,31 @@ impl Aggregator {
     }
 }
 
+#[cfg(windows)]
+fn set_below_normal_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 pub fn run(
     shared: Arc<Shared>,
     keymap: Arc<Keymap>,
     rx: Receiver<RawEvent>,
     sink: Option<Arc<dyn BucketSink>>,
 ) {
+    #[cfg(windows)]
+    set_below_normal_priority();
+
     let granularity = shared.bucket_seconds.load(Ordering::Relaxed);
     let mut agg = Aggregator::new(keymap, sink, granularity);
     agg.trace_shared = Some(shared.clone());
     loop {
         if shared.shutdown_request.load(Ordering::Relaxed) {
+            let _ = agg.flush_trace_batch(&shared, false);
             agg.close_bucket(&shared);
             *shared.snapshot.lock() = agg.snapshot(&shared);
             shared.shutdown_ack.store(true, Ordering::Relaxed);
@@ -1308,8 +1454,9 @@ pub fn run(
         if trace_enabled != agg.trace_enabled {
             agg.trace_enabled = trace_enabled;
             if !trace_enabled {
-                agg.trace_last_ts = None;
+                agg.trace_last_at = None;
                 agg.trace_last_pos = None;
+                agg.trace_batch.clear();
                 shared.trace_buf.lock().clear();
             }
         }
@@ -1318,6 +1465,8 @@ pub fn run(
             agg.close_bucket(&shared);
             agg.reset_session();
             *shared.snapshot.lock() = agg.snapshot(&shared);
+            agg.last_snapshot_publish = Instant::now();
+            agg.snapshot_dirty = false;
             shared.reset_ack.store(true, Ordering::Relaxed);
         }
 
@@ -1691,6 +1840,15 @@ mod tests {
         assert!(snap.stats.running);
         assert_eq!(snap.summary.keys, 1);
         let seq_before = agg.seq;
+        // 空闲时 flush 不再发送空 LiveFrame，seq 保持不变。
+        agg.flush(&shared);
+        assert_eq!(agg.seq, seq_before);
+        // 新增量到来后 flush 才推进 seq。
+        agg.handle(RawEvent::Move {
+            dx: 5,
+            dy: 0,
+            at: Instant::now(),
+        });
         agg.flush(&shared);
         assert_eq!(agg.seq, seq_before + 1);
         assert_eq!(agg.snapshot(&Shared::new(60)).session.keys.len(), 1);
@@ -1867,7 +2025,59 @@ mod tests {
         assert_eq!(line.len(), 32);
     }
 
-    /// 开启轨迹后，移动事件必须把光标位置写进 Shared 缓冲（session 线程据此发 Trace）。
+    /// 测试用实时帧出口：收集 flush 发出的 LiveFrame。
+    #[derive(Default)]
+    struct CollectLiveSink(Mutex<Vec<LiveFrame>>);
+
+    impl crate::sink::LiveSink for CollectLiveSink {
+        fn send(&self, frame: LiveFrame) -> bool {
+            self.0.lock().push(frame);
+            true
+        }
+    }
+
+    #[test]
+    fn for_each_grid_line_matches_grid_line_and_skips_first() {
+        let full = grid_line((1, 2), (9, 6));
+        let mut collected = Vec::new();
+        for_each_grid_line((1, 2), (9, 6), false, |x, y| collected.push((x, y)));
+        assert_eq!(collected, full);
+
+        let mut skipped = Vec::new();
+        for_each_grid_line((1, 2), (9, 6), true, |x, y| skipped.push((x, y)));
+        assert_eq!(skipped, full[1..]);
+    }
+
+    #[test]
+    fn idle_flush_skips_empty_live_frame_and_throttles_snapshot() {
+        let (mut agg, km) = new_agg();
+        let shared = Shared::new(60);
+        let live_sink = Arc::new(CollectLiveSink::default());
+        shared.set_live_sink(Some(live_sink.clone()));
+
+        // 首次空闲 flush：会发布初始 snapshot（running=true），但不发空 LiveFrame。
+        agg.flush(&shared);
+        assert!(shared.snapshot.lock().stats.running);
+        assert!(live_sink.0.lock().is_empty(), "空闲不应发送空 LiveFrame");
+
+        // 1 秒内收到新事件并 flush：立刻发 LiveFrame，但 snapshot 仍节流在 1 Hz。
+        let id = key_id(&km, 0x11, false);
+        agg.handle(RawEvent::Key {
+            key_id: Some(id),
+            down: true,
+            at: Instant::now(),
+            unmapped: None,
+        });
+        agg.flush(&shared);
+        assert_eq!(live_sink.0.lock().len(), 1, "有增量必须立刻发 LiveFrame");
+        assert_eq!(
+            shared.snapshot.lock().stats.events,
+            0,
+            "1s 内非脏态不重复全量克隆 snapshot"
+        );
+    }
+
+    /// 开启轨迹后，移动事件先写入线程本地批缓冲（零锁），flush 时一次移入 Shared 缓冲并随 LiveFrame.trace 推送。
     #[cfg(windows)]
     #[test]
     fn trace_sampling_buffers_points_when_enabled() {
@@ -1876,17 +2086,36 @@ mod tests {
         }
         let shared = Shared::new(60);
         shared.trace_enabled.store(true, Ordering::Relaxed);
+        let live_sink = Arc::new(CollectLiveSink::default());
+        shared.set_live_sink(Some(live_sink.clone()));
         let (mut agg, _km) = new_agg();
         agg.trace_shared = Some(shared.clone());
         agg.trace_enabled = true;
+        let t0 = Instant::now();
         agg.handle(RawEvent::Move {
             dx: 12,
             dy: 8,
-            at: Instant::now(),
+            at: t0,
         });
+        // 8ms 内的后续移动在 2 指令快路径直接返回，不会再采点。
+        agg.handle(RawEvent::Move {
+            dx: 20,
+            dy: 20,
+            at: t0 + Duration::from_millis(2),
+        });
+        assert_eq!(agg.trace_batch.len(), 1, "一次移动应进入本地批缓冲，8ms 内节流");
+        assert!(
+            shared.trace_buf.lock().is_empty(),
+            "采样热路径不应直接锁 Shared::trace_buf"
+        );
+        agg.flush(&shared);
         let buf = shared.trace_buf.lock();
-        assert_eq!(buf.len(), 1, "开启轨迹后一次移动事件应采样一个点");
+        assert_eq!(buf.len(), 1, "flush 后应移入 Shared::trace_buf");
         assert!(buf[0].ts > 0);
+        let frames = live_sink.0.lock();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].trace.len(), 1, "LiveFrame.trace 应携带实时轨迹点");
+        assert_eq!(frames[0].trace[0], (buf[0].ts, buf[0].x, buf[0].y));
     }
 
     /// 默认关闭时不能采点（隐私默认值）。
@@ -1902,6 +2131,8 @@ mod tests {
             dy: 8,
             at: Instant::now(),
         });
+        agg.flush(&shared);
+        assert!(agg.trace_batch.is_empty());
         assert!(shared.trace_buf.lock().is_empty());
     }
 }

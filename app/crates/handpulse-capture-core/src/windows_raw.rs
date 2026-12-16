@@ -6,7 +6,7 @@
 #![cfg(windows)]
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -62,6 +62,39 @@ fn raw_shared() -> &'static Mutex<Option<Arc<Shared>>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
+/// 通知 Raw Input 消息循环在下次处理绝对坐标鼠标前重置原点（无锁，仅用于显示器/设备变更）。
+static ABS_ORIGIN_RESET_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// 虚拟桌面与主屏分辨率无锁缓存；在 `WM_DISPLAYCHANGE` / 重新注册时失效，
+/// 消除 `cursor_grid()` 每 50ms 的 4× `GetSystemMetrics` 系统调用。
+static METRICS_VALID: AtomicBool = AtomicBool::new(false);
+static METRICS_VX: AtomicI32 = AtomicI32::new(0);
+static METRICS_VY: AtomicI32 = AtomicI32::new(0);
+static METRICS_VW: AtomicI32 = AtomicI32::new(0);
+static METRICS_VH: AtomicI32 = AtomicI32::new(0);
+static METRICS_SW: AtomicI32 = AtomicI32::new(0);
+static METRICS_SH: AtomicI32 = AtomicI32::new(0);
+
+#[inline]
+pub(crate) fn invalidate_display_metrics() {
+    METRICS_VALID.store(false, Ordering::Release);
+}
+
+fn ensure_display_metrics() {
+    if METRICS_VALID.load(Ordering::Acquire) {
+        return;
+    }
+    unsafe {
+        METRICS_VX.store(GetSystemMetrics(SM_XVIRTUALSCREEN), Ordering::Relaxed);
+        METRICS_VY.store(GetSystemMetrics(SM_YVIRTUALSCREEN), Ordering::Relaxed);
+        METRICS_VW.store(GetSystemMetrics(SM_CXVIRTUALSCREEN), Ordering::Relaxed);
+        METRICS_VH.store(GetSystemMetrics(SM_CYVIRTUALSCREEN), Ordering::Relaxed);
+        METRICS_SW.store(GetSystemMetrics(SM_CXSCREEN), Ordering::Relaxed);
+        METRICS_SH.store(GetSystemMetrics(SM_CYSCREEN), Ordering::Relaxed);
+    }
+    METRICS_VALID.store(true, Ordering::Release);
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -70,6 +103,9 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_DISPLAYCHANGE | WM_INPUT_DEVICE_CHANGE => {
+            if msg == WM_DISPLAYCHANGE {
+                invalidate_display_metrics();
+            }
             // 全屏切换/显示器变更/设备热插拔后重新注册，避免设备列表或焦点路径变化导致 WM_INPUT 停发。
             if let Err(err) = register(hwnd)
                 && let Some(shared) = raw_shared()
@@ -166,8 +202,11 @@ unsafe fn run_inner(
     .map_err(|e| format!("创建 Raw Input 消息窗口失败：{e}"))?;
 
     register(hwnd)?;
+    // 在 Raw Input 消息循环上挂载事件驱动的前台窗口切换钩子（零额外线程）。
+    let fg_hook = super::foreground::install_win_event_hook();
 
     let mut pending_e1 = false;
+    let mut last_abs: Option<(i32, i32)> = None;
     let mut msg = MSG::default();
     loop {
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -175,13 +214,31 @@ unsafe fn run_inner(
             break;
         }
         if msg.message == WM_INPUT {
-            unsafe { read_raw_input(msg.lParam, shared, keymap, tx, &mut pending_e1) };
+            unsafe {
+                read_raw_input(
+                    msg.lParam,
+                    shared,
+                    keymap,
+                    tx,
+                    &mut pending_e1,
+                    &mut last_abs,
+                );
+            }
+            // WM_INPUT 跳过 TranslateMessage / DispatchMessageW 开销；仅在前台 RIM_INPUT(0)
+            // 时按 Win32 文档调用 DefWindowProcW 执行系统清理（后台 RIM_INPUTSINK(1) 无需清理）。
+            if (msg.wParam.0 & 0xff) == 0 {
+                unsafe {
+                    let _ = DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
+                }
+            }
+            continue;
         }
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
+    super::foreground::uninstall_win_event_hook(fg_hook);
     let _ = unsafe { DestroyWindow(hwnd) };
     Ok(())
 }
@@ -205,44 +262,29 @@ fn register(hwnd: HWND) -> Result<(), String> {
         RegisterRawInputDevices(&devices, std::mem::size_of::<RAWINPUTDEVICE>() as u32)
             .map_err(|e| format!("RegisterRawInputDevices 失败：{e}"))?;
     }
-    // 重新注册（首次 / 显示器变更 / 设备变更）后绝对坐标原点作废，避免第一帧出现大跳变。
-    reset_absolute_origin();
+    // 重新注册（首次 / 显示器变更 / 设备变更）后绝对坐标原点与分辨率缓存作废，避免第一帧大跳变。
+    ABS_ORIGIN_RESET_PENDING.store(true, Ordering::Release);
+    invalidate_display_metrics();
     Ok(())
 }
 
-/// 绝对坐标鼠标（远程桌面 / 触摸板 / 数位板）的上一次屏幕位置。
-///
-/// 只在 Raw Input 单线程里使用，互斥量开销可以忽略；保留互斥量是为了让
-/// `absolute_move_delta` 之类的纯函数易于测试、也避免静态可变全局。
-fn last_absolute_cursor() -> &'static Mutex<Option<(i32, i32)>> {
-    static SLOT: OnceLock<Mutex<Option<(i32, i32)>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
-}
-
-fn reset_absolute_origin() {
-    *last_absolute_cursor()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner()) = None;
-}
-
-/// 绝对坐标所覆盖的屏幕范围：(left, top, width, height)。
+/// 绝对坐标所覆盖的屏幕范围：(left, top, width, height)（走无锁缓存）。
 fn screen_bounds(virtual_desktop: bool) -> (i32, i32, i32, i32) {
-    unsafe {
-        if virtual_desktop {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                GetSystemMetrics(SM_CYVIRTUALSCREEN),
-            )
-        } else {
-            (
-                0,
-                0,
-                GetSystemMetrics(SM_CXSCREEN),
-                GetSystemMetrics(SM_CYSCREEN),
-            )
-        }
+    ensure_display_metrics();
+    if virtual_desktop {
+        (
+            METRICS_VX.load(Ordering::Relaxed),
+            METRICS_VY.load(Ordering::Relaxed),
+            METRICS_VW.load(Ordering::Relaxed),
+            METRICS_VH.load(Ordering::Relaxed),
+        )
+    } else {
+        (
+            0,
+            0,
+            METRICS_SW.load(Ordering::Relaxed),
+            METRICS_SH.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -320,35 +362,60 @@ unsafe fn read_raw_input(
     keymap: &Keymap,
     tx: &crossbeam_channel::Sender<RawEvent>,
     pending_e1: &mut bool,
+    last_abs: &mut Option<(i32, i32)>,
 ) {
-    let mut size = 0u32;
     let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
     let raw_handle = HRAWINPUT(lparam.0 as *mut core::ffi::c_void);
-    let res = unsafe { GetRawInputData(raw_handle, RID_INPUT, None, &mut size, header_size) };
-    if res == u32::MAX || (size as usize) < header_size as usize {
-        return;
-    }
-    // Vec<u8> 不保证 8 字节对齐；至少按 RAWINPUT 大小分配（键盘包 40B < RAWINPUT 48B，
-    // 但下面的字段访问仍受 read / dwSize 的长度检查保护）。
-    let alloc = (size as usize).max(std::mem::size_of::<RAWINPUT>());
-    let mut buf: Vec<u64> = vec![0u64; alloc.div_ceil(std::mem::size_of::<u64>())];
-    let read = unsafe {
-        GetRawInputData(
-            raw_handle,
-            RID_INPUT,
-            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
-            &mut size,
-            header_size,
-        )
+    // 零堆分配单次系统调用快路径：128B 栈缓冲（8 字节对齐，远超 RAWINPUT 的 48B），
+    // 消除 1k~8kHz 鼠标下的每事件堆分配与双倍 GetRawInputData 调用。
+    let mut stack_buf = [0u64; 16];
+    let stack_bytes = std::mem::size_of_val(&stack_buf) as u32;
+    let mut size = stack_bytes;
+    let mut heap_buf: Vec<u64> = Vec::new();
+    let (ptr, read): (*const u64, usize) = {
+        let r = unsafe {
+            GetRawInputData(
+                raw_handle,
+                RID_INPUT,
+                Some(stack_buf.as_mut_ptr() as *mut core::ffi::c_void),
+                &mut size,
+                header_size,
+            )
+        };
+        if r != u32::MAX {
+            if (r as usize) < header_size as usize || (r as usize) > stack_bytes as usize {
+                return;
+            }
+            (stack_buf.as_ptr(), r as usize)
+        } else {
+            // 慢路径：罕见超大包（>128B），退回探测长度 + 8 字节对齐堆缓冲。
+            let mut needed = 0u32;
+            let probe =
+                unsafe { GetRawInputData(raw_handle, RID_INPUT, None, &mut needed, header_size) };
+            if probe == u32::MAX || (needed as usize) < header_size as usize {
+                return;
+            }
+            let alloc = (needed as usize).max(std::mem::size_of::<RAWINPUT>());
+            heap_buf.resize(alloc.div_ceil(std::mem::size_of::<u64>()), 0u64);
+            let r2 = unsafe {
+                GetRawInputData(
+                    raw_handle,
+                    RID_INPUT,
+                    Some(heap_buf.as_mut_ptr() as *mut core::ffi::c_void),
+                    &mut needed,
+                    header_size,
+                )
+            };
+            if r2 == u32::MAX
+                || (r2 as usize) < header_size as usize
+                || r2 as usize > heap_buf.len() * std::mem::size_of::<u64>()
+            {
+                return;
+            }
+            (heap_buf.as_ptr(), r2 as usize)
+        }
     };
-    if read == u32::MAX
-        || (read as usize) < header_size as usize
-        || read as usize > buf.len() * std::mem::size_of::<u64>()
-    {
-        return;
-    }
-    let read = read as usize;
-    let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
+    let raw = unsafe { &*(ptr as *const RAWINPUT) };
     let at = Instant::now();
     if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
         if super::keyboard_hook::active() {
@@ -444,13 +511,12 @@ unsafe fn read_raw_input(
                     if bounds.2 <= 0 || bounds.3 <= 0 {
                         send(tx, shared, RawEvent::AbsoluteMove { at });
                     } else {
+                        if ABS_ORIGIN_RESET_PENDING.swap(false, Ordering::Acquire) {
+                            *last_abs = None;
+                        }
                         let current = absolute_screen_pos(mouse.lLastX, mouse.lLastY, bounds);
-                        let mut slot = last_absolute_cursor()
-                            .lock()
-                            .unwrap_or_else(|err| err.into_inner());
-                        let (next, delta) = absolute_move_delta(*slot, current);
-                        *slot = next;
-                        drop(slot);
+                        let (next, delta) = absolute_move_delta(*last_abs, current);
+                        *last_abs = next;
                         if let Some((dx, dy)) = delta {
                             // 设备切换 / 显示器变化可能让绝对原点跳变；单次超过屏幕范围的位移
                             // 只更新原点、不计入移动，避免一次切换凭空多出几公里。
@@ -464,9 +530,11 @@ unsafe fn read_raw_input(
                     }
                 }
             } else if mouse.lLastX != 0 || mouse.lLastY != 0 {
-                // 用的是普通（相对）鼠标：绝对坐标原点作废，避免下次切回触摸板时
+                // 用的是普通（相对）鼠标：本地直接清空绝对坐标原点（零锁），避免下次切回触摸板时
                 // 把「相对鼠标移动过的距离」再算一遍（重复计数）。
-                reset_absolute_origin();
+                if last_abs.is_some() {
+                    *last_abs = None;
+                }
                 send(
                     tx,
                     shared,
@@ -542,21 +610,20 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
     }
 }
 
-/// 全虚拟桌面光标归一化到 32×18 网格（支持多显示器及负坐标原点）。
+/// 全虚拟桌面光标归一化到 32×18 网格（支持多显示器及负坐标原点；分辨率走无锁缓存）。
 pub fn cursor_grid() -> Option<(u8, u8)> {
     let (x, y) = cursor_pos()?;
-    unsafe {
-        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        if vw > 0 && vh > 0 {
-            Some(super::aggregator::grid_coords(x - vx, y - vy, vw, vh))
-        } else {
-            let w = GetSystemMetrics(SM_CXSCREEN);
-            let h = GetSystemMetrics(SM_CYSCREEN);
-            Some(super::aggregator::grid_coords(x, y, w, h))
-        }
+    ensure_display_metrics();
+    let vw = METRICS_VW.load(Ordering::Relaxed);
+    let vh = METRICS_VH.load(Ordering::Relaxed);
+    if vw > 0 && vh > 0 {
+        let vx = METRICS_VX.load(Ordering::Relaxed);
+        let vy = METRICS_VY.load(Ordering::Relaxed);
+        Some(super::aggregator::grid_coords(x - vx, y - vy, vw, vh))
+    } else {
+        let w = METRICS_SW.load(Ordering::Relaxed);
+        let h = METRICS_SH.load(Ordering::Relaxed);
+        Some(super::aggregator::grid_coords(x, y, w, h))
     }
 }
 
@@ -604,5 +671,15 @@ mod tests {
             absolute_move_delta(Some((5, 5)), (5, 5)),
             (Some((5, 5)), None)
         );
+    }
+
+    #[test]
+    fn display_metrics_cache_populates_and_invalidates() {
+        invalidate_display_metrics();
+        assert!(!METRICS_VALID.load(Ordering::Acquire));
+        let _ = screen_bounds(true);
+        assert!(METRICS_VALID.load(Ordering::Acquire));
+        invalidate_display_metrics();
+        assert!(!METRICS_VALID.load(Ordering::Acquire));
     }
 }

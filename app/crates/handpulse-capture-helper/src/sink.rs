@@ -74,13 +74,16 @@ impl LiveSink for PipeLiveSink {
             Some(prev) => merge_live(prev, frame),
             None => frame,
         };
-        match HelperMessage::Live(merged.clone()).encode() {
+        let msg = HelperMessage::Live(merged);
+        match msg.encode() {
             Ok(encoded) => match self.tx.try_send(encoded) {
                 Ok(()) => true,
                 Err(TrySendError::Full(_)) => {
-                    // 队列满：攒到下一帧一起发，绝不丢增量。
+                    // 队列满：攒到下一帧一起发，绝不丢增量（且热路径零 clone）。
                     self.coalesced.fetch_add(1, Ordering::Relaxed);
-                    *pending = Some(merged);
+                    if let HelperMessage::Live(merged) = msg {
+                        *pending = Some(merged);
+                    }
                     true
                 }
                 Err(TrySendError::Disconnected(_)) => {
@@ -96,6 +99,8 @@ impl LiveSink for PipeLiveSink {
 
 /// 合并实时帧时 `grid` / `move_grid` 的最大条目数，防止持续背压导致帧超过 MAX_FRAME_LEN（4MB）。
 const MAX_COALESCED_GRID_LEN: usize = 2048;
+/// 合并实时帧时 `trace` 的最大点数上限，保留最新点避免背压撑爆帧。
+const MAX_COALESCED_TRACE_LEN: usize = 512;
 
 /// 合并两帧实时增量；所有字段都是“本帧新增”，因此加法即可。
 fn merge_live(mut prev: LiveFrame, next: LiveFrame) -> LiveFrame {
@@ -113,6 +118,7 @@ fn merge_live(mut prev: LiveFrame, next: LiveFrame) -> LiveFrame {
     prev.pair_gap = merge_counts(prev.pair_gap, &next.pair_gap);
     prev.apps = merge_apps(prev.apps, next.apps);
     prev.current_app = next.current_app.or(prev.current_app);
+    extend_trace_capped(&mut prev.trace, next.trace, MAX_COALESCED_TRACE_LEN);
     prev.ts = next.ts.max(prev.ts);
     prev.seq = next.seq;
     prev
@@ -124,6 +130,27 @@ fn extend_capped(target: &mut Vec<(u8, u8)>, extra: Vec<(u8, u8)>, cap: usize) {
     }
     let remaining = cap - target.len();
     target.extend(extra.into_iter().take(remaining));
+}
+
+fn extend_trace_capped(
+    target: &mut Vec<(i64, i32, i32)>,
+    extra: Vec<(i64, i32, i32)>,
+    cap: usize,
+) {
+    if extra.is_empty() {
+        return;
+    }
+    if extra.len() >= cap {
+        target.clear();
+        let skip = extra.len() - cap;
+        target.extend(extra.into_iter().skip(skip));
+        return;
+    }
+    let total = target.len() + extra.len();
+    if total > cap {
+        target.drain(..total - cap);
+    }
+    target.extend(extra);
 }
 
 fn merge_counts<K: Eq + Hash + Copy>(base: Vec<(K, u32)>, extra: &[(K, u32)]) -> Vec<(K, u32)> {
@@ -210,6 +237,7 @@ mod tests {
             pair_gap: Vec::new(),
             apps: Vec::new(),
             current_app: None,
+            trace: Vec::new(),
         }
     }
 
@@ -260,5 +288,17 @@ mod tests {
         let merged = merge_live(a, b);
         assert_eq!(merged.grid.len(), MAX_COALESCED_GRID_LEN);
         assert_eq!(merged.move_grid.len(), MAX_COALESCED_GRID_LEN);
+    }
+
+    #[test]
+    fn merge_live_coalesces_and_caps_trace() {
+        let mut a = live_frame(1, 10, 0, 0);
+        a.trace = (0..400).map(|i| (1000 + i, i as i32, 0)).collect();
+        let mut b = live_frame(2, 10, 0, 0);
+        b.trace = (400..700).map(|i| (1000 + i, i as i32, 1)).collect();
+        let merged = merge_live(a, b);
+        assert_eq!(merged.trace.len(), MAX_COALESCED_TRACE_LEN);
+        assert_eq!(merged.trace.first(), Some(&(1000 + 188, 188, 0)));
+        assert_eq!(merged.trace.last(), Some(&(1000 + 699, 699, 1)));
     }
 }

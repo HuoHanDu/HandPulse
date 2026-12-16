@@ -14,8 +14,8 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 use super::{MouseBtn, RawEvent, Shared};
@@ -30,37 +30,109 @@ pub fn active() -> bool {
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let msg = wparam.0 as u32;
-        let data = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        let at = Instant::now();
-        let button = |btn: MouseBtn, down: bool| {
-            if let Some(tx) = HOOK_TX.get() {
-                let _ = tx.try_send(RawEvent::Button { btn, down, at });
-            }
-        };
+        // 快路径：WM_MOUSEMOVE（1k~8kHz 占绝大多数）立即放行，避免在 Windows RIT
+        // 关键路径上调用 Instant::now()（QPC）或解引用 lparam。
+        if msg == WM_MOUSEMOVE {
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
         match msg {
-            WM_LBUTTONDOWN => button(MouseBtn::Left, true),
-            WM_LBUTTONUP => button(MouseBtn::Left, false),
-            WM_RBUTTONDOWN => button(MouseBtn::Right, true),
-            WM_RBUTTONUP => button(MouseBtn::Right, false),
-            WM_MBUTTONDOWN => button(MouseBtn::Middle, true),
-            WM_MBUTTONUP => button(MouseBtn::Middle, false),
-            WM_XBUTTONDOWN | WM_XBUTTONUP => {
-                let x = (data.mouseData >> 16) as u16;
-                let (btn, down) = match (x, msg) {
-                    (1, WM_XBUTTONDOWN) => (MouseBtn::Side1, true),
-                    (1, WM_XBUTTONUP) => (MouseBtn::Side1, false),
-                    (2, WM_XBUTTONDOWN) => (MouseBtn::Side2, true),
-                    (2, WM_XBUTTONUP) => (MouseBtn::Side2, false),
-                    _ => (MouseBtn::Side1, false),
-                };
-                if x == 1 || x == 2 {
-                    button(btn, down);
-                }
-            }
-            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                let delta = ((data.mouseData >> 16) as u16) as i16;
+            WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONUP
+            | WM_XBUTTONDOWN
+            | WM_XBUTTONUP
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL => {
                 if let Some(tx) = HOOK_TX.get() {
-                    let _ = tx.try_send(RawEvent::Wheel { delta, at });
+                    let at = Instant::now();
+                    match msg {
+                        WM_LBUTTONDOWN => {
+                            let _ = tx.try_send(RawEvent::Button {
+                                btn: MouseBtn::Left,
+                                down: true,
+                                at,
+                            });
+                        }
+                        WM_LBUTTONUP => {
+                            let _ = tx.try_send(RawEvent::Button {
+                                btn: MouseBtn::Left,
+                                down: false,
+                                at,
+                            });
+                        }
+                        WM_RBUTTONDOWN => {
+                            let _ = tx.try_send(RawEvent::Button {
+                                btn: MouseBtn::Right,
+                                down: true,
+                                at,
+                            });
+                        }
+                        WM_RBUTTONUP => {
+                            let _ = tx.try_send(RawEvent::Button {
+                                btn: MouseBtn::Right,
+                                down: false,
+                                at,
+                            });
+                        }
+                        WM_MBUTTONDOWN => {
+                            let _ = tx.try_send(RawEvent::Button {
+                                btn: MouseBtn::Middle,
+                                down: true,
+                                at,
+                            });
+                        }
+                        WM_MBUTTONUP => {
+                            let _ = tx.try_send(RawEvent::Button {
+                                btn: MouseBtn::Middle,
+                                down: false,
+                                at,
+                            });
+                        }
+                        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                            let data = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+                            let x = (data.mouseData >> 16) as u16;
+                            match (x, msg) {
+                                (1, WM_XBUTTONDOWN) => {
+                                    let _ = tx.try_send(RawEvent::Button {
+                                        btn: MouseBtn::Side1,
+                                        down: true,
+                                        at,
+                                    });
+                                }
+                                (1, WM_XBUTTONUP) => {
+                                    let _ = tx.try_send(RawEvent::Button {
+                                        btn: MouseBtn::Side1,
+                                        down: false,
+                                        at,
+                                    });
+                                }
+                                (2, WM_XBUTTONDOWN) => {
+                                    let _ = tx.try_send(RawEvent::Button {
+                                        btn: MouseBtn::Side2,
+                                        down: true,
+                                        at,
+                                    });
+                                }
+                                (2, WM_XBUTTONUP) => {
+                                    let _ = tx.try_send(RawEvent::Button {
+                                        btn: MouseBtn::Side2,
+                                        down: false,
+                                        at,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                            let data = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+                            let delta = ((data.mouseData >> 16) as u16) as i16;
+                            let _ = tx.try_send(RawEvent::Wheel { delta, at });
+                        }
+                        _ => {}
+                    }
                 }
             }
             _ => {}

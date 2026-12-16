@@ -48,6 +48,9 @@ pub struct LiveFrame {
     /// 当前前台 exe basename；用于页面高亮。
     #[serde(default)]
     pub current_app: Option<String>,
+    /// 本帧新增的实时鼠标轨迹点（`[ts_ms, x, y]`，用于 <20ms 低延迟实时绘制）。
+    #[serde(default)]
+    pub trace: Vec<(i64, i32, i32)>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -132,7 +135,7 @@ pub struct Snapshot {
 }
 
 /// Xbox / XInput 手柄状态（Phase 3 起由 helper 推给主程序）。
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct GamepadState {
     pub connected: bool,
