@@ -38,7 +38,12 @@ impl SimEvent {
                 at,
             },
             Self::Wheel { delta } => RawEvent::Wheel { delta, at },
-            Self::Move { dx, dy } => RawEvent::Move { dx, dy, at },
+            Self::Move { dx, dy } => RawEvent::Move {
+                dx,
+                dy,
+                at,
+                cursor: None,
+            },
         }
     }
 }

@@ -475,11 +475,25 @@ impl StateTicker {
                             }
                         };
                         if let Some(points) = points {
-                            last_trace = Instant::now();
-                            if let Some(chunk) = TraceChunk::from_points(points)
+                            if let Some(chunk) = TraceChunk::from_points(points.clone())
                                 && let Ok(frame) = HelperMessage::Trace(chunk).encode()
                             {
-                                let _ = tx.try_send(frame);
+                                match tx.try_send(frame) {
+                                    Ok(()) => {
+                                        last_trace = Instant::now();
+                                    }
+                                    Err(crossbeam_channel::TrySendError::Full(_)) => {
+                                        // 管道短暂背压时把未发送的点放回缓冲头部，绝不静默丢弃整段轨迹。
+                                        let mut buf = shared.trace_buf.lock();
+                                        let keep = handpulse_capture_core::TRACE_BUFFER_CAP
+                                            .saturating_sub(buf.len());
+                                        let start = points.len().saturating_sub(keep);
+                                        for pt in points[start..].iter().rev().copied() {
+                                            buf.push_front(pt);
+                                        }
+                                    }
+                                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {}
+                                }
                             }
                         }
                     } else if was_trace_enabled {

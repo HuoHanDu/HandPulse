@@ -35,6 +35,9 @@ pub enum RawEvent {
         dx: i32,
         dy: i32,
         at: Instant,
+        /// 在 Raw Input 线程到达瞬间顺带采好的光标物理坐标（仅轨迹开启且满 8ms 时填充），
+        /// 避免低优 Aggregator 线程在系统/GPU 卡顿延迟消费时用过期的 GetCursorPos 丢失中间轨迹。
+        cursor: Option<(i32, i32)>,
     },
     /// 绝对坐标/虚拟桌面鼠标的移动包：M2 只承诺主屏相对坐标，直接跳过并计数。
     AbsoluteMove {

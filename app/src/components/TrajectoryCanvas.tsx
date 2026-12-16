@@ -25,8 +25,6 @@ import type { MonitorLayout } from '../ipc/types';
 const PADDING = 0.08;
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 20;
-/** 可见点数超过此值只画折线不画点，避免糊成一片。 */
-const DOT_LIMIT = 1500;
 /** 单帧最多绘制的折线段数；超过按 stride 抽稀（点很多时保住回放帧率）。 */
 const MAX_DRAW_POINTS = 20000;
 /** 折线按时间分成 24 段着色，一次一笔，避免每点一次 stroke。 */
@@ -34,10 +32,8 @@ const BUCKETS = 24;
 const GRID = 48;
 /** 平移/缩放后至少留在视口内的屏幕像素，避免内容被拖丢。 */
 const KEEP_VISIBLE = 80;
-/** 实时时间跨度偏移超过此比例时触发一次全量重绘以重新均衡渐变色。 */
-const SPAN_DRIFT_RATIO = 0.05;
 /** 高点数抽稀模式下，增量末端最多直接补画的点数；超过后做一次全量重绘。 */
-const MAX_TIP_APPEND_STRIDED = 2000;
+const MAX_TIP_APPEND_STRIDED = 4000;
 /** 相邻采样点间隔超过该阈值（ms）视为暂停/休眠断点，不画跨屏飞线。 */
 export const TRACE_GAP_MS = 3000;
 
@@ -147,7 +143,17 @@ interface OffscreenMeta {
   spanStart: number;
   spanEnd: number;
   stride: number;
-  dotsDrawn: boolean;
+  head: number;
+}
+
+interface BgMeta {
+  w: number;
+  h: number;
+  dpr: number;
+  scale: number;
+  tx: number;
+  ty: number;
+  layoutKey: string;
 }
 
 function boxOfLayout(layout: MonitorLayout | null): TraceBox | null {
@@ -226,6 +232,8 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
 ) {
   const { ref: wrapRef, w, h } = useSize<HTMLDivElement>();
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bgMetaRef = useRef<BgMeta | null>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenMetaRef = useRef<OffscreenMeta | null>(null);
   const viewRef = useRef<View>({ scale: 1, tx: 0, ty: 0 });
@@ -243,9 +251,10 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
   const sizeRef = useRef({ w, h });
   sizeRef.current = { w, h };
 
-  // rAF 调度：分别合批实时增量 append 与拖拽/滚轮交互重绘
+  // rAF 调度：分别合批实时增量 append、全量 redraw 与拖拽/滚轮交互重绘
   const pendingAppendRef = useRef<{ from: number; to: number } | null>(null);
   const appendRafRef = useRef(0);
+  const fullRafRef = useRef(0);
   const interactionRafRef = useRef(0);
   const pendingZoomRef = useRef<number | null>(null);
 
@@ -319,6 +328,120 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
     return off;
   };
 
+  /** 缓存静态网格与显示器边界（含 evenodd 遮罩与文字标注），仅在尺寸/视口/显示器变化时重绘。 */
+  const ensureBgCanvas = (
+    cw: number,
+    ch: number,
+    dpr: number,
+    bw: number,
+    bh: number,
+    view: View,
+    curLayout: MonitorLayout | null,
+    lKey: string
+  ): HTMLCanvasElement => {
+    let bg = bgCanvasRef.current;
+    if (!bg) {
+      bg = document.createElement('canvas');
+      bgCanvasRef.current = bg;
+    }
+    const prev = bgMetaRef.current;
+    if (
+      prev &&
+      bg.width === bw &&
+      bg.height === bh &&
+      prev.w === cw &&
+      prev.h === ch &&
+      prev.dpr === dpr &&
+      prev.scale === view.scale &&
+      prev.tx === view.tx &&
+      prev.ty === view.ty &&
+      prev.layoutKey === lKey
+    ) {
+      return bg;
+    }
+    if (bg.width !== bw || bg.height !== bh) {
+      bg.width = bw;
+      bg.height = bh;
+    }
+    const bctx = bg.getContext('2d');
+    if (bctx) {
+      bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      bctx.clearRect(0, 0, cw, ch);
+
+      // 1. 背景静态网格（合并为单次 stroke）
+      bctx.lineWidth = 1;
+      bctx.strokeStyle = 'rgba(255,255,255,.045)';
+      bctx.beginPath();
+      for (let gx = GRID; gx < cw; gx += GRID) {
+        bctx.moveTo(gx + 0.5, 0);
+        bctx.lineTo(gx + 0.5, ch);
+      }
+      for (let gy = GRID; gy < ch; gy += GRID) {
+        bctx.moveTo(0, gy + 0.5);
+        bctx.lineTo(cw, gy + 0.5);
+      }
+      bctx.stroke();
+
+      // 2. 屏幕边界：显示器矩形 + 屏幕外压暗 + 主屏高亮 + 尺寸标注
+      if (curLayout) {
+        const scale = view.scale;
+        const tx = view.tx;
+        const ty = view.ty;
+        const monitors = curLayout.monitors.filter((m) => m.width > 0 && m.height > 0);
+        if (monitors.length) {
+          bctx.fillStyle = MONITOR_FILL;
+          for (const m of monitors) {
+            bctx.fillRect(tx + m.x * scale, ty + m.y * scale, m.width * scale, m.height * scale);
+          }
+          bctx.beginPath();
+          bctx.rect(0, 0, cw, ch);
+          for (const m of monitors) {
+            bctx.rect(tx + m.x * scale, ty + m.y * scale, m.width * scale, m.height * scale);
+          }
+          bctx.fillStyle = OUTSIDE_DIM;
+          bctx.fill('evenodd');
+
+          bctx.font = '11px "JetBrains Mono", ui-monospace, monospace';
+          bctx.textBaseline = 'alphabetic';
+          monitors.forEach((m, i) => {
+            const mx = tx + m.x * scale;
+            const my = ty + m.y * scale;
+            const mw = m.width * scale;
+            const mh = m.height * scale;
+            if (mw < 1 || mh < 1) return;
+            bctx.lineWidth = m.primary ? 1.5 : 1;
+            bctx.strokeStyle = m.primary ? PRIMARY_LINE : MONITOR_LINE;
+            bctx.strokeRect(mx, my, mw, mh);
+            const onScreen = mx < cw && mx + mw > 0 && my < ch && my + mh > 0;
+            if (!onScreen || mw < 96 || mh < 34) return;
+            const label = (m.primary ? '主屏' : '显示器 ' + (i + 1)) + '  ' + Math.round(m.width) + '×' + Math.round(m.height);
+            const textW = bctx.measureText(label).width;
+            const bx = mx + 8;
+            const by = my + 8;
+            bctx.fillStyle = 'rgba(0,0,0,.55)';
+            bctx.fillRect(bx - 4, by - 2, textW + 8, 18);
+            bctx.fillStyle = m.primary ? 'rgba(156,202,255,.95)' : 'rgba(255,255,255,.55)';
+            bctx.fillText(label, bx, by + 11);
+          });
+
+          const vx = tx + curLayout.virtualX * scale;
+          const vy = ty + curLayout.virtualY * scale;
+          const vw = curLayout.virtualWidth * scale;
+          const vh = curLayout.virtualHeight * scale;
+          if (vw > 1 && vh > 1) {
+            bctx.setLineDash([6, 5]);
+            bctx.lineWidth = 1;
+            bctx.strokeStyle = 'rgba(255,255,255,.30)';
+            bctx.strokeRect(vx, vy, vw, vh);
+            bctx.setLineDash([]);
+          }
+        }
+      }
+    }
+    bgMetaRef.current = { w: cw, h: ch, dpr, scale: view.scale, tx: view.tx, ty: view.ty, layoutKey: lKey };
+    return bg;
+  };
+
   /** 将离屏缓存单次 drawImage 到可见画布，并在顶层绘制起止标记（避免离屏层残留旧终点）。 */
   const compositeToVisible = useCallback((shown: number, dpr: number, bw: number, bh: number) => {
     const canvas = canvasRef.current;
@@ -388,90 +511,25 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
 
     const bw = Math.round(cw * dpr);
     const bh = Math.round(ch * dpr);
+    const bgCanvas = ensureBgCanvas(cw, ch, dpr, bw, bh, view, curLayout, lKey);
     const offscreen = ensureOffscreen(bw, bh);
     const octx = offscreen.getContext('2d');
     if (!octx) return;
 
+    octx.setTransform(1, 0, 0, 1, 0, 0);
+    octx.clearRect(0, 0, bw, bh);
+    octx.drawImage(bgCanvas, 0, 0);
     octx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    octx.clearRect(0, 0, cw, ch);
-
-    // 1. 背景静态网格（合并为单次 stroke）
-    octx.lineWidth = 1;
-    octx.strokeStyle = 'rgba(255,255,255,.045)';
-    octx.beginPath();
-    for (let gx = GRID; gx < cw; gx += GRID) {
-      octx.moveTo(gx + 0.5, 0);
-      octx.lineTo(gx + 0.5, ch);
-    }
-    for (let gy = GRID; gy < ch; gy += GRID) {
-      octx.moveTo(0, gy + 0.5);
-      octx.lineTo(cw, gy + 0.5);
-    }
-    octx.stroke();
 
     const scale = view.scale;
     const tx = view.tx;
     const ty = view.ty;
 
-    // 2. 屏幕边界：显示器矩形 + 屏幕外压暗 + 主屏高亮 + 尺寸标注
-    if (curLayout) {
-      const monitors = curLayout.monitors.filter((m) => m.width > 0 && m.height > 0);
-      if (monitors.length) {
-        octx.fillStyle = MONITOR_FILL;
-        for (const m of monitors) {
-          octx.fillRect(tx + m.x * scale, ty + m.y * scale, m.width * scale, m.height * scale);
-        }
-        octx.beginPath();
-        octx.rect(0, 0, cw, ch);
-        for (const m of monitors) {
-          octx.rect(tx + m.x * scale, ty + m.y * scale, m.width * scale, m.height * scale);
-        }
-        octx.fillStyle = OUTSIDE_DIM;
-        octx.fill('evenodd');
-
-        octx.font = '11px "JetBrains Mono", ui-monospace, monospace';
-        octx.textBaseline = 'alphabetic';
-        monitors.forEach((m, i) => {
-          const mx = tx + m.x * scale;
-          const my = ty + m.y * scale;
-          const mw = m.width * scale;
-          const mh = m.height * scale;
-          if (mw < 1 || mh < 1) return;
-          octx.lineWidth = m.primary ? 1.5 : 1;
-          octx.strokeStyle = m.primary ? PRIMARY_LINE : MONITOR_LINE;
-          octx.strokeRect(mx, my, mw, mh);
-          const onScreen = mx < cw && mx + mw > 0 && my < ch && my + mh > 0;
-          if (!onScreen || mw < 96 || mh < 34) return;
-          const label = (m.primary ? '主屏' : '显示器 ' + (i + 1)) + '  ' + Math.round(m.width) + '×' + Math.round(m.height);
-          const textW = octx.measureText(label).width;
-          const bx = mx + 8;
-          const by = my + 8;
-          octx.fillStyle = 'rgba(0,0,0,.55)';
-          octx.fillRect(bx - 4, by - 2, textW + 8, 18);
-          octx.fillStyle = m.primary ? 'rgba(156,202,255,.95)' : 'rgba(255,255,255,.55)';
-          octx.fillText(label, bx, by + 11);
-        });
-
-        const vx = tx + curLayout.virtualX * scale;
-        const vy = ty + curLayout.virtualY * scale;
-        const vw = curLayout.virtualWidth * scale;
-        const vh = curLayout.virtualHeight * scale;
-        if (vw > 1 && vh > 1) {
-          octx.setLineDash([6, 5]);
-          octx.lineWidth = 1;
-          octx.strokeStyle = 'rgba(255,255,255,.30)';
-          octx.strokeRect(vx, vy, vw, vh);
-          octx.setLineDash([]);
-        }
-      }
-    }
-
     let spanStart = 0;
     let spanEnd = 0;
     let stride = 1;
-    let dotsDrawn = false;
 
-    // 3. 轨迹折线：连续折线（仅断线/换桶 moveTo，同桶连续段仅 lineTo）
+    // 3. 轨迹折线：全程纯连续折线（不再绘制逐点 Path2D.arc 圆点，彻底消除 Skia GPU 圆弧细分卡顿）
     if (shown > 0 && buf.len > 0) {
       const head = buf.head;
       const tsArr = buf.ts;
@@ -526,7 +584,7 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
         octx.lineCap = 'round';
         octx.lineJoin = 'round';
       }
-      octx.lineWidth = 1.3;
+      octx.lineWidth = 1.4;
       octx.globalAlpha = 0.92;
       for (let i = 0; i < BUCKETS; i++) {
         if (!bucketUsed[i]) continue;
@@ -534,33 +592,6 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
         octx.stroke(paths[i]);
       }
       octx.globalAlpha = 1;
-
-      // 点较少时按桶合批绘制圆点（最多 24 次 fill，替代逐点 fill）
-      if (stride === 1 && shown <= DOT_LIMIT) {
-        dotsDrawn = true;
-        const dotPaths: Path2D[] = new Array(BUCKETS);
-        for (let i = 0; i < BUCKETS; i++) dotPaths[i] = new Path2D();
-        const dotUsed = new Uint8Array(BUCKETS);
-        for (let i = 0; i < shown; i++) {
-          const idx = head + i;
-          let bi = Math.floor((tsArr[idx] - spanStart) * invSpan * BUCKETS);
-          if (bi < 0) bi = 0;
-          else if (bi >= BUCKETS) bi = BUCKETS - 1;
-          const cx = tx + xArr[idx] * scale;
-          const cy = ty + yArr[idx] * scale;
-          const dp = dotPaths[bi];
-          dp.moveTo(cx + 2, cy);
-          dp.arc(cx, cy, 2, 0, Math.PI * 2);
-          dotUsed[bi] = 1;
-        }
-        octx.globalAlpha = 0.85;
-        for (let i = 0; i < BUCKETS; i++) {
-          if (!dotUsed[i]) continue;
-          octx.fillStyle = BUCKET_COLORS[i];
-          octx.fill(dotPaths[i]);
-        }
-        octx.globalAlpha = 1;
-      }
     }
 
     offscreenMetaRef.current = {
@@ -580,7 +611,7 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
       spanStart,
       spanEnd,
       stride,
-      dotsDrawn
+      head: buf.head
     };
 
     compositeToVisible(shown, dpr, bw, bh);
@@ -624,7 +655,7 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
       meta.ty !== view.ty ||
       meta.version !== buf.version ||
       meta.progress < 1 ||
-      pending.from > meta.drawnLen ||
+      buf.head < meta.head ||
       pending.to > buf.len
     ) {
       renderFullRef.current(true);
@@ -632,17 +663,17 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
     }
 
     const to = pending.to;
-    if (to <= meta.drawnLen) return;
+    // 支持满 60,000 点时 head 温和递增而不触发全量重绘（按物理尾索引对齐）。
+    const prevPhysEnd = meta.head + meta.drawnLen;
+    const curPhysEnd = buf.head + to;
+    if (curPhysEnd <= prevPhysEnd) return;
 
-    // 跨过圆点阈值、跨过抽稀阈值、抽稀模式下累积过多或时间渐变偏移 > 5% 时回退一次全量重绘
-    const newEnd = buf.ts[buf.head + to - 1];
-    const newSpan = Math.max(1, newEnd - meta.spanStart);
-    const drifted = newEnd > meta.spanEnd && (newEnd - meta.spanEnd) / newSpan > SPAN_DRIFT_RATIO;
-    const crossedDotLimit = meta.dotsDrawn && to > DOT_LIMIT;
+    // 仅在跨过抽稀阈值或抽稀模式下末端累积过多时回退一次全量重绘；
+    // 实时绘制过程不再因时间跨度 5% 偏移而频繁全量清屏重绘，避免偶发掉帧。
     const crossedMaxDraw = meta.stride === 1 && to > MAX_DRAW_POINTS;
     const tipExceeded = meta.stride > 1 && to - meta.fullDrawLen > MAX_TIP_APPEND_STRIDED;
 
-    if (drifted || crossedDotLimit || crossedMaxDraw || tipExceeded) {
+    if (crossedMaxDraw || tipExceeded) {
       renderFullRef.current(true);
       return;
     }
@@ -657,9 +688,7 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
     const scale = view.scale;
     const tx = view.tx;
     const ty = view.ty;
-    const spanStart = meta.spanStart;
-    const invSpan = 1 / Math.max(1, newEnd - spanStart);
-    const startLogical = Math.max(1, meta.drawnLen);
+    const startPhys = Math.max(head + 1, prevPhysEnd);
 
     octx.setTransform(dpr, 0, 0, dpr, 0, 0);
     if (to > 2000) {
@@ -669,83 +698,35 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
       octx.lineCap = 'round';
       octx.lineJoin = 'round';
     }
-    octx.lineWidth = 1.3;
+    octx.lineWidth = 1.4;
     octx.globalAlpha = 0.92;
+    octx.strokeStyle = BUCKET_COLORS[BUCKETS - 1];
 
-    // 实时新点几乎全部落在最末时间桶；按当前桶连续链式绘制
-    let curBucket = -1;
-    let pathOpen = false;
+    // 实时末端段全部用最新色单次 Path2D 连续描线（O(Δ)，< 0.2ms）
+    const livePath = new Path2D();
+    let hasSeg = false;
     let lastConnectedIdx = -1;
-    let curPath: Path2D | null = null;
-
-    const flushCurPath = () => {
-      if (curPath && pathOpen && curBucket >= 0) {
-        octx.strokeStyle = BUCKET_COLORS[curBucket];
-        octx.stroke(curPath);
-      }
-      curPath = null;
-      pathOpen = false;
-    };
-
-    for (let i = startLogical; i < to; i++) {
-      const aIdx = head + i - 1;
-      const bIdx = head + i;
-      const bTs = tsArr[bIdx];
-      if (bTs - tsArr[aIdx] > TRACE_GAP_MS) {
+    for (let idx = startPhys; idx < curPhysEnd; idx++) {
+      const aIdx = idx - 1;
+      if (tsArr[idx] - tsArr[aIdx] > TRACE_GAP_MS) {
         lastConnectedIdx = -1;
         continue;
       }
-      let bi = Math.floor((bTs - spanStart) * invSpan * BUCKETS);
-      if (bi < 0) bi = 0;
-      else if (bi >= BUCKETS) bi = BUCKETS - 1;
-      if (bi !== curBucket) {
-        flushCurPath();
-        curBucket = bi;
-        curPath = new Path2D();
+      if (aIdx !== lastConnectedIdx) {
+        livePath.moveTo(tx + xArr[aIdx] * scale, ty + yArr[aIdx] * scale);
       }
-      if (!curPath) curPath = new Path2D();
-      if (!pathOpen || aIdx !== lastConnectedIdx) {
-        curPath.moveTo(tx + xArr[aIdx] * scale, ty + yArr[aIdx] * scale);
-        pathOpen = true;
-      }
-      curPath.lineTo(tx + xArr[bIdx] * scale, ty + yArr[bIdx] * scale);
-      lastConnectedIdx = bIdx;
+      livePath.lineTo(tx + xArr[idx] * scale, ty + yArr[idx] * scale);
+      lastConnectedIdx = idx;
+      hasSeg = true;
     }
-    flushCurPath();
+    if (hasSeg) {
+      octx.stroke(livePath);
+    }
     octx.globalAlpha = 1;
 
-    if (meta.dotsDrawn && to <= DOT_LIMIT) {
-      let dotBucket = -1;
-      let dotPath: Path2D | null = null;
-      const flushDotPath = () => {
-        if (dotPath && dotBucket >= 0) {
-          octx.fillStyle = BUCKET_COLORS[dotBucket];
-          octx.fill(dotPath);
-        }
-        dotPath = null;
-      };
-      octx.globalAlpha = 0.85;
-      for (let i = startLogical; i < to; i++) {
-        const idx = head + i;
-        let bi = Math.floor((tsArr[idx] - spanStart) * invSpan * BUCKETS);
-        if (bi < 0) bi = 0;
-        else if (bi >= BUCKETS) bi = BUCKETS - 1;
-        if (bi !== dotBucket) {
-          flushDotPath();
-          dotBucket = bi;
-          dotPath = new Path2D();
-        }
-        if (!dotPath) dotPath = new Path2D();
-        const cx = tx + xArr[idx] * scale;
-        const cy = ty + yArr[idx] * scale;
-        dotPath.moveTo(cx + 2, cy);
-        dotPath.arc(cx, cy, 2, 0, Math.PI * 2);
-      }
-      flushDotPath();
-      octx.globalAlpha = 1;
-    }
-
     meta.drawnLen = to;
+    meta.head = head;
+    meta.spanEnd = tsArr[curPhysEnd - 1];
     lastKeyRef.current = buildRenderKey(cw, ch, dpr, view, prog, to, buf, layoutKeyRef.current);
     compositeToVisible(to, dpr, meta.bw, meta.bh);
   }, [compositeToVisible]);
@@ -773,7 +754,7 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
     ref,
     () => ({
       appendLive(fromIndex: number, toIndex: number) {
-        if (toIndex <= fromIndex) return;
+        if (toIndex <= 0) return;
         const cur = pendingAppendRef.current;
         if (!cur) {
           pendingAppendRef.current = { from: fromIndex, to: toIndex };
@@ -791,7 +772,12 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
           cancelAnimationFrame(appendRafRef.current);
           appendRafRef.current = 0;
         }
-        renderFullRef.current(true);
+        if (!fullRafRef.current) {
+          fullRafRef.current = requestAnimationFrame(() => {
+            fullRafRef.current = 0;
+            renderFullRef.current(true);
+          });
+        }
       }
     }),
     []
@@ -801,6 +787,7 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
   useEffect(() => {
     return () => {
       if (appendRafRef.current) cancelAnimationFrame(appendRafRef.current);
+      if (fullRafRef.current) cancelAnimationFrame(fullRafRef.current);
       if (interactionRafRef.current) cancelAnimationFrame(interactionRafRef.current);
     };
   }, []);

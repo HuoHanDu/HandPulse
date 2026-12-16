@@ -345,6 +345,7 @@ pub struct Aggregator {
     trace_enabled: bool,
     trace_shared: Option<Arc<Shared>>,
     trace_last_at: Option<Instant>,
+    trace_last_ts: i64,
     trace_last_pos: Option<(i32, i32)>,
     /// 线程本地轨迹批缓冲：采样零锁追加，每 16ms flush 一次性移入 `Shared::trace_buf` 与 `LiveFrame.trace`。
     trace_batch: Vec<TracePoint>,
@@ -519,6 +520,7 @@ impl Aggregator {
             trace_enabled: false,
             trace_shared: None,
             trace_last_at: None,
+            trace_last_ts: 0,
             trace_last_pos: None,
             trace_batch: Vec::with_capacity(16),
             mono_anchor: now,
@@ -730,7 +732,7 @@ impl Aggregator {
     /// `SystemTime::now()`、`GetCursorPos()`、`Arc::clone` 或 `Mutex::lock()`；
     /// 命中的点在每 16ms `flush()` 时一次加锁移入 `Shared::trace_buf` 并附带进 `LiveFrame.trace`。
     #[inline]
-    fn record_trace_point(&mut self, at: Instant) {
+    fn record_trace_point(&mut self, at: Instant, cursor: Option<(i32, i32)>) {
         if !self.trace_enabled {
             return;
         }
@@ -739,7 +741,9 @@ impl Aggregator {
         {
             return;
         }
-        let Some((x, y)) = mouse_cursor_pos() else {
+        // 优先使用 Raw Input 线程在 WM_INPUT 到达瞬间采集的坐标，避免低优 Aggregator 线程
+        // 在系统/GPU 卡顿后补消费队列时用过期的 GetCursorPos 丢失卡顿期间的真实路径。
+        let Some((x, y)) = cursor.or_else(mouse_cursor_pos) else {
             return;
         };
         if let Some(last_pos) = self.trace_last_pos
@@ -747,8 +751,10 @@ impl Aggregator {
         {
             return;
         }
-        let now_ts = self.ts_ms_at(at);
+        // 严格保证轨迹时间戳单调非降，防止 1s 时钟锚点重同步造成 1~15ms 回跳被前端丢弃。
+        let now_ts = self.ts_ms_at(at).max(self.trace_last_ts);
         self.trace_last_at = Some(at);
+        self.trace_last_ts = now_ts;
         self.trace_last_pos = Some((x, y));
         self.trace_batch.push(TracePoint { ts: now_ts, x, y });
     }
@@ -973,7 +979,7 @@ impl Aggregator {
                 }
                 self.touch_input(at);
             }
-            RawEvent::Move { dx, dy, at } => {
+            RawEvent::Move { dx, dy, at, cursor } => {
                 self.mouse_events += 1;
                 self.frame.dx += dx;
                 self.frame.dy += dy;
@@ -1046,8 +1052,8 @@ impl Aggregator {
                     }
                 }
 
-                // 轨迹记录（用户显式开启时）：2 指令时间闸门 + 纯整数距离抽稀 + 本地批缓冲。
-                self.record_trace_point(at);
+                // 轨迹记录（用户显式开启时）：2 指令时间闸门 + 优先用 WM_INPUT 瞬间坐标 + 纯整数距离抽稀。
+                self.record_trace_point(at, cursor);
             }
             RawEvent::AbsoluteMove { .. } => {
                 self.mouse_events += 1;
@@ -1848,6 +1854,7 @@ mod tests {
             dx: 5,
             dy: 0,
             at: Instant::now(),
+            cursor: None,
         });
         agg.flush(&shared);
         assert_eq!(agg.seq, seq_before + 1);
@@ -2096,26 +2103,39 @@ mod tests {
             dx: 12,
             dy: 8,
             at: t0,
+            cursor: Some((100, 100)),
         });
         // 8ms 内的后续移动在 2 指令快路径直接返回，不会再采点。
         agg.handle(RawEvent::Move {
             dx: 20,
             dy: 20,
             at: t0 + Duration::from_millis(2),
+            cursor: Some((120, 120)),
         });
-        assert_eq!(agg.trace_batch.len(), 1, "一次移动应进入本地批缓冲，8ms 内节流");
+        // 超过 8ms 且带 WM_INPUT 预采坐标：即使滞后处理也保留真实中间坐标，且时间戳单调不回退。
+        agg.handle(RawEvent::Move {
+            dx: 15,
+            dy: 10,
+            at: t0 + Duration::from_millis(12),
+            cursor: Some((135, 130)),
+        });
+        assert_eq!(agg.trace_batch.len(), 2, "满 8ms 的预采点应保留，8ms 内节流");
+        assert_eq!((agg.trace_batch[0].x, agg.trace_batch[0].y), (100, 100));
+        assert_eq!((agg.trace_batch[1].x, agg.trace_batch[1].y), (135, 130));
+        assert!(agg.trace_batch[1].ts >= agg.trace_batch[0].ts);
         assert!(
             shared.trace_buf.lock().is_empty(),
             "采样热路径不应直接锁 Shared::trace_buf"
         );
         agg.flush(&shared);
         let buf = shared.trace_buf.lock();
-        assert_eq!(buf.len(), 1, "flush 后应移入 Shared::trace_buf");
+        assert_eq!(buf.len(), 2, "flush 后应移入 Shared::trace_buf");
         assert!(buf[0].ts > 0);
         let frames = live_sink.0.lock();
         assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].trace.len(), 1, "LiveFrame.trace 应携带实时轨迹点");
+        assert_eq!(frames[0].trace.len(), 2, "LiveFrame.trace 应携带实时轨迹点");
         assert_eq!(frames[0].trace[0], (buf[0].ts, buf[0].x, buf[0].y));
+        assert_eq!(frames[0].trace[1], (buf[1].ts, buf[1].x, buf[1].y));
     }
 
     /// 默认关闭时不能采点（隐私默认值）。
@@ -2130,6 +2150,7 @@ mod tests {
             dx: 12,
             dy: 8,
             at: Instant::now(),
+            cursor: Some((100, 100)),
         });
         agg.flush(&shared);
         assert!(agg.trace_batch.is_empty());

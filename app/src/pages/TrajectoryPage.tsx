@@ -511,7 +511,9 @@ export function TrajectoryPage({ active, embedded = false }: Props) {
         return;
       }
 
-      if (res.compacted || res.pruned) {
+      if (res.compacted) {
+        // 仅在满 4096 点原地压实时才触发一次 rAF 合批全量重绘；
+        // 普通单点尾挤（res.pruned）走 O(Δ) 增量补画，避免满 60,000 点后每 16ms 全量重绘。
         buf.version += 1;
         canvasRef.current?.redraw();
       } else {

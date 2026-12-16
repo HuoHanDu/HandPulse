@@ -207,6 +207,7 @@ unsafe fn run_inner(
 
     let mut pending_e1 = false;
     let mut last_abs: Option<(i32, i32)> = None;
+    let mut last_trace_sample: Option<Instant> = None;
     let mut msg = MSG::default();
     loop {
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -222,6 +223,7 @@ unsafe fn run_inner(
                     tx,
                     &mut pending_e1,
                     &mut last_abs,
+                    &mut last_trace_sample,
                 );
             }
             // WM_INPUT 跳过 TranslateMessage / DispatchMessageW 开销；仅在前台 RIM_INPUT(0)
@@ -363,6 +365,7 @@ unsafe fn read_raw_input(
     tx: &crossbeam_channel::Sender<RawEvent>,
     pending_e1: &mut bool,
     last_abs: &mut Option<(i32, i32)>,
+    last_trace_sample: &mut Option<Instant>,
 ) {
     let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
     let raw_handle = HRAWINPUT(lparam.0 as *mut core::ffi::c_void);
@@ -524,7 +527,28 @@ unsafe fn read_raw_input(
                             let distance_sq =
                                 i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy);
                             if distance_sq <= 8192_i64 * 8192_i64 {
-                                send(tx, shared, RawEvent::Move { dx, dy, at });
+                                let cursor = if shared.trace_enabled.load(Ordering::Relaxed)
+                                    && last_trace_sample.is_none_or(|prev| {
+                                        at.saturating_duration_since(prev)
+                                            >= std::time::Duration::from_millis(
+                                                super::trace::TRACE_MIN_INTERVAL_MS as u64,
+                                            )
+                                    }) {
+                                    *last_trace_sample = Some(at);
+                                    Some(current)
+                                } else {
+                                    None
+                                };
+                                send(
+                                    tx,
+                                    shared,
+                                    RawEvent::Move {
+                                        dx,
+                                        dy,
+                                        at,
+                                        cursor,
+                                    },
+                                );
                             }
                         }
                     }
@@ -535,6 +559,18 @@ unsafe fn read_raw_input(
                 if last_abs.is_some() {
                     *last_abs = None;
                 }
+                let cursor = if shared.trace_enabled.load(Ordering::Relaxed)
+                    && last_trace_sample.is_none_or(|prev| {
+                        at.saturating_duration_since(prev)
+                            >= std::time::Duration::from_millis(
+                                super::trace::TRACE_MIN_INTERVAL_MS as u64,
+                            )
+                    }) {
+                    *last_trace_sample = Some(at);
+                    cursor_pos()
+                } else {
+                    None
+                };
                 send(
                     tx,
                     shared,
@@ -542,6 +578,7 @@ unsafe fn read_raw_input(
                         dx: mouse.lLastX,
                         dy: mouse.lLastY,
                         at,
+                        cursor,
                     },
                 );
             }
