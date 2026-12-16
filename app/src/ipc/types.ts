@@ -85,6 +85,8 @@ export interface LiveFrame {
   pairGap: Array<[number, number]>;
   apps: Array<[string, LiveAppUsage]>;
   currentApp: string | null;
+  /** 实时鼠标轨迹采样点批：[ts, x, y]（虚拟桌面屏幕坐标）。 */
+  trace?: Array<[number, number, number]>;
 }
 
 /** M2 采集层状态（camelCase 与 Rust CaptureStats 对齐）。 */

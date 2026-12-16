@@ -16,7 +16,8 @@ interface CaptureStoreState {
   busy: boolean;
 }
 
-const DEFAULT_POLL_MS = 2000;
+const DEFAULT_POLL_MS = 3000;
+const FAST_POLL_MS = 1000;
 
 let state: CaptureStoreState = {
   capture: null,
@@ -27,6 +28,8 @@ let state: CaptureStoreState = {
 
 const listeners = new Set<() => void>();
 let pollTimer: number | null = null;
+let pollingActive = false;
+let activePollMs = DEFAULT_POLL_MS;
 let inFlightStats = false;
 let inFlightMode = false;
 
@@ -105,20 +108,65 @@ async function applyMode(mode: CaptureModeChoice): Promise<CaptureModeStatus> {
   return status;
 }
 
+function nextPollDelay(): number {
+  const isStarting = Boolean(state.modeStatus?.starting) || state.modeStatus === null;
+  if (state.busy || isStarting) return FAST_POLL_MS;
+  return Math.max(500, activePollMs);
+}
+
+function clearPollTimer() {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function scheduleNextPoll() {
+  clearPollTimer();
+  if (!isTauri || !pollingActive) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  pollTimer = window.setTimeout(() => {
+    pollTimer = null;
+    void pollTick();
+  }, nextPollDelay());
+}
+
+function pollTick() {
+  if (!isTauri || !pollingActive) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  void Promise.all([pollStats(), pollMode()]).finally(() => {
+    scheduleNextPoll();
+  });
+}
+
+function onVisibilityChange() {
+  if (!pollingActive) return;
+  if (document.hidden) {
+    clearPollTimer();
+  } else {
+    clearPollTimer();
+    void pollTick();
+  }
+}
+
 function startPolling(pollMs: number) {
-  if (!isTauri || pollTimer !== null) return;
-  void pollStats();
-  void pollMode();
-  pollTimer = window.setInterval(() => {
-    void pollStats();
-    void pollMode();
-  }, Math.max(500, pollMs));
+  if (!isTauri || pollingActive) return;
+  activePollMs = pollMs;
+  pollingActive = true;
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+  if (typeof document === 'undefined' || !document.hidden) {
+    void pollTick();
+  }
 }
 
 function stopPolling() {
-  if (pollTimer !== null) {
-    window.clearInterval(pollTimer);
-    pollTimer = null;
+  if (!pollingActive) return;
+  pollingActive = false;
+  clearPollTimer();
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onVisibilityChange);
   }
 }
 

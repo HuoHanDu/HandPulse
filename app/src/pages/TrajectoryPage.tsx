@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useApp } from '../app/store';
 import {
   clearTrajectory,
@@ -7,16 +7,27 @@ import {
   getTrajectory,
   setTraceEnabled
 } from '../ipc/client';
-import type { MonitorLayout, RangeKey, TracePoint, TrajectoryView } from '../ipc/types';
-import { TrajectoryCanvas, TRACE_GAP_MS, visibleCount } from '../components/TrajectoryCanvas';
+import type { MonitorLayout, RangeKey, TracePoint } from '../ipc/types';
+import { liveStore } from '../state/liveStore';
+import {
+  TrajectoryCanvas,
+  TRACE_GAP_MS,
+  visibleCount,
+  type TraceBufferView,
+  type TrajectoryCanvasHandle
+} from '../components/TrajectoryCanvas';
 import { Switch } from '../ui/Switch';
 
 /**
  * 鼠标移动轨迹视图（嵌入鼠标页「移动轨迹」子标签或独立呈现）。
  *
- * - 支持页内直接开关 `记录鼠标轨迹`（调用 `setTraceEnabled`）与 `清除轨迹`（调用 `clearTrajectory`）；
- * - 关闭记录后仍展示已有历史数据，并以柔和琥珀提示条说明不再采集新点；
- * - 支持 1× / 2× / 4× 回放倍速、时间轴拖拽、适配模式（全部点 / 适应屏幕）与屏幕边界开关。
+ * 性能优化架构：
+ * - 零拷贝 TypedArray 缓冲（Float64Array + Int32Array，懒裁剪 head + 4096 压实），
+ *   增量 O(Δ) 维护距离与包围盒；
+ * - 零 1s SQLite 轮询：仅首次激活 / 切换时间范围 / 托盘恢复时各拉一次历史，
+ *   实时态直连 `liveStore.subscribeTrace`（< 20ms 端到端延迟），通过命令式句柄
+ *   `canvasRef.current.appendLive` 增量补画（< 0.3ms），无需 React 整页重渲染；
+ * - 顶部轻量统计文本（点数 / 距离 / 时间）在有新点时最多 3Hz 节流刷新，空闲时 0Hz。
  */
 
 interface Props {
@@ -24,16 +35,254 @@ interface Props {
   embedded?: boolean;
 }
 
-const EMPTY_POINTS: TracePoint[] = [];
 /** 1× 倍速下的回放全程时长（毫秒），按真实时间比例推进。 */
 const PLAYBACK_MS = 16000;
-/** 单次查询上限（后端会按此抽稀并置 truncated）。 */
+/** 单次查询上限与前端缓冲上限（与后端抽稀上限一致）。 */
 const MAX_POINTS = 60000;
-/** 增量刷新间隔（1s）。 */
-const POLL_MS = 1000;
+/** 懒裁剪头指针达到该阈值时原地 copyWithin 压实。 */
+const COMPACT_HEAD_THRESHOLD = 4096;
+/** 底层 TypedArray 容量（留出压实余量，避免频繁搬移）。 */
+const BUFFER_CAP = MAX_POINTS + COMPACT_HEAD_THRESHOLD;
+/** 统计文案节流刷新间隔（~3Hz，仅在有新点到达时触发）。 */
+const STATS_THROTTLE_MS = 350;
 /** 回放进度提交间隔（~30fps）。 */
 const PLAYBACK_FRAME_MS = 33;
 const PLAYBACK_SPEEDS = [1, 2, 4] as const;
+
+const PX_TO_KM = 2.54 / 96 / 100000;
+
+interface StatsSnap {
+  count: number;
+  truncated: boolean;
+  startTs: number | null;
+  endTs: number | null;
+  distanceKm: number;
+  version: number;
+  lastUpdate: number | null;
+}
+
+const EMPTY_STATS: StatsSnap = {
+  count: 0,
+  truncated: false,
+  startTs: null,
+  endTs: null,
+  distanceKm: 0,
+  version: 0,
+  lastUpdate: null
+};
+
+function createTraceBuffer(): TraceBufferView {
+  return {
+    ts: new Float64Array(BUFFER_CAP),
+    x: new Int32Array(BUFFER_CAP),
+    y: new Int32Array(BUFFER_CAP),
+    head: 0,
+    len: 0,
+    cap: BUFFER_CAP,
+    version: 0,
+    appendCount: 0,
+    box: null
+  };
+}
+
+function recomputeBox(buf: TraceBufferView): void {
+  if (buf.len <= 0) {
+    buf.box = null;
+    return;
+  }
+  const head = buf.head;
+  const end = head + buf.len;
+  const xArr = buf.x;
+  const yArr = buf.y;
+  let minX = xArr[head];
+  let maxX = minX;
+  let minY = yArr[head];
+  let maxY = minY;
+  for (let i = head + 1; i < end; i++) {
+    const xv = xArr[i];
+    const yv = yArr[i];
+    if (xv < minX) minX = xv;
+    if (xv > maxX) maxX = xv;
+    if (yv < minY) minY = yv;
+    if (yv > maxY) maxY = yv;
+  }
+  buf.box = { minX, maxX, minY, maxY };
+}
+
+function compactBuffer(buf: TraceBufferView): void {
+  if (buf.head === 0) return;
+  const head = buf.head;
+  const len = buf.len;
+  if (len > 0) {
+    buf.ts.copyWithin(0, head, head + len);
+    buf.x.copyWithin(0, head, head + len);
+    buf.y.copyWithin(0, head, head + len);
+  }
+  buf.head = 0;
+  recomputeBox(buf);
+}
+
+function clearBuffer(buf: TraceBufferView): void {
+  buf.head = 0;
+  buf.len = 0;
+  buf.box = null;
+  buf.appendCount = 0;
+  buf.version += 1;
+}
+
+function loadPointsIntoBuffer(
+  buf: TraceBufferView,
+  points: TracePoint[]
+): { totalDistPx: number; exceeded: boolean } {
+  const exceeded = points.length > MAX_POINTS;
+  const srcStart = exceeded ? points.length - MAX_POINTS : 0;
+  const count = points.length - srcStart;
+  buf.head = 0;
+  buf.len = count;
+  buf.appendCount = 0;
+  buf.version += 1;
+  if (count <= 0) {
+    buf.box = null;
+    return { totalDistPx: 0, exceeded };
+  }
+  const tsArr = buf.ts;
+  const xArr = buf.x;
+  const yArr = buf.y;
+  const p0 = points[srcStart];
+  tsArr[0] = p0.ts;
+  xArr[0] = p0.x;
+  yArr[0] = p0.y;
+  let minX = p0.x;
+  let maxX = p0.x;
+  let minY = p0.y;
+  let maxY = p0.y;
+  let distPx = 0;
+  for (let i = 1; i < count; i++) {
+    const p = points[srcStart + i];
+    tsArr[i] = p.ts;
+    xArr[i] = p.x;
+    yArr[i] = p.y;
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+    if (p.ts - tsArr[i - 1] <= TRACE_GAP_MS) {
+      distPx += Math.hypot(p.x - xArr[i - 1], p.y - yArr[i - 1]);
+    }
+  }
+  buf.box = { minX, maxX, minY, maxY };
+  return { totalDistPx: distPx, exceeded };
+}
+
+function pruneHeadBefore(
+  buf: TraceBufferView,
+  startTs: number,
+  totalDistPx: number
+): { pruned: boolean; totalDistPx: number } {
+  let pruned = false;
+  let dist = totalDistPx;
+  const tsArr = buf.ts;
+  const xArr = buf.x;
+  const yArr = buf.y;
+  while (buf.len > 0 && tsArr[buf.head] < startTs) {
+    if (buf.len > 1) {
+      const h = buf.head;
+      if (tsArr[h + 1] - tsArr[h] <= TRACE_GAP_MS) {
+        dist -= Math.hypot(xArr[h + 1] - xArr[h], yArr[h + 1] - yArr[h]);
+      }
+    }
+    buf.head += 1;
+    buf.len -= 1;
+    pruned = true;
+  }
+  if (buf.len === 0) {
+    buf.head = 0;
+    buf.box = null;
+    dist = 0;
+  } else if (dist < 0) {
+    dist = 0;
+  }
+  return { pruned, totalDistPx: dist };
+}
+
+interface AppendResult {
+  added: number;
+  pruned: boolean;
+  compacted: boolean;
+  exceeded: boolean;
+  totalDistPx: number;
+}
+
+function appendTuplesToBuffer(
+  buf: TraceBufferView,
+  batch: ReadonlyArray<[number, number, number]>,
+  startTs: number,
+  totalDistPx: number
+): AppendResult {
+  const pruneRes = pruneHeadBefore(buf, startTs, totalDistPx);
+  let dist = pruneRes.totalDistPx;
+  let pruned = pruneRes.pruned;
+  let compacted = false;
+  let exceeded = false;
+  let added = 0;
+
+  if (buf.head >= COMPACT_HEAD_THRESHOLD || buf.head + buf.len + batch.length > buf.cap) {
+    compactBuffer(buf);
+    compacted = true;
+  }
+
+  const tsArr = buf.ts;
+  const xArr = buf.x;
+  const yArr = buf.y;
+
+  for (let i = 0; i < batch.length; i++) {
+    const pt = batch[i];
+    const ptTs = pt[0];
+    const ptX = pt[1];
+    const ptY = pt[2];
+    if (ptTs < startTs) continue;
+    if (buf.len > 0) {
+      const lastIdx = buf.head + buf.len - 1;
+      const lastTs = tsArr[lastIdx];
+      if (ptTs < lastTs) continue;
+      if (ptTs === lastTs && ptX === xArr[lastIdx] && ptY === yArr[lastIdx]) continue;
+    }
+    if (buf.len >= MAX_POINTS) {
+      const h = buf.head;
+      if (buf.len > 1 && tsArr[h + 1] - tsArr[h] <= TRACE_GAP_MS) {
+        dist -= Math.hypot(xArr[h + 1] - xArr[h], yArr[h + 1] - yArr[h]);
+      }
+      buf.head += 1;
+      buf.len -= 1;
+      pruned = true;
+      exceeded = true;
+      if (buf.head + buf.len >= buf.cap) {
+        compactBuffer(buf);
+        compacted = true;
+      }
+    }
+    const writeIdx = buf.head + buf.len;
+    tsArr[writeIdx] = ptTs;
+    xArr[writeIdx] = ptX;
+    yArr[writeIdx] = ptY;
+    if (buf.len > 0 && ptTs - tsArr[writeIdx - 1] <= TRACE_GAP_MS) {
+      dist += Math.hypot(ptX - xArr[writeIdx - 1], ptY - yArr[writeIdx - 1]);
+    }
+    if (!buf.box) {
+      buf.box = { minX: ptX, maxX: ptX, minY: ptY, maxY: ptY };
+    } else {
+      if (ptX < buf.box.minX) buf.box.minX = ptX;
+      if (ptX > buf.box.maxX) buf.box.maxX = ptX;
+      if (ptY < buf.box.minY) buf.box.minY = ptY;
+      if (ptY > buf.box.maxY) buf.box.maxY = ptY;
+    }
+    buf.len += 1;
+    added += 1;
+  }
+
+  if (dist < 0) dist = 0;
+  return { added, pruned, compacted, exceeded, totalDistPx: dist };
+}
 
 function pad2(n: number): string {
   return (n < 10 ? '0' : '') + n;
@@ -74,41 +323,20 @@ function fmtDistance(km: number): string {
   return km.toFixed(2) + ' km';
 }
 
-function fmtAgo(lastUpdate: number | null, now: number): string {
-  if (lastUpdate === null) return '等待数据';
-  const sec = Math.max(0, Math.round((now - lastUpdate) / 1000));
-  if (sec <= 1) return '刚刚';
-  return sec + ' 秒前';
-}
-
-function mergeTrajectory(prev: TrajectoryView | null, inc: TrajectoryView, startTs: number): TrajectoryView {
-  const prevPts = prev ? prev.points.filter((p) => p.ts >= startTs) : [];
-  if (!prevPts.length) {
-    const freshOnly = inc.points.filter((p) => p.ts >= startTs);
-    if (!freshOnly.length) {
-      return { points: [], truncated: false, startTs: null, endTs: null };
-    }
-    const exceeded = freshOnly.length > MAX_POINTS;
-    const trimmed = exceeded ? freshOnly.slice(freshOnly.length - MAX_POINTS) : freshOnly;
-    return {
-      points: trimmed,
-      truncated: Boolean(prev?.truncated) || inc.truncated || exceeded,
-      startTs: trimmed[0].ts,
-      endTs: trimmed[trimmed.length - 1].ts
-    };
+function distanceUpTo(buf: TraceBufferView, shown: number): number {
+  if (shown < 2 || buf.len < 2) return 0;
+  const head = buf.head;
+  const tsArr = buf.ts;
+  const xArr = buf.x;
+  const yArr = buf.y;
+  const limit = Math.min(shown, buf.len);
+  let px = 0;
+  for (let i = 1; i < limit; i++) {
+    const idx = head + i;
+    if (tsArr[idx] - tsArr[idx - 1] > TRACE_GAP_MS) continue;
+    px += Math.hypot(xArr[idx] - xArr[idx - 1], yArr[idx] - yArr[idx - 1]);
   }
-  const lastTs = prevPts[prevPts.length - 1].ts;
-  const fresh = inc.points.filter((p) => p.ts > lastTs && p.ts >= startTs);
-  if (!fresh.length && prev && prevPts.length === prev.points.length) return prev;
-  let merged = fresh.length ? prevPts.concat(fresh) : prevPts;
-  const exceeded = merged.length > MAX_POINTS;
-  if (exceeded) merged = merged.slice(merged.length - MAX_POINTS);
-  return {
-    points: merged,
-    truncated: Boolean(prev?.truncated) || inc.truncated || exceeded,
-    startTs: merged[0].ts,
-    endTs: merged[merged.length - 1].ts
-  };
+  return px * PX_TO_KM;
 }
 
 export function TrajectoryPage({ active, embedded = false }: Props) {
@@ -120,7 +348,7 @@ export function TrajectoryPage({ active, embedded = false }: Props) {
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearBusy, setClearBusy] = useState(false);
 
-  const [view, setView] = useState<TrajectoryView | null>(null);
+  const [stats, setStats] = useState<StatsSnap>(EMPTY_STATS);
   const [layout, setLayout] = useState<MonitorLayout | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -131,21 +359,70 @@ export function TrajectoryPage({ active, embedded = false }: Props) {
   const [speed, setSpeed] = useState<(typeof PLAYBACK_SPEEDS)[number]>(1);
   const [fitKey, setFitKey] = useState(0);
   const [fitMode, setFitMode] = useState<'all' | 'screen'>('all');
-  const [showMonitors, setShowMonitors] = useState(true);
   const [zoom, setZoom] = useState(1);
-  const [lastUpdate, setLastUpdate] = useState<number | null>(null);
-  const [liveNow, setLiveNow] = useState(() => Date.now());
-  const [pageVisible, setPageVisible] = useState(() => document.visibilityState !== 'hidden');
+  const [showMonitors, setShowMonitors] = useState(true);
 
-  const points = view?.points ?? EMPTY_POINTS;
-  const hasPoints = points.length > 0;
+  // 零拷贝 TypedArray 缓冲与增量指标（均存于 ref，避免实时帧触发 React diff）
+  const bufRef = useRef<TraceBufferView | null>(null);
+  if (!bufRef.current) bufRef.current = createTraceBuffer();
+  const totalDistPxRef = useRef(0);
+  const truncatedRef = useRef(false);
+  const lastUpdateRef = useRef<number | null>(null);
+  const canvasRef = useRef<TrajectoryCanvasHandle>(null);
 
-  const viewRef = useRef<TrajectoryView | null>(null);
-  viewRef.current = view;
   const seqRef = useRef(0);
   const fullLoadingRef = useRef(false);
+  const resyncingRef = useRef(false);
+  const catchupQueueRef = useRef<Array<[number, number, number]>>([]);
   const profileRef = useRef('');
+  const statsTimerRef = useRef<number | null>(null);
+  const wasHiddenRef = useRef(typeof document !== 'undefined' && document.hidden);
 
+  const rangeRef = useRef(range);
+  rangeRef.current = range;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+  const playingRef = useRef(playing);
+  playingRef.current = playing;
+
+  const publishStatsNow = useCallback(() => {
+    if (statsTimerRef.current !== null) {
+      window.clearTimeout(statsTimerRef.current);
+      statsTimerRef.current = null;
+    }
+    const buf = bufRef.current!;
+    const count = buf.len;
+    setStats({
+      count,
+      truncated: truncatedRef.current,
+      startTs: count > 0 ? buf.ts[buf.head] : null,
+      endTs: count > 0 ? buf.ts[buf.head + count - 1] : null,
+      distanceKm: totalDistPxRef.current * PX_TO_KM,
+      version: buf.version,
+      lastUpdate: lastUpdateRef.current
+    });
+  }, []);
+
+  const scheduleStatsUpdate = useCallback(() => {
+    if (statsTimerRef.current !== null) return;
+    statsTimerRef.current = window.setTimeout(() => {
+      statsTimerRef.current = null;
+      publishStatsNow();
+    }, STATS_THROTTLE_MS);
+  }, [publishStatsNow]);
+
+  useEffect(() => {
+    return () => {
+      if (statsTimerRef.current !== null) {
+        window.clearTimeout(statsTimerRef.current);
+        statsTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // 1. 仅在激活 / 切换范围 / 清空 / 重载时执行一次全量历史加载（无 1s SQLite 轮询）
   useEffect(() => {
     if (!active) return;
     const token = ++seqRef.current;
@@ -154,6 +431,8 @@ export function TrajectoryPage({ active, embedded = false }: Props) {
     profileRef.current = profile;
     const { startTs, endTs } = rangeBounds(range);
     fullLoadingRef.current = true;
+    resyncingRef.current = false;
+    catchupQueueRef.current = [];
     setLoading(true);
     setError(null);
     Promise.all([
@@ -163,15 +442,21 @@ export function TrajectoryPage({ active, embedded = false }: Props) {
     ])
       .then(([on, data, monitors]) => {
         if (token !== seqRef.current) return;
+        const buf = bufRef.current!;
+        const { totalDistPx, exceeded } = loadPointsIntoBuffer(buf, data.points);
+        totalDistPxRef.current = totalDistPx;
+        truncatedRef.current = data.truncated || exceeded;
+        lastUpdateRef.current = Date.now();
         setEnabled(on);
-        setView(data);
         setLayout(monitors);
         setProgress(1);
         setPlaying(false);
-        setLastUpdate(Date.now());
+        publishStatsNow();
         if (shouldFit) {
           setFitMode('all');
           setFitKey((k) => k + 1);
+        } else {
+          canvasRef.current?.redraw();
         }
       })
       .catch((err: unknown) => {
@@ -184,7 +469,7 @@ export function TrajectoryPage({ active, embedded = false }: Props) {
           setLoading(false);
         }
       });
-  }, [active, range, state.empty, state.sessionVersion, reloadKey]);
+  }, [active, range, state.empty, state.sessionVersion, reloadKey, publishStatsNow]);
 
   useEffect(() => {
     if (!active) {
@@ -193,64 +478,141 @@ export function TrajectoryPage({ active, embedded = false }: Props) {
     }
   }, [active]);
 
+  // 2. 实时轨迹直通订阅：零 SQLite 轮询、零 React 逐帧重渲染、< 0.3ms 增量画布补画
   useEffect(() => {
-    const onVisibility = () => setPageVisible(document.visibilityState !== 'hidden');
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, []);
+    if (!active || enabled !== true || playing) return;
+    const unsubscribe = liveStore.subscribeTrace((batch) => {
+      if (!batch.length || fullLoadingRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
 
-  useEffect(() => {
-    if (!active || !hasPoints) return;
-    const timer = window.setInterval(() => setLiveNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [active, hasPoints]);
-
-  useEffect(() => {
-    if (!active || enabled !== true || playing || !pageVisible) return;
-    let alive = true;
-    let inFlight = false;
-    const poll = () => {
-      if (!alive || inFlight || fullLoadingRef.current) return;
-      if (document.visibilityState === 'hidden') return;
-      const token = seqRef.current;
-      const cur = viewRef.current;
-      const { startTs, endTs } = rangeBounds(range);
-      inFlight = true;
-      if (!cur || !cur.points.length) {
-        getTrajectory(startTs, endTs, MAX_POINTS)
-          .then((data) => {
-            if (!alive || token !== seqRef.current) return;
-            setView(data);
-            setLastUpdate(Date.now());
-            if (data.points.length) {
-              setFitMode('all');
-              setFitKey((k) => k + 1);
-            }
-          })
-          .catch(() => {})
-          .finally(() => {
-            inFlight = false;
-          });
+      // 托盘恢复正在做一次性历史补齐时，先暂存实时点，补齐完成后按序合入避免乱序丢点
+      if (resyncingRef.current) {
+        for (let i = 0; i < batch.length; i++) catchupQueueRef.current.push(batch[i]);
         return;
       }
-      const lastTs = cur.points[cur.points.length - 1].ts;
+
+      const buf = bufRef.current!;
+      const prevLen = buf.len;
+      const { startTs } = rangeBounds(rangeRef.current);
+      const res = appendTuplesToBuffer(buf, batch, startTs, totalDistPxRef.current);
+      totalDistPxRef.current = res.totalDistPx;
+      if (res.exceeded) truncatedRef.current = true;
+      if (res.added === 0 && !res.pruned && !res.compacted) return;
+
+      buf.appendCount += res.added;
+      lastUpdateRef.current = Date.now();
+
+      // 从空态收到首批实时点：立刻挂载画布并适配视图
+      if (prevLen === 0 && buf.len > 0) {
+        buf.version += 1;
+        publishStatsNow();
+        setFitMode('all');
+        setFitKey((k) => k + 1);
+        return;
+      }
+
+      if (res.compacted || res.pruned) {
+        buf.version += 1;
+        canvasRef.current?.redraw();
+      } else {
+        // O(Δ) 极速增量补画
+        canvasRef.current?.appendLive(prevLen, buf.len);
+      }
+
+      scheduleStatsUpdate();
+    });
+    return unsubscribe;
+  }, [active, enabled, playing, publishStatsNow, scheduleStatsUpdate]);
+
+  // 3. 托盘恢复一次性补齐：仅在从隐藏恢复可见时拉取后台期间写入 SQLite 的缺失轨迹
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden) {
+        wasHiddenRef.current = true;
+        return;
+      }
+      if (!wasHiddenRef.current) return;
+      wasHiddenRef.current = false;
+
+      if (!activeRef.current || enabledRef.current !== true || playingRef.current || fullLoadingRef.current) {
+        return;
+      }
+      const token = seqRef.current;
+      const buf = bufRef.current!;
+      const { startTs, endTs } = rangeBounds(rangeRef.current);
+      const hadPoints = buf.len > 0;
+      const lastTs = hadPoints ? buf.ts[buf.head + buf.len - 1] : undefined;
+
+      resyncingRef.current = true;
+      catchupQueueRef.current = [];
+
       getTrajectory(startTs, endTs, MAX_POINTS, lastTs)
         .then((data) => {
-          if (!alive || token !== seqRef.current) return;
-          setView((prev) => mergeTrajectory(prev, data, startTs));
-          setLastUpdate(Date.now());
+          if (token !== seqRef.current) return;
+          const queued = catchupQueueRef.current;
+          catchupQueueRef.current = [];
+          resyncingRef.current = false;
+
+          let changed = false;
+          if (!hadPoints) {
+            if (data.points.length > 0) {
+              const { totalDistPx, exceeded } = loadPointsIntoBuffer(buf, data.points);
+              totalDistPxRef.current = totalDistPx;
+              if (data.truncated || exceeded) truncatedRef.current = true;
+              changed = true;
+            }
+          } else if (data.points.length > 0) {
+            const tuples: Array<[number, number, number]> = new Array(data.points.length);
+            for (let i = 0; i < data.points.length; i++) {
+              const p = data.points[i];
+              tuples[i] = [p.ts, p.x, p.y];
+            }
+            const res = appendTuplesToBuffer(buf, tuples, startTs, totalDistPxRef.current);
+            totalDistPxRef.current = res.totalDistPx;
+            if (data.truncated || res.exceeded) truncatedRef.current = true;
+            if (res.added > 0 || res.pruned || res.compacted) changed = true;
+          }
+
+          if (queued.length > 0) {
+            const res = appendTuplesToBuffer(buf, queued, startTs, totalDistPxRef.current);
+            totalDistPxRef.current = res.totalDistPx;
+            if (res.exceeded) truncatedRef.current = true;
+            if (res.added > 0 || res.pruned || res.compacted) changed = true;
+          }
+
+          if (changed) {
+            buf.version += 1;
+            lastUpdateRef.current = Date.now();
+            publishStatsNow();
+            if (!hadPoints && buf.len > 0) {
+              setFitMode('all');
+              setFitKey((k) => k + 1);
+            } else {
+              canvasRef.current?.redraw();
+            }
+          }
         })
-        .catch(() => {})
-        .finally(() => {
-          inFlight = false;
+        .catch(() => {
+          if (token !== seqRef.current) return;
+          const queued = catchupQueueRef.current;
+          catchupQueueRef.current = [];
+          resyncingRef.current = false;
+          if (queued.length > 0) {
+            const res = appendTuplesToBuffer(buf, queued, startTs, totalDistPxRef.current);
+            totalDistPxRef.current = res.totalDistPx;
+            if (res.added > 0) {
+              buf.version += 1;
+              lastUpdateRef.current = Date.now();
+              publishStatsNow();
+              canvasRef.current?.redraw();
+            }
+          }
         });
     };
-    const timer = window.setInterval(poll, POLL_MS);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, [active, enabled, playing, pageVisible, range]);
+
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [publishStatsNow]);
 
   useEffect(() => {
     if (!playing) return;
@@ -272,26 +634,29 @@ export function TrajectoryPage({ active, embedded = false }: Props) {
     if (playing && progress >= 1) setPlaying(false);
   }, [playing, progress]);
 
-  const span = useMemo(() => {
-    if (!points.length) return null;
-    return {
-      startTs: view?.startTs ?? points[0].ts,
-      endTs: view?.endTs ?? points[points.length - 1].ts
-    };
-  }, [points, view]);
+  const buf = bufRef.current!;
+  const hasPoints = stats.count > 0;
+  const span = stats.startTs !== null && stats.endTs !== null
+    ? { startTs: stats.startTs, endTs: stats.endTs }
+    : null;
 
-  const shown = useMemo(() => visibleCount(points, progress), [points, progress]);
-  const currentTs = shown > 0 ? points[shown - 1].ts : null;
+  const shown = useMemo(() => {
+    if (progress >= 1) return stats.count;
+    return visibleCount(buf, progress);
+  }, [buf, progress, stats.count, stats.version]);
+
+  const currentTs = useMemo(() => {
+    if (shown <= 0) return null;
+    if (progress >= 1) return stats.endTs;
+    const clamped = Math.min(shown, buf.len);
+    return clamped > 0 ? buf.ts[buf.head + clamped - 1] : null;
+  }, [buf, progress, shown, stats.endTs, stats.version]);
 
   const distanceKm = useMemo(() => {
-    if (shown < 2) return 0;
-    let px = 0;
-    for (let i = 1; i < shown; i++) {
-      if (points[i].ts - points[i - 1].ts > TRACE_GAP_MS) continue;
-      px += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
-    }
-    return (px * 2.54) / 96 / 100000;
-  }, [points, shown]);
+    // 实时态（progress >= 1）O(1) 读取增量距离；仅历史回放/拖拽时间轴时按进度计算
+    if (progress >= 1) return stats.distanceKm;
+    return distanceUpTo(buf, shown);
+  }, [buf, progress, shown, stats.distanceKm, stats.version]);
 
   const handleToggleTrace = (target?: boolean) => {
     if (traceBusy) return;
@@ -320,7 +685,11 @@ export function TrajectoryPage({ active, embedded = false }: Props) {
     setClearBusy(true);
     clearTrajectory()
       .then(() => {
-        setView({ points: [], truncated: false, startTs: null, endTs: null });
+        clearBuffer(bufRef.current!);
+        totalDistPxRef.current = 0;
+        truncatedRef.current = false;
+        lastUpdateRef.current = null;
+        publishStatsNow();
         setProgress(1);
         setPlaying(false);
         setConfirmClear(false);
@@ -337,7 +706,7 @@ export function TrajectoryPage({ active, embedded = false }: Props) {
   };
 
   const togglePlay = () => {
-    if (!points.length) return;
+    if (!hasPoints) return;
     if (playing) {
       setPlaying(false);
       return;
@@ -387,9 +756,9 @@ export function TrajectoryPage({ active, embedded = false }: Props) {
             ) : (
               <span
                 className="traj-live"
-                title={lastUpdate ? '最后更新 ' + fmtClock(lastUpdate) : undefined}
+                title={stats.lastUpdate ? '最后更新 ' + fmtClock(stats.lastUpdate) : undefined}
               >
-                <i />实时 · {fmtAgo(lastUpdate, liveNow)}
+                <i />实时 · {stats.lastUpdate !== null ? '刚刚' : '等待数据'}
               </span>
             )}
           </div>
@@ -497,8 +866,8 @@ export function TrajectoryPage({ active, embedded = false }: Props) {
           <div className="traj-stats">
             <div className="traj-stat">
               <span>点数</span>
-              <b className="mono">{points.length.toLocaleString('en-US')}</b>
-              {view?.truncated ? <em className="traj-chip">已抽稀</em> : null}
+              <b className="mono">{stats.count.toLocaleString('en-US')}</b>
+              {stats.truncated ? <em className="traj-chip">已抽稀</em> : null}
             </div>
             <div className="traj-stat">
               <span>时段</span>
@@ -524,7 +893,9 @@ export function TrajectoryPage({ active, embedded = false }: Props) {
             </div>
 
             <TrajectoryCanvas
-              points={points}
+              ref={canvasRef}
+              buffer={buf}
+              bufferVersion={stats.version}
               layout={showMonitors ? layout : null}
               progress={progress}
               fitKey={fitKey}

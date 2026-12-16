@@ -82,7 +82,9 @@ export default function App() {
     if (!isTauri) return;
     let alive = true;
     let lastVersion = -1;
+    let timer: number | null = null;
     const poll = () => {
+      if (!alive || document.hidden) return;
       getDataVersion()
         .then((version) => {
           if (!alive || version === lastVersion) return;
@@ -91,11 +93,27 @@ export default function App() {
         })
         .catch(() => {});
     };
-    poll();
-    const timer = window.setInterval(poll, 1000);
+    const start = () => {
+      if (!alive || timer !== null || document.hidden) return;
+      poll();
+      timer = window.setInterval(poll, 1000);
+    };
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    if (!document.hidden) start();
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      stop();
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
 

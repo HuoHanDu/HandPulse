@@ -73,9 +73,12 @@ export function GamepadPage({ active }: Props) {
     if (!active) return;
     let alive = true;
     let timer = 0;
+    let inFlight = false;
 
     const tick = async () => {
-      if (!alive) return;
+      timer = 0;
+      if (!alive || document.hidden || inFlight) return;
+      inFlight = true;
       const genAtStart = clearGenRef.current;
       let next = emptyPad();
       let src: 'xinput' | 'browser' | '' = '';
@@ -88,8 +91,10 @@ export function GamepadPage({ active }: Props) {
         }
       } catch {
         // 非 Windows 构建或命令不存在时，退回浏览器 Gamepad API。
+      } finally {
+        inFlight = false;
       }
-      if (!alive) return;
+      if (!alive || document.hidden) return;
       if (!next.connected && typeof navigator.getGamepads === 'function') {
         const pads = navigator.getGamepads();
         const browserPad = pads ? Array.from(pads).find((p): p is Gamepad => !!p && p.connected) : undefined;
@@ -131,13 +136,28 @@ export function GamepadPage({ active }: Props) {
       } else {
         previous.current = new Array(17).fill(false);
       }
-      timer = window.setTimeout(tick, 50);
+      if (alive && !document.hidden) {
+        timer = window.setTimeout(tick, 50);
+      }
     };
 
-    void tick();
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (timer) {
+          window.clearTimeout(timer);
+          timer = 0;
+        }
+      } else if (alive && !inFlight && !timer) {
+        void tick();
+      }
+    };
+
+    if (!document.hidden) void tick();
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       alive = false;
       window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [active]);
 

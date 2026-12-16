@@ -41,8 +41,12 @@ function errorText(err: unknown): string {
 async function startTauriLive(options: StartLiveOptions): Promise<() => void> {
   let stopped = false;
   let connecting = false;
+  let subscribed = false;
   let lastFrame = Date.now();
   let notified = false;
+  let watchdog: number | null = null;
+
+  const isHidden = () => typeof document !== 'undefined' && document.hidden;
 
   const reportError = (message: string) => {
     if (notified) return;
@@ -50,28 +54,60 @@ async function startTauriLive(options: StartLiveOptions): Promise<() => void> {
     options.onError?.(message);
   };
 
+  const stopWatchdog = () => {
+    if (watchdog !== null) {
+      window.clearInterval(watchdog);
+      watchdog = null;
+    }
+  };
+
+  const startWatchdog = () => {
+    if (stopped || isHidden() || watchdog !== null) return;
+    // 心跳看门狗：Rust 空闲时每 100ms 仍会发空帧；超过 2s 没帧就重建订阅。
+    watchdog = window.setInterval(() => {
+      if (stopped || isHidden()) return;
+      if (options.isPaused?.()) {
+        // 暂停期间 Rust 不发帧，保持水位新鲜；恢复后不会误触发重订阅
+        lastFrame = Date.now();
+        return;
+      }
+      if (Date.now() - lastFrame < WATCHDOG_MS) return;
+      lastFrame = Date.now();
+      void connect(false);
+    }, WATCHDOG_MS);
+  };
+
   const connectOnce = async () => {
+    if (stopped || isHidden()) return;
     const channel = new Channel<LiveFrame>();
     channel.onmessage = (frame) => {
+      if (stopped || !subscribed || isHidden()) return;
       lastFrame = Date.now();
       liveStore.push(frame);
     };
     await invoke('subscribe_live', { channel });
+    if (stopped || isHidden()) {
+      subscribed = false;
+      void invoke('unsubscribe_live').catch(() => {});
+      return;
+    }
+    subscribed = true;
     lastFrame = Date.now();
     notified = false;
   };
 
   const connect = async (burst: boolean) => {
-    if (stopped || connecting) return;
+    if (stopped || connecting || isHidden()) return;
     connecting = true;
     try {
       const attempts = burst ? RETRY_DELAYS.length + 1 : 1;
       for (let i = 0; i < attempts; i++) {
+        if (stopped || isHidden()) return;
         try {
           await connectOnce();
           return;
         } catch (err) {
-          if (stopped) return;
+          if (stopped || isHidden()) return;
           if (i < attempts - 1) {
             await sleep(RETRY_DELAYS[Math.min(i, RETRY_DELAYS.length - 1)]);
           } else {
@@ -84,24 +120,38 @@ async function startTauriLive(options: StartLiveOptions): Promise<() => void> {
     }
   };
 
-  await connect(true);
-
-  // 心跳看门狗：Rust 空闲时每 100ms 仍会发空帧；超过 2s 没帧就重建订阅。
-  const watchdog = window.setInterval(() => {
+  // 托盘休眠：窗口隐藏时立即退订 Channel 并停掉看门狗，避免 Rust 向隐藏 WebView2 序列化 50Hz 帧。
+  const onVisibility = () => {
     if (stopped) return;
-    if (options.isPaused?.()) {
-      // 暂停期间 Rust 不发帧，保持水位新鲜；恢复后不会误触发重订阅
+    if (document.hidden) {
+      stopWatchdog();
+      if (subscribed) {
+        subscribed = false;
+        void invoke('unsubscribe_live').catch(() => {});
+      }
+    } else {
       lastFrame = Date.now();
-      return;
+      startWatchdog();
+      if (!subscribed) void connect(false);
     }
-    if (Date.now() - lastFrame < WATCHDOG_MS) return;
-    lastFrame = Date.now();
-    void connect(false);
-  }, WATCHDOG_MS);
+  };
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibility);
+  }
+
+  if (!isHidden()) {
+    await connect(true);
+    startWatchdog();
+  }
 
   return async () => {
     stopped = true;
-    window.clearInterval(watchdog);
+    subscribed = false;
+    stopWatchdog();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibility);
+    }
     try {
       await invoke('unsubscribe_live');
     } catch {
@@ -128,8 +178,10 @@ function startMockLive(isPaused?: () => boolean): () => void {
   }
 
   let seq = 0;
-  const timer = window.setInterval(() => {
-    if (isPaused?.()) return;
+  let timer: number | null = null;
+
+  const tick = () => {
+    if (isPaused?.() || (typeof document !== 'undefined' && document.hidden)) return;
     const keys: Array<[number, number]> = [];
     if (Math.random() < 0.4) {
       const k = pickKey();
@@ -158,7 +210,32 @@ function startMockLive(isPaused?: () => boolean): () => void {
       currentApp: null
     };
     liveStore.push(frame);
-  }, 100);
+  };
 
-  return () => window.clearInterval(timer);
+  const start = () => {
+    if (timer !== null) return;
+    timer = window.setInterval(tick, 100);
+  };
+  const stop = () => {
+    if (timer !== null) {
+      window.clearInterval(timer);
+      timer = null;
+    }
+  };
+  const onVisibility = () => {
+    if (document.hidden) stop();
+    else start();
+  };
+
+  if (typeof document === 'undefined' || !document.hidden) start();
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibility);
+  }
+
+  return () => {
+    stop();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibility);
+    }
+  };
 }

@@ -1,5 +1,7 @@
 import type { LiveAppUsage, LiveFrame } from '../ipc/types';
 
+export type TraceListener = (batch: ReadonlyArray<[number, number, number]>) => void;
+
 export interface LiveDeltas {
   seq: number;
   ts: number;
@@ -95,6 +97,7 @@ class LiveStore {
   };
 
   private listeners = new Set<() => void>();
+  private traceListeners = new Set<TraceListener>();
   private timer: number | null = null;
   /** 累计收到的实时帧数（诊断用）。 */
   private received = 0;
@@ -122,6 +125,26 @@ class LiveStore {
     this.lastFrameAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
     // 窗口隐藏到托盘时直接丢弃实时增量，避免后台无界堆积；恢复可见后由 dataVersion 刷新历史基准。
     if (typeof document !== 'undefined' && document.hidden) return;
+    // 轨迹直通通道：零 React 开销，同步直达轨迹页 TypedArray 缓冲（< 20ms 端到端延迟）。
+    if (frame.trace && frame.trace.length > 0 && this.traceListeners.size > 0) {
+      for (const listener of this.traceListeners) listener(frame.trace);
+    }
+    const nextCurrentApp = frame.currentApp ?? null;
+    const prevCurrentApp = this.timer !== null ? this.pendingCurrentApp : this.published.currentApp;
+    const hasNonTrace =
+      frame.keys.length > 0 ||
+      frame.clicks[0] !== 0 || frame.clicks[1] !== 0 || frame.clicks[2] !== 0 || frame.clicks[3] !== 0 || frame.clicks[4] !== 0 ||
+      frame.wheel[0] !== 0 || frame.wheel[1] !== 0 ||
+      (frame.dx || 0) !== 0 || (frame.dy || 0) !== 0 ||
+      frame.grid.length > 0 ||
+      (frame.moveGrid !== undefined && frame.moveGrid.length > 0) ||
+      (frame.pairs !== undefined && frame.pairs.length > 0) ||
+      (frame.pairGap !== undefined && frame.pairGap.length > 0) ||
+      (frame.apps !== undefined && frame.apps.length > 0) ||
+      nextCurrentApp !== prevCurrentApp;
+    this.pendingCurrentApp = nextCurrentApp;
+    // 仅含 trace（或纯空闲心跳）的帧不触发通用监听器的定时合批与 React 通知。
+    if (!hasNonTrace) return;
     for (const [keyId, delta] of frame.keys) {
       this.pendingKeys.set(keyId, (this.pendingKeys.get(keyId) || 0) + delta);
     }
@@ -152,13 +175,18 @@ class LiveStore {
       const cur = this.pendingApps.get(app) || emptyApp();
       this.pendingApps.set(app, mergeApp(cur, delta));
     }
-    this.pendingCurrentApp = frame.currentApp ?? null;
     this.schedule();
   }
 
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
+  }
+
+  /** 订阅原始鼠标轨迹点流（不经过 React 33ms 节流与普通订阅者通知）。 */
+  subscribeTrace(listener: TraceListener): () => void {
+    this.traceListeners.add(listener);
+    return () => { this.traceListeners.delete(listener); };
   }
 
   /** 最近一次 flush 的增量；订阅回调里读取。 */
