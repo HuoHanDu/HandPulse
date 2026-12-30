@@ -11,6 +11,11 @@ import {
 } from 'react';
 import { useSize } from '../charts/useSize';
 import type { MonitorLayout } from '../ipc/types';
+import {
+  TRACE_GAP_MS,
+  type TraceBox,
+  type TraceBufferView
+} from '../pages/trajectoryBuffer';
 
 /**
  * 高性能鼠标轨迹画布（双层离屏缓存 + 连续折线 + 零拷贝 TypedArray 缓冲）。
@@ -34,9 +39,6 @@ const GRID = 48;
 const KEEP_VISIBLE = 80;
 /** 高点数抽稀模式下，增量末端最多直接补画的点数；超过后做一次全量重绘。 */
 const MAX_TIP_APPEND_STRIDED = 4000;
-/** 相邻采样点间隔超过该阈值（ms）视为暂停/休眠断点，不画跨屏飞线。 */
-export const TRACE_GAP_MS = 3000;
-
 const START_COLOR = '#35d0a5';
 const END_COLOR = '#ff9f0a';
 const MONITOR_LINE = 'rgba(255,255,255,.22)';
@@ -64,32 +66,6 @@ function colorAt(t: number): string {
 const BUCKET_COLORS: readonly string[] = Array.from({ length: BUCKETS }, (_, i) =>
   colorAt((i + 0.5) / BUCKETS)
 );
-
-export interface TraceBox {
-  minX: number;
-  minY: number;
-  maxX: number;
-  maxY: number;
-}
-
-/** 扁平零拷贝轨迹缓冲视图，由 TrajectoryPage 持有并在原位增量写入。 */
-export interface TraceBufferView {
-  ts: Float64Array;
-  x: Int32Array;
-  y: Int32Array;
-  /** 有效数据起始偏移（懒裁剪头指针）。 */
-  head: number;
-  /** 有效点数，物理区间为 [head, head + len)。 */
-  len: number;
-  /** TypedArray 总容量。 */
-  cap: number;
-  /** 全量加载 / 清除 / 压实 / 裁剪时递增。 */
-  version: number;
-  /** 实时增量追加计数。 */
-  appendCount: number;
-  /** 增量维护的点集包围盒（len === 0 时为 null）。 */
-  box: TraceBox | null;
-}
 
 export interface TrajectoryCanvasHandle {
   /** 增量绘制新到达的实时段 [fromIndex .. toIndex)（逻辑索引），在下一 rAF 合批执行。 */
@@ -496,6 +472,8 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
 
     // 一旦进入全量重绘，丢弃过期的增量 append 排队
     pendingAppendRef.current = null;
+    // 隐藏到托盘期间不重分配离屏位图（由恢复可见后的 visibilitychange 重绘）。
+    if (typeof document !== 'undefined' && document.hidden) return;
 
     const buf = bufferRef.current;
     const view = viewRef.current;
@@ -630,6 +608,7 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
     const prog = progressRef.current;
     // 回放/暂停在历史时刻时，不往当前回放帧上叠加实时点
     if (prog < 1) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
 
     const { w: cw, h: ch } = sizeRef.current;
     if (cw <= 0 || ch <= 0) return;
@@ -655,7 +634,8 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
       meta.ty !== view.ty ||
       meta.version !== buf.version ||
       meta.progress < 1 ||
-      buf.head < meta.head ||
+      // 裁剪头部（head 前移）后离屏层仍保留旧折线，必须全量重绘清掉残留。
+      buf.head !== meta.head ||
       pending.to > buf.len
     ) {
       renderFullRef.current(true);
@@ -789,6 +769,34 @@ const TrajectoryCanvasInner = forwardRef<TrajectoryCanvasHandle, TrajectoryCanva
       if (appendRafRef.current) cancelAnimationFrame(appendRafRef.current);
       if (fullRafRef.current) cancelAnimationFrame(fullRafRef.current);
       if (interactionRafRef.current) cancelAnimationFrame(interactionRafRef.current);
+    };
+  }, []);
+
+  // 窗口隐藏到托盘时释放离屏 canvas 的位图内存；恢复可见后按需重建并重绘。
+  useEffect(() => {
+    const releaseOffscreen = () => {
+      const off = offscreenRef.current;
+      if (off) {
+        off.width = 0;
+        off.height = 0;
+      }
+      const bg = bgCanvasRef.current;
+      if (bg) {
+        bg.width = 0;
+        bg.height = 0;
+      }
+      offscreenMetaRef.current = null;
+      bgMetaRef.current = null;
+      lastKeyRef.current = '';
+    };
+    const onVisibility = () => {
+      if (document.hidden) releaseOffscreen();
+      else renderFullRef.current(true);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      releaseOffscreen();
     };
   }, []);
 

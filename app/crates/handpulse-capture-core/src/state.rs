@@ -37,6 +37,10 @@ pub struct Shared {
     pub shutdown_ack: AtomicBool,
     /// 是否记录鼠标轨迹（用户显式开启；默认关闭）。
     pub trace_enabled: AtomicBool,
+    /// 停止轨迹的屏障代数：控制线程关闭时递增，等采集线程确认已停止采样。
+    pub trace_stop_gen: AtomicU64,
+    /// 已确认停止到的代数（聚合器与状态线程各自 `fetch_max` 后写入）。
+    pub trace_stop_ack: AtomicU64,
     /// 待发送的轨迹点；由 helper 会话循环抽空。
     pub trace_buf: Mutex<VecDeque<TracePoint>>,
     /// 缓冲满/未连接时丢弃的轨迹点数。
@@ -61,6 +65,8 @@ impl Shared {
             shutdown_request: AtomicBool::new(false),
             shutdown_ack: AtomicBool::new(false),
             trace_enabled: AtomicBool::new(false),
+            trace_stop_gen: AtomicU64::new(0),
+            trace_stop_ack: AtomicU64::new(0),
             trace_buf: Mutex::new(VecDeque::new()),
             trace_dropped: AtomicU64::new(0),
             started: Instant::now(),
@@ -72,5 +78,24 @@ impl Shared {
         let present = sink.is_some();
         *self.live.lock() = sink;
         self.has_live_sink.store(present, Ordering::Release);
+    }
+
+    /// 在输入事件到达瞬间判定是否应屏蔽（暂停或敏感前台）。
+    ///
+    /// 热路径：暂停位是无锁原子读，敏感前台走 50ms 原子缓存（窗口切换钩子即时作废）。
+    /// 采样线程必须把结果随事件传给聚合器，避免低优聚合器延迟处理时误判。
+    #[inline]
+    pub fn input_blocked(&self) -> bool {
+        if self.paused.load(Ordering::Relaxed) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            crate::foreground::is_sensitive_foreground()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 }

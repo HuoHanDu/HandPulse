@@ -28,7 +28,7 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub struct HelperOptions {
-    /// 默认 `\\.\pipe\handpulse-capture-v1-{WTS session}`；测试/多实例时覆盖。
+    /// 默认 `\\.\pipe\handpulse-capture-v2-{WTS session}`；测试/多实例时覆盖。
     pub pipe_name: Option<String>,
     pub client_timeout: Duration,
     pub hello_timeout: Duration,
@@ -282,14 +282,28 @@ fn control_loop(
                 outbound.send(HelperMessage::Ack(Ack::ok(message.request_id)))?;
             }
             ClientMessage::SetTraceEnabled(message) => {
-                shared
-                    .trace_enabled
-                    .store(message.enabled, Ordering::Relaxed);
-                if !message.enabled {
-                    shared.trace_buf.lock().clear();
+                if message.enabled {
+                    shared.trace_enabled.store(true, Ordering::SeqCst);
+                    diag::log("trace enabled=true");
+                    outbound.send(HelperMessage::Ack(Ack::ok(message.request_id)))?;
+                } else {
+                    shared.trace_enabled.store(false, Ordering::SeqCst);
+                    // 屏障代数：聚合器与状态线程都观察到关闭并清空缓冲后才回 Ack，
+                    // 避免主程序清库时 helper 仍在发送旧点。
+                    let stop_gen = shared.trace_stop_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let stopped =
+                        wait_for_trace_stop(shared, stop_gen, Duration::from_millis(1500));
+                    if stopped {
+                        diag::log("trace enabled=false (stopped)");
+                        outbound.send(HelperMessage::Ack(Ack::ok(message.request_id)))?;
+                    } else {
+                        diag::log("trace enabled=false stop timeout");
+                        outbound.send(HelperMessage::Ack(Ack::failed(
+                            message.request_id,
+                            "停止轨迹采集超时",
+                        )))?;
+                    }
                 }
-                diag::log(format!("trace enabled={}", message.enabled));
-                outbound.send(HelperMessage::Ack(Ack::ok(message.request_id)))?;
             }
             ClientMessage::SetBucketSeconds(message) => {
                 if message.seconds == 0 || message.seconds > 86_400 {
@@ -400,6 +414,18 @@ fn wait_for_flag(flag: &AtomicBool, timeout: Duration) -> bool {
     flag.load(Ordering::Relaxed)
 }
 
+/// 等聚合器与状态线程都确认观察到了 `trace_stop_gen >= stop_gen`（已停止采样并清空缓冲）。
+fn wait_for_trace_stop(shared: &Shared, stop_gen: u64, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if shared.trace_stop_ack.load(Ordering::Acquire) >= stop_gen {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shared.trace_stop_ack.load(Ordering::Acquire) >= stop_gen
+}
+
 /// 主程序是 Per-Monitor V2；helper 若保持 DPI-unaware，`GetCursorPos` / `GetSystemMetrics`
 /// 会返回缩放后的逻辑坐标，轨迹点与主程序查到的显示器边界（物理像素）就对不上。
 /// helper 没有窗口，这里只需要在启动最早处声明一次，失败（已被清单设置过）忽略即可。
@@ -431,6 +457,9 @@ fn set_below_normal_priority() {
 /// 冷 `TraceChunk` 管道分片拉长至 1.5s 或攒满 256 点再发，兼顾低开销与 e2e 2s 心跳窗口。
 const TRACE_FLUSH_INTERVAL: Duration = Duration::from_millis(1500);
 const TRACE_FLUSH_BATCH_LEN: usize = 256;
+/// 管道背压时轨迹分片重试退避（250ms 起，2× 增长，封顶 2s）。
+const TRACE_RETRY_MIN: Duration = Duration::from_millis(250);
+const TRACE_RETRY_MAX: Duration = Duration::from_secs(2);
 
 /// 状态推送线程：手柄状态变更触发（已连接时 1Hz 保活，未连接 0 帧/秒）；
 /// Stats / SessionSummary / SessionSnapshot / CurrentBucket 1Hz。
@@ -454,51 +483,72 @@ impl StateTicker {
 
                 let mut last_state = Instant::now();
                 let mut last_trace = Instant::now();
-                let mut was_trace_enabled = false;
+                let mut trace_retry_at: Option<Instant> = None;
+                let mut trace_retry_delay = TRACE_RETRY_MIN;
                 let mut last_pad: Option<GamepadState> = None;
                 let mut last_pad_sent = Instant::now();
                 while !thread_stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(100));
 
-                    // 冷鼠标轨迹分片：攒满 256 点或满 1.5s 打包发送；关闭时仅在切换沿清一次缓冲。
+                    // 冷鼠标轨迹分片：攒满 256 点或满 1.5s 打包发送；关闭时清空并确认停止屏障。
                     if shared.trace_enabled.load(Ordering::Relaxed) {
-                        was_trace_enabled = true;
-                        let time_due = last_trace.elapsed() >= TRACE_FLUSH_INTERVAL;
-                        let points = {
-                            let mut buf = shared.trace_buf.lock();
-                            if buf.is_empty() {
-                                None
-                            } else if time_due || buf.len() >= TRACE_FLUSH_BATCH_LEN {
-                                Some(Vec::from(std::mem::take(&mut *buf)))
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(points) = points {
-                            if let Some(chunk) = TraceChunk::from_points(points.clone())
-                                && let Ok(frame) = HelperMessage::Trace(chunk).encode()
+                        let now = Instant::now();
+                        let gate_open = trace_retry_at.is_none_or(|retry_at| now >= retry_at);
+                        if gate_open {
+                            let time_due = last_trace.elapsed() >= TRACE_FLUSH_INTERVAL;
+                            let points = {
+                                let mut buf = shared.trace_buf.lock();
+                                if buf.is_empty() {
+                                    None
+                                } else if time_due || buf.len() >= TRACE_FLUSH_BATCH_LEN {
+                                    Some(Vec::from(std::mem::take(&mut *buf)))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(points) = points
+                                && let Some(chunk) = TraceChunk::from_points(points)
                             {
-                                match tx.try_send(frame) {
-                                    Ok(()) => {
-                                        last_trace = Instant::now();
-                                    }
-                                    Err(crossbeam_channel::TrySendError::Full(_)) => {
-                                        // 管道短暂背压时把未发送的点放回缓冲头部，绝不静默丢弃整段轨迹。
-                                        let mut buf = shared.trace_buf.lock();
-                                        let keep = handpulse_capture_core::TRACE_BUFFER_CAP
-                                            .saturating_sub(buf.len());
-                                        let start = points.len().saturating_sub(keep);
-                                        for pt in points[start..].iter().rev().copied() {
-                                            buf.push_front(pt);
+                                let msg = HelperMessage::Trace(chunk);
+                                if let Ok(frame) = msg.encode() {
+                                    match tx.try_send(frame) {
+                                        Ok(()) => {
+                                            last_trace = now;
+                                            trace_retry_at = None;
+                                            trace_retry_delay = TRACE_RETRY_MIN;
                                         }
+                                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                                            // 管道短暂背压：不 clone 点集，把未发送的点放回缓冲头部；
+                                            // 退避 250ms→2s，避免每个 100ms tick 重复编码整帧。
+                                            if let HelperMessage::Trace(chunk) = msg {
+                                                let mut buf = shared.trace_buf.lock();
+                                                let keep = handpulse_capture_core::TRACE_BUFFER_CAP
+                                                    .saturating_sub(buf.len());
+                                                let start = chunk.points.len().saturating_sub(keep);
+                                                for pt in
+                                                    chunk.points[start..].iter().rev().copied()
+                                                {
+                                                    buf.push_front(pt);
+                                                }
+                                            }
+                                            trace_retry_at = Some(now + trace_retry_delay);
+                                            trace_retry_delay =
+                                                (trace_retry_delay * 2).min(TRACE_RETRY_MAX);
+                                        }
+                                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {}
                                     }
-                                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {}
                                 }
                             }
                         }
-                    } else if was_trace_enabled {
-                        was_trace_enabled = false;
+                    } else {
+                        trace_retry_at = None;
+                        trace_retry_delay = TRACE_RETRY_MIN;
                         shared.trace_buf.lock().clear();
+                        // 确认停止屏障：聚合器可能还在处理上一批点，等它清空本地批并确认。
+                        let stop_gen = shared.trace_stop_gen.load(Ordering::Acquire);
+                        if shared.trace_stop_ack.load(Ordering::Acquire) < stop_gen {
+                            shared.trace_stop_ack.fetch_max(stop_gen, Ordering::Release);
+                        }
                     }
 
                     // 复用 gamepad 后台线程发布的最新状态（零 XInputGetState 重复调用）；
@@ -559,5 +609,57 @@ impl StateTicker {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use handpulse_capture_core::TracePoint;
+
+    /// 管道背压时冷轨迹分片必须回放回缓冲，不丢点、不 clone、不每 100ms 重试。
+    #[test]
+    fn state_ticker_reinserts_trace_on_backpressure_without_loss() {
+        let shared = Shared::new(60);
+        shared.trace_enabled.store(true, Ordering::Relaxed);
+        {
+            let mut buf = shared.trace_buf.lock();
+            for i in 0..300i64 {
+                buf.push_back(TracePoint {
+                    ts: 1000 + i,
+                    x: i as i32,
+                    y: -(i as i32),
+                });
+            }
+        }
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        // 先占满出站队列：ticker 的 Trace 帧 try_send 会得到 Full。
+        tx.try_send(HelperMessage::Stats(Default::default()).encode().unwrap())
+            .unwrap();
+        let ticker = StateTicker::spawn(tx, shared.clone()).unwrap();
+        std::thread::sleep(Duration::from_millis(2300));
+        ticker.stop();
+
+        let buf = shared.trace_buf.lock();
+        assert_eq!(buf.len(), 300, "背压回放不能丢点也不能重复");
+        let ts: Vec<i64> = buf.iter().map(|p| p.ts).collect();
+        assert_eq!(ts, (1000..1300).collect::<Vec<_>>(), "回放必须保持原顺序");
+    }
+
+    #[test]
+    fn trace_stop_waits_for_ack_generation() {
+        let shared = Shared::new(60);
+        let stop_gen = shared.trace_stop_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(!wait_for_trace_stop(
+            &shared,
+            stop_gen,
+            Duration::from_millis(20)
+        ));
+        shared.trace_stop_ack.fetch_max(stop_gen, Ordering::Release);
+        assert!(wait_for_trace_stop(
+            &shared,
+            stop_gen,
+            Duration::from_millis(20)
+        ));
     }
 }

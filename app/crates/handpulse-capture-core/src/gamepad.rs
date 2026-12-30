@@ -19,9 +19,9 @@ use windows::Win32::UI::Input::XboxController::{
     XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XInputGetState,
 };
 
-use super::RawEvent;
 use super::Shared;
 use super::snapshot::GamepadState;
+use super::{CapturedEvent, RawEvent};
 
 const STICK_DEADZONE: f32 = 0.24;
 const TRIGGER_PRESS_THRESHOLD: u8 = 40;
@@ -79,7 +79,10 @@ fn stick_axes(x: i16, y: i16) -> (f32, f32) {
     } else {
         let scaled = ((mag - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)).min(1.0);
         let factor = scaled / mag;
-        ((fx * factor).clamp(-1.0, 1.0), (fy * factor).clamp(-1.0, 1.0))
+        (
+            (fx * factor).clamp(-1.0, 1.0),
+            (fy * factor).clamp(-1.0, 1.0),
+        )
     }
 }
 
@@ -148,7 +151,7 @@ pub fn poll() -> GamepadState {
 /// 后台轮询按键沿，写入 aggregator 当前桶；不依赖窗口焦点。
 ///
 /// 无手柄连接时自动退避至 500ms（2 Hz）；一旦检测到任意手柄连接立刻恢复 12ms（83 Hz）。
-pub fn run(shared: Arc<Shared>, tx: crossbeam_channel::Sender<RawEvent>) {
+pub fn run(shared: Arc<Shared>, tx: crossbeam_channel::Sender<CapturedEvent>) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
@@ -180,10 +183,13 @@ pub fn run(shared: Arc<Shared>, tx: crossbeam_channel::Sender<RawEvent>) {
                         if let Ok(mut counts) = session_counts().lock() {
                             counts[i] = counts[i].saturating_add(1);
                         }
-                        let _ = tx.try_send(RawEvent::PadButton {
-                            index: i as u8,
-                            at: Instant::now(),
-                        });
+                        let _ = tx.try_send(CapturedEvent::new(
+                            RawEvent::PadButton {
+                                index: i as u8,
+                                at: Instant::now(),
+                            },
+                            false,
+                        ));
                     }
                 }
             }

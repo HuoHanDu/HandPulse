@@ -6,7 +6,7 @@
 #![cfg(windows)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use super::keymap::Keymap;
-use super::{MouseBtn, RawEvent, Shared};
+use super::{CapturedEvent, MouseBtn, RawEvent, Shared};
 
 const RI_KEY_BREAK: u16 = 0x01;
 const RI_KEY_E0: u16 = 0x02;
@@ -75,6 +75,38 @@ static METRICS_VH: AtomicI32 = AtomicI32::new(0);
 static METRICS_SW: AtomicI32 = AtomicI32::new(0);
 static METRICS_SH: AtomicI32 = AtomicI32::new(0);
 
+/// 诊断计数：收到的 `WM_INPUT_DEVICE_CHANGE` 通知数（只读，不参与逻辑）。
+static DEVICE_CHANGE_NOTIFICATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// 窗口消息对应的处理策略。
+///
+/// 关键约束：`WM_INPUT_DEVICE_CHANGE` **绝不能**同步调用 `register()`。
+/// `RIDEV_DEVNOTIFY` 注册本身会为现有设备产生一批 `WM_INPUT_DEVICE_CHANGE`，
+/// 在处理器里再次注册会形成自激消息循环（空载 60% 单核）。
+/// Raw Input 注册对后续热插拔设备持续生效，设备变更只需重置绝对坐标原点/缓存。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChangeAction {
+    /// 显示器变化：失效分辨率缓存并重新注册一次（注册产生的设备通知不会再触发注册）。
+    Reregister,
+    /// 设备变化：只重置绝对坐标原点与分辨率缓存，不重新注册。
+    ResetOriginOnly,
+}
+
+fn change_action(msg: u32) -> Option<ChangeAction> {
+    if msg == WM_DISPLAYCHANGE {
+        Some(ChangeAction::Reregister)
+    } else if msg == WM_INPUT_DEVICE_CHANGE {
+        Some(ChangeAction::ResetOriginOnly)
+    } else {
+        None
+    }
+}
+
+/// 诊断：累计收到的设备变更通知数（用于确认消息循环能排空、没有自激）。
+pub fn device_change_notifications() -> u64 {
+    DEVICE_CHANGE_NOTIFICATIONS.load(Ordering::Relaxed)
+}
+
 #[inline]
 pub(crate) fn invalidate_display_metrics() {
     METRICS_VALID.store(false, Ordering::Release);
@@ -103,41 +135,41 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_DISPLAYCHANGE | WM_INPUT_DEVICE_CHANGE => {
-            if msg == WM_DISPLAYCHANGE {
-                invalidate_display_metrics();
+            if msg == WM_INPUT_DEVICE_CHANGE {
+                DEVICE_CHANGE_NOTIFICATIONS.fetch_add(1, Ordering::Relaxed);
             }
-            // 全屏切换/显示器变更/设备热插拔后重新注册，避免设备列表或焦点路径变化导致 WM_INPUT 停发。
-            if let Err(err) = register(hwnd)
-                && let Some(shared) = raw_shared()
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.clone())
-            {
-                *shared.error.lock() = Some(err);
+            match change_action(msg) {
+                Some(ChangeAction::Reregister) => {
+                    invalidate_display_metrics();
+                    // 显示器变化后重新注册一次；设备变更通知只重置原点，不再注册。
+                    if let Err(err) = register(hwnd)
+                        && let Some(shared) =
+                            raw_shared().lock().ok().and_then(|guard| guard.clone())
+                    {
+                        *shared.error.lock() = Some(err);
+                    }
+                }
+                Some(ChangeAction::ResetOriginOnly) => {
+                    // 热插拔后绝对坐标原点可能变化；只重置原点与分辨率缓存，不重新注册。
+                    ABS_ORIGIN_RESET_PENDING.store(true, Ordering::Release);
+                    invalidate_display_metrics();
+                }
+                None => {}
             }
             LRESULT(0)
         }
         WM_QUERYENDSESSION => {
-            if let Some(shared) = raw_shared()
-                .lock()
-                .ok()
-                .and_then(|guard| guard.clone())
-            {
+            if let Some(shared) = raw_shared().lock().ok().and_then(|guard| guard.clone()) {
                 shared.shutdown_request.store(true, Ordering::Relaxed);
             }
             LRESULT(1)
         }
         WM_ENDSESSION => {
             if wparam.0 != 0 {
-                if let Some(shared) = raw_shared()
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.clone())
-                {
+                if let Some(shared) = raw_shared().lock().ok().and_then(|guard| guard.clone()) {
                     shared.shutdown_request.store(true, Ordering::Relaxed);
                     let deadline = Instant::now() + std::time::Duration::from_millis(500);
-                    while Instant::now() < deadline
-                        && !shared.shutdown_ack.load(Ordering::Relaxed)
+                    while Instant::now() < deadline && !shared.shutdown_ack.load(Ordering::Relaxed)
                     {
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
@@ -150,7 +182,7 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-pub fn run(shared: Arc<Shared>, keymap: Arc<Keymap>, tx: crossbeam_channel::Sender<RawEvent>) {
+pub fn run(shared: Arc<Shared>, keymap: Arc<Keymap>, tx: crossbeam_channel::Sender<CapturedEvent>) {
     if let Err(err) = unsafe { run_inner(&shared, &keymap, &tx) } {
         *shared.error.lock() = Some(err);
     }
@@ -159,7 +191,7 @@ pub fn run(shared: Arc<Shared>, keymap: Arc<Keymap>, tx: crossbeam_channel::Send
 unsafe fn run_inner(
     shared: &Arc<Shared>,
     keymap: &Arc<Keymap>,
-    tx: &crossbeam_channel::Sender<RawEvent>,
+    tx: &crossbeam_channel::Sender<CapturedEvent>,
 ) -> Result<(), String> {
     if let Ok(mut slot) = raw_shared().lock() {
         *slot = Some(shared.clone());
@@ -362,7 +394,7 @@ unsafe fn read_raw_input(
     lparam: LPARAM,
     shared: &Shared,
     keymap: &Keymap,
-    tx: &crossbeam_channel::Sender<RawEvent>,
+    tx: &crossbeam_channel::Sender<CapturedEvent>,
     pending_e1: &mut bool,
     last_abs: &mut Option<(i32, i32)>,
     last_trace_sample: &mut Option<Instant>,
@@ -420,6 +452,9 @@ unsafe fn read_raw_input(
     };
     let raw = unsafe { &*(ptr as *const RAWINPUT) };
     let at = Instant::now();
+    // 在事件到达瞬间同步判定暂停/敏感前台，并随事件传给聚合器；
+    // 聚合器不再事后查询当前前台（避免敏感窗口期间的事件在失焦后才被处理而漏判）。
+    let blocked = shared.input_blocked();
     if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
         if super::keyboard_hook::active() {
             *pending_e1 = false;
@@ -446,6 +481,7 @@ unsafe fn read_raw_input(
                     at,
                     unmapped: key_id.is_none().then_some(scan),
                 },
+                blocked,
             );
         }
     } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
@@ -459,7 +495,7 @@ unsafe fn read_raw_input(
             let buttons_active = !super::mouse_hook::active();
             if buttons_active && (flags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL) != 0) {
                 let delta = buttons.usButtonData as i16;
-                send(tx, shared, RawEvent::Wheel { delta, at });
+                send(tx, shared, RawEvent::Wheel { delta, at }, blocked);
             }
             if buttons_active {
                 for (flag, btn) in [
@@ -478,6 +514,7 @@ unsafe fn read_raw_input(
                                 down: true,
                                 at,
                             },
+                            blocked,
                         );
                     }
                 }
@@ -497,6 +534,7 @@ unsafe fn read_raw_input(
                                 down: false,
                                 at,
                             },
+                            blocked,
                         );
                     }
                 }
@@ -512,7 +550,7 @@ unsafe fn read_raw_input(
                     let virtual_desktop = (mouse.usFlags.0 & MOUSE_VIRTUAL_DESKTOP.0) != 0;
                     let bounds = screen_bounds(virtual_desktop);
                     if bounds.2 <= 0 || bounds.3 <= 0 {
-                        send(tx, shared, RawEvent::AbsoluteMove { at });
+                        send(tx, shared, RawEvent::AbsoluteMove { at }, blocked);
                     } else {
                         if ABS_ORIGIN_RESET_PENDING.swap(false, Ordering::Acquire) {
                             *last_abs = None;
@@ -527,7 +565,8 @@ unsafe fn read_raw_input(
                             let distance_sq =
                                 i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy);
                             if distance_sq <= 8192_i64 * 8192_i64 {
-                                let cursor = if shared.trace_enabled.load(Ordering::Relaxed)
+                                let cursor = if !blocked
+                                    && shared.trace_enabled.load(Ordering::Relaxed)
                                     && last_trace_sample.is_none_or(|prev| {
                                         at.saturating_duration_since(prev)
                                             >= std::time::Duration::from_millis(
@@ -539,16 +578,7 @@ unsafe fn read_raw_input(
                                 } else {
                                     None
                                 };
-                                send(
-                                    tx,
-                                    shared,
-                                    RawEvent::Move {
-                                        dx,
-                                        dy,
-                                        at,
-                                        cursor,
-                                    },
-                                );
+                                send(tx, shared, RawEvent::Move { dx, dy, at, cursor }, blocked);
                             }
                         }
                     }
@@ -559,7 +589,8 @@ unsafe fn read_raw_input(
                 if last_abs.is_some() {
                     *last_abs = None;
                 }
-                let cursor = if shared.trace_enabled.load(Ordering::Relaxed)
+                let cursor = if !blocked
+                    && shared.trace_enabled.load(Ordering::Relaxed)
                     && last_trace_sample.is_none_or(|prev| {
                         at.saturating_duration_since(prev)
                             >= std::time::Duration::from_millis(
@@ -580,15 +611,21 @@ unsafe fn read_raw_input(
                         at,
                         cursor,
                     },
+                    blocked,
                 );
             }
         }
     }
 }
 
-fn send(tx: &crossbeam_channel::Sender<RawEvent>, shared: &Shared, ev: RawEvent) {
+fn send(
+    tx: &crossbeam_channel::Sender<CapturedEvent>,
+    shared: &Shared,
+    ev: RawEvent,
+    blocked: bool,
+) {
     use crossbeam_channel::TrySendError;
-    match tx.try_send(ev) {
+    match tx.try_send(CapturedEvent::new(ev, blocked)) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) => {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
@@ -718,5 +755,20 @@ mod tests {
         assert!(METRICS_VALID.load(Ordering::Acquire));
         invalidate_display_metrics();
         assert!(!METRICS_VALID.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn device_change_never_reregisters_raw_input() {
+        // 回归：WM_INPUT_DEVICE_CHANGE 只能重置原点，不能调用 register()，
+        // 否则 RIDEV_DEVNOTIFY 产生的设备通知会自激成无限消息循环。
+        assert_eq!(
+            change_action(WM_INPUT_DEVICE_CHANGE),
+            Some(ChangeAction::ResetOriginOnly)
+        );
+        assert_eq!(
+            change_action(WM_DISPLAYCHANGE),
+            Some(ChangeAction::Reregister)
+        );
+        assert_eq!(change_action(WM_INPUT), None);
     }
 }

@@ -50,6 +50,33 @@ pub enum RawEvent {
     },
 }
 
+/// 带采集瞬间隐私标记的事件。
+///
+/// `blocked` 必须在事件到达的采集线程里判定（暂停或敏感前台），
+/// 聚合器只能按此标记丢弃，不能延迟到处理时再查询当前前台。
+#[derive(Clone, Copy, Debug)]
+pub struct CapturedEvent {
+    pub event: RawEvent,
+    /// 事件到达瞬间是否处于暂停或敏感前台。
+    pub blocked: bool,
+}
+
+impl CapturedEvent {
+    #[inline]
+    pub fn new(event: RawEvent, blocked: bool) -> Self {
+        Self { event, blocked }
+    }
+}
+
+impl From<RawEvent> for CapturedEvent {
+    fn from(event: RawEvent) -> Self {
+        Self {
+            event,
+            blocked: false,
+        }
+    }
+}
+
 /// 当前 unix 毫秒时间戳；采集线程与快照共享同一时钟口径。
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()

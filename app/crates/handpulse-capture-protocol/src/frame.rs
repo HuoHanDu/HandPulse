@@ -7,7 +7,8 @@ pub const MAGIC: [u8; 4] = *b"HPCP";
 /// 协议版本；握手时双方还要在 Hello 里再确认一次。
 ///
 /// 0.9.30：新增 `Trace` / `SetTraceEnabled`（鼠标轨迹 POC），升到 3。
-pub const PROTOCOL_VERSION: u16 = 3;
+/// 0.9.33：`LiveFrame` 末尾新增 `trace` 字段（线格式变化），升到 4。
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const HEADER_LEN: usize = 12;
 /// 单帧 payload 上限（4 MB）。
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
@@ -278,6 +279,19 @@ mod tests {
         assert!(matches!(
             Frame::from_wire(&bytes),
             Err(ProtocolError::VersionMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_previous_protocol_version_explicitly() {
+        // 0.9.32 helper（协议 3）必须被明确拒绝，而不是握手通过后在 LiveFrame 解码失败。
+        assert_eq!(PROTOCOL_VERSION, 4);
+        assert!(matches!(
+            check_protocol(3),
+            Err(ProtocolError::VersionMismatch {
+                local: 4,
+                remote: 3
+            })
         ));
     }
 

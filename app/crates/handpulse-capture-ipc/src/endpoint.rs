@@ -6,7 +6,8 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use crate::IpcError;
 
 /// 管道名前缀；协议版本变化时改这里（`-v2-`）即可避免新旧进程误连。
-pub const PIPE_PREFIX: &str = "handpulse-capture-v1";
+/// 协议 v4（0.9.33，LiveFrame 新增 trace 字段）起使用 `-v2-` 前缀。
+pub const PIPE_PREFIX: &str = "handpulse-capture-v2";
 
 /// 当前进程所在 Windows 会话 id（Terminal Services session）。
 pub fn current_session_id() -> Result<u32, IpcError> {
@@ -31,7 +32,7 @@ mod tests {
     #[test]
     fn endpoint_is_session_scoped_and_absolute() {
         let name = endpoint_for_session(7);
-        assert_eq!(name, r"\\.\pipe\handpulse-capture-v1-7");
+        assert_eq!(name, r"\\.\pipe\handpulse-capture-v2-7");
         assert!(name.starts_with(r"\\.\pipe\"));
     }
 

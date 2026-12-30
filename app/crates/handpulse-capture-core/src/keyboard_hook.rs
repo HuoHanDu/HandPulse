@@ -18,15 +18,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::keymap::Keymap;
-use super::{RawEvent, Shared};
+use super::{CapturedEvent, RawEvent, Shared};
 
 const LLKHF_EXTENDED: u32 = 0x01;
 const VK_PAUSE: u32 = 0x13;
 const VK_NUMLOCK: u32 = 0x90;
 const VK_PACKET: u32 = 0xE7;
 
-static HOOK_TX: OnceLock<Sender<RawEvent>> = OnceLock::new();
+static HOOK_TX: OnceLock<Sender<CapturedEvent>> = OnceLock::new();
 static KEYMAP: OnceLock<Arc<Keymap>> = OnceLock::new();
+static HOOK_SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn active() -> bool {
@@ -53,21 +54,28 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             };
             let key_id = KEYMAP.get().and_then(|km| km.id_for(scan, extended));
             if let Some(tx) = HOOK_TX.get() {
-                let _ = tx.try_send(RawEvent::Key {
-                    key_id,
-                    down,
-                    at,
-                    unmapped: key_id.is_none().then_some(scan),
-                });
+                let blocked = HOOK_SHARED
+                    .get()
+                    .is_some_and(|shared| shared.input_blocked());
+                let _ = tx.try_send(CapturedEvent::new(
+                    RawEvent::Key {
+                        key_id,
+                        down,
+                        at,
+                        unmapped: key_id.is_none().then_some(scan),
+                    },
+                    blocked,
+                ));
             }
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-pub fn run(_shared: Arc<Shared>, tx: Sender<RawEvent>, keymap: Arc<Keymap>) {
+pub fn run(shared: Arc<Shared>, tx: Sender<CapturedEvent>, keymap: Arc<Keymap>) {
     let _ = KEYMAP.set(keymap);
     let _ = HOOK_TX.set(tx);
+    let _ = HOOK_SHARED.set(shared);
     let hook = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0) } {
         Ok(hook) => hook,
         Err(err) => {

@@ -22,7 +22,7 @@ use super::snapshot::{
 };
 use super::state::Shared;
 use super::trace::{TRACE_BUFFER_CAP, TRACE_MIN_INTERVAL_MS, TracePoint, trace_dist_ge_min};
-use super::{MouseBtn, RawEvent, now_ms};
+use super::{CapturedEvent, MouseBtn, RawEvent, now_ms};
 use crate::payload::{
     AppUsage, CurrentBucket, Device, KbPayload, MousePayload, PadPayload, PersistBucket, encode,
     px_to_cm,
@@ -34,6 +34,8 @@ pub const GRID_H: usize = 18;
 const FLUSH_MS: u64 = 100;
 /// 有事件或轨迹点积压时 16ms 提前发帧，保证实时鼠标轨迹/输入端到端延迟 < 20ms。
 const ACTIVE_FLUSH_MS: u64 = 16;
+/// 空闲时低频心跳帧间隔：让前端看门狗确认订阅仍活着，同时 liveStore 不会触发重渲染。
+const LIVE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const TRACE_MIN_INTERVAL: Duration = Duration::from_millis(TRACE_MIN_INTERVAL_MS as u64);
 /// `shared.snapshot` 与 `shared.live_bucket` 的常态发布间隔（1 Hz），消除 50 Hz 全量克隆开销。
 const SNAPSHOT_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
@@ -84,11 +86,6 @@ fn foreground_current() -> Option<String> {
 }
 
 #[cfg(windows)]
-fn is_sensitive_foreground() -> bool {
-    foreground::is_sensitive_foreground()
-}
-
-#[cfg(windows)]
 fn foreground_client_grid() -> Option<(u8, u8)> {
     if !foreground::enabled() {
         return None;
@@ -99,11 +96,6 @@ fn foreground_client_grid() -> Option<(u8, u8)> {
 #[cfg(not(windows))]
 fn foreground_current() -> Option<String> {
     None
-}
-
-#[cfg(not(windows))]
-fn is_sensitive_foreground() -> bool {
-    false
 }
 
 #[cfg(not(windows))]
@@ -356,6 +348,10 @@ pub struct Aggregator {
     /// 上次发布 `shared.snapshot` / `shared.live_bucket` 的时间与脏标志。
     last_snapshot_publish: Instant,
     snapshot_dirty: bool,
+    /// 上次发送 LiveFrame（含空闲心跳）的时间。
+    last_live_send: Instant,
+    /// 上次发帧时的前台应用，用于把 `current_app` 变化纳入 delta。
+    last_sent_app: Option<String>,
     speed_window_start: Instant,
     speed_window_px: f64,
     streak_start: Option<Instant>,
@@ -380,12 +376,7 @@ pub fn grid_coords(x: i32, y: i32, width: i32, height: i32) -> (u8, u8) {
 }
 
 /// 无堆分配 Bresenham 直线遍历；`skip_first = true` 时跳过起点 `a`。
-pub fn for_each_grid_line(
-    a: (u8, u8),
-    b: (u8, u8),
-    skip_first: bool,
-    mut f: impl FnMut(u8, u8),
-) {
+pub fn for_each_grid_line(a: (u8, u8), b: (u8, u8), skip_first: bool, mut f: impl FnMut(u8, u8)) {
     let (mut x0, mut y0) = (a.0 as i32, a.1 as i32);
     let (x1, y1) = (b.0 as i32, b.1 as i32);
     let dx = (x1 - x0).abs();
@@ -528,6 +519,8 @@ impl Aggregator {
             last_anchor_refresh: now,
             last_snapshot_publish: now,
             snapshot_dirty: true,
+            last_live_send: now,
+            last_sent_app: None,
             speed_window_start: now,
             speed_window_px: 0.0,
             streak_start: None,
@@ -832,11 +825,19 @@ impl Aggregator {
         self.last_input_at = Some(at);
     }
 
+    /// 直接注入事件（测试/模拟路径）：按当前暂停状态标记后交给 [`Self::handle_captured`]。
     pub fn handle(&mut self, ev: RawEvent) {
-        if self.paused {
-            return;
-        }
-        if is_sensitive_foreground() {
+        self.handle_captured(CapturedEvent::new(ev, self.paused));
+    }
+
+    /// 处理带采集瞬间隐私标记的事件。
+    ///
+    /// 是否属于敏感前台/暂停只能由采集线程在事件到达时判定（随事件传入），
+    /// 这里不能再次查询当前前台：低优线程延迟处理时窗口可能已经切走，
+    /// 事后判定会把敏感窗口期间的事件误算进统计/轨迹。
+    pub fn handle_captured(&mut self, captured: CapturedEvent) {
+        let CapturedEvent { event: ev, blocked } = captured;
+        if blocked {
             if let RawEvent::Key {
                 key_id: Some(id),
                 down: false,
@@ -921,8 +922,8 @@ impl Aggregator {
                     self.record_app_key(id as u16);
                     self.touch_input(at);
                 } else if let Some(start) = self.pressed.remove(&(id as u16)) {
-                    let hold = (at.saturating_duration_since(start).as_millis() as u64)
-                        .min(MAX_HOLD_MS);
+                    let hold =
+                        (at.saturating_duration_since(start).as_millis() as u64).min(MAX_HOLD_MS);
                     self.hold_sum[id] += hold;
                     self.hold_n[id] += 1;
                     if hold > self.hold_max[id] {
@@ -991,9 +992,10 @@ impl Aggregator {
                 // 移动热力采样：50ms 一次，避免高频鼠标事件里频繁 GetCursorPos。
                 // 0.9.30 起相邻采样点之间补线（线段栅格化），快速移动不再断点；
                 // 空闲超过 500ms 重置起点，且跳过已计过的起点格 prev 避免重复计数。
-                if self.last_move_sample.is_none_or(|last| {
-                    at.saturating_duration_since(last) >= MOVE_SAMPLE_INTERVAL
-                }) && let Some((gx, gy)) = cursor_grid()
+                if self
+                    .last_move_sample
+                    .is_none_or(|last| at.saturating_duration_since(last) >= MOVE_SAMPLE_INTERVAL)
+                    && let Some((gx, gy)) = cursor_grid()
                 {
                     if self.last_move_sample.is_some_and(|last| {
                         at.saturating_duration_since(last) > MOVE_LINE_IDLE_RESET
@@ -1028,10 +1030,18 @@ impl Aggregator {
                         let app = foreground_app_name();
                         let same_app = app.is_some() && app == self.last_app_move_app;
                         if let Some(ref app_name) = app {
-                            let bucket_grid =
-                                &mut self.bucket.apps.entry(app_name.clone()).or_default().move_grid;
-                            let frame_grid =
-                                &mut self.frame.apps.entry(app_name.clone()).or_default().move_grid;
+                            let bucket_grid = &mut self
+                                .bucket
+                                .apps
+                                .entry(app_name.clone())
+                                .or_default()
+                                .move_grid;
+                            let frame_grid = &mut self
+                                .frame
+                                .apps
+                                .entry(app_name.clone())
+                                .or_default()
+                                .move_grid;
                             match (same_app, self.last_app_move_cell) {
                                 (true, Some(prev)) if prev != (agx, agy) => {
                                     for_each_grid_line(prev, (agx, agy), true, |cx, cy| {
@@ -1188,6 +1198,14 @@ impl Aggregator {
         let has_live_sink = shared.has_live_sink.load(Ordering::Acquire);
         let trace_flushed = !self.trace_batch.is_empty();
         let live_trace = self.flush_trace_batch(shared, has_live_sink);
+        // 每轮只查一次前台 exe；纯切换前台（无输入）也要作为 delta 发出去，
+        // 否则前端 currentApp 会一直停留在旧应用。
+        let current_app = if has_live_sink {
+            foreground_current()
+        } else {
+            None
+        };
+        let app_changed = has_live_sink && current_app != self.last_sent_app;
 
         let has_delta = !self.frame.keys.is_empty()
             || self.frame.clicks != [0; 5]
@@ -1199,7 +1217,8 @@ impl Aggregator {
             || !self.frame.pairs.is_empty()
             || !self.frame.pair_gap.is_empty()
             || !self.frame.apps.is_empty()
-            || trace_flushed;
+            || trace_flushed
+            || app_changed;
 
         let flush_ts = self.ts_ms_at(now).max(0) as u64;
         if has_delta {
@@ -1241,8 +1260,11 @@ impl Aggregator {
             self.snapshot_dirty = false;
         }
 
-        // 仅在真正有增量时发送 LiveFrame（彻底消除空闲时 10 Hz 空帧与序列化开销）。
-        if has_delta {
+        // 有增量时立即发帧；空闲时每 1s 发一个空心跳帧，让前端看门狗确认订阅仍活着
+        // （liveStore 对无增量心跳不触发任何 React 重渲染）。
+        let heartbeat_due = has_live_sink
+            && now.saturating_duration_since(self.last_live_send) >= LIVE_HEARTBEAT_INTERVAL;
+        if has_delta || heartbeat_due {
             self.seq += 1;
             if has_live_sink {
                 let frame = LiveFrame {
@@ -1286,12 +1308,16 @@ impl Aggregator {
                             )
                         })
                         .collect(),
-                    current_app: foreground_current(),
+                    current_app: current_app.clone(),
                     trace: live_trace,
                 };
                 // 只锁一次并复用 guard；发送失败时在同一 guard 里清空订阅，避免 parking_lot 自锁
                 let mut slot = shared.live.lock();
-                if slot.as_ref().is_some_and(|sink| !sink.send(frame)) {
+                let sent = slot.as_ref().is_none_or(|sink| sink.send(frame));
+                if sent {
+                    self.last_live_send = now;
+                    self.last_sent_app = current_app;
+                } else {
                     *slot = None;
                     shared.has_live_sink.store(false, Ordering::Release);
                 }
@@ -1424,25 +1450,12 @@ impl Aggregator {
     }
 }
 
-#[cfg(windows)]
-fn set_below_normal_priority() {
-    use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-    };
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
-}
-
 pub fn run(
     shared: Arc<Shared>,
     keymap: Arc<Keymap>,
-    rx: Receiver<RawEvent>,
+    rx: Receiver<CapturedEvent>,
     sink: Option<Arc<dyn BucketSink>>,
 ) {
-    #[cfg(windows)]
-    set_below_normal_priority();
-
     let granularity = shared.bucket_seconds.load(Ordering::Relaxed);
     let mut agg = Aggregator::new(keymap, sink, granularity);
     agg.trace_shared = Some(shared.clone());
@@ -1464,6 +1477,18 @@ pub fn run(
                 agg.trace_last_pos = None;
                 agg.trace_batch.clear();
                 shared.trace_buf.lock().clear();
+            }
+        }
+        // 停止屏障：即使上一轮已经看到 disabled，也要确认新的 stop generation
+        // （控制线程可能在我们检查之后再次发出关闭请求）。
+        if !trace_enabled {
+            let stop_gen = shared.trace_stop_gen.load(Ordering::Acquire);
+            if shared.trace_stop_ack.load(Ordering::Acquire) < stop_gen {
+                agg.trace_last_at = None;
+                agg.trace_last_pos = None;
+                agg.trace_batch.clear();
+                shared.trace_buf.lock().clear();
+                shared.trace_stop_ack.fetch_max(stop_gen, Ordering::Release);
             }
         }
         if shared.reset_request.swap(false, Ordering::Relaxed) {
@@ -1490,9 +1515,9 @@ pub fn run(
         let wait = Duration::from_millis(target) - elapsed;
         match rx.recv_timeout(wait) {
             Ok(ev) => {
-                agg.handle(ev);
+                agg.handle_captured(ev);
                 while let Ok(ev) = rx.try_recv() {
-                    agg.handle(ev);
+                    agg.handle_captured(ev);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -2119,7 +2144,11 @@ mod tests {
             at: t0 + Duration::from_millis(12),
             cursor: Some((135, 130)),
         });
-        assert_eq!(agg.trace_batch.len(), 2, "满 8ms 的预采点应保留，8ms 内节流");
+        assert_eq!(
+            agg.trace_batch.len(),
+            2,
+            "满 8ms 的预采点应保留，8ms 内节流"
+        );
         assert_eq!((agg.trace_batch[0].x, agg.trace_batch[0].y), (100, 100));
         assert_eq!((agg.trace_batch[1].x, agg.trace_batch[1].y), (135, 130));
         assert!(agg.trace_batch[1].ts >= agg.trace_batch[0].ts);
@@ -2155,5 +2184,87 @@ mod tests {
         agg.flush(&shared);
         assert!(agg.trace_batch.is_empty());
         assert!(shared.trace_buf.lock().is_empty());
+    }
+
+    #[test]
+    fn idle_heartbeat_sent_at_low_frequency_without_stats_churn() {
+        let (mut agg, _km) = new_agg();
+        let shared = Shared::new(60);
+        let live_sink = Arc::new(CollectLiveSink::default());
+        shared.set_live_sink(Some(live_sink.clone()));
+
+        agg.flush(&shared);
+        assert!(live_sink.0.lock().is_empty());
+        std::thread::sleep(Duration::from_millis(1050));
+        agg.flush(&shared);
+        let frames = live_sink.0.lock();
+        assert_eq!(frames.len(), 1, "空闲满 1s 应发一个心跳帧");
+        assert!(frames[0].keys.is_empty());
+        assert!(frames[0].clicks == [0; 5]);
+        drop(frames);
+        agg.flush(&shared);
+        assert_eq!(live_sink.0.lock().len(), 1, "心跳间隔内不重复发帧");
+    }
+
+    #[test]
+    fn clock_anchor_maps_monotonic_instants_and_keeps_continuity_on_refresh() {
+        let (mut agg, _km) = new_agg();
+        let base = agg.mono_anchor;
+        agg.epoch_anchor_ms = 1_000_000;
+        assert_eq!(agg.ts_ms_at(base + Duration::from_millis(123)), 1_000_123);
+        assert_eq!(agg.ts_ms_at(base - Duration::from_millis(50)), 999_950);
+        // 刷新锚点后，同一单调时刻映射到的 epoch 毫秒保持连续。
+        agg.mono_anchor = base + Duration::from_millis(500);
+        agg.epoch_anchor_ms = 1_000_500;
+        assert_eq!(agg.ts_ms_at(base + Duration::from_millis(550)), 1_000_550);
+        assert_eq!(agg.ts_ms_at(base + Duration::from_millis(123)), 1_000_123);
+    }
+
+    /// 采集瞬间标记为 blocked（暂停/敏感前台）的事件必须直接丢弃；聚合器不再事后查前台。
+    #[test]
+    fn blocked_capture_events_are_dropped_authoritatively() {
+        let shared = Shared::new(60);
+        let (mut agg, km) = new_agg();
+        agg.trace_shared = Some(shared.clone());
+        agg.trace_enabled = true;
+        let id = key_id(&km, 0x11, false);
+        let t0 = Instant::now();
+        agg.handle_captured(CapturedEvent::new(
+            RawEvent::Key {
+                key_id: Some(id),
+                down: true,
+                at: t0,
+                unmapped: None,
+            },
+            true,
+        ));
+        agg.handle_captured(CapturedEvent::new(
+            RawEvent::Move {
+                dx: 100,
+                dy: 100,
+                at: t0,
+                cursor: Some((500, 400)),
+            },
+            true,
+        ));
+        assert_eq!(agg.events, 0);
+        assert_eq!(agg.key_events, 0);
+        assert!(agg.pressed.is_empty());
+        assert!(agg.trace_batch.is_empty(), "敏感/暂停期间不能采轨迹点");
+        assert!(shared.trace_buf.lock().is_empty());
+
+        // 采集瞬间未屏蔽的事件，即使稍后处理也必须按原标记计入（不事后改判）。
+        agg.handle_captured(CapturedEvent::new(
+            RawEvent::Move {
+                dx: 10,
+                dy: 5,
+                at: t0 + Duration::from_millis(10),
+                cursor: Some((510, 405)),
+            },
+            false,
+        ));
+        assert_eq!(agg.events, 1);
+        assert_eq!(agg.trace_batch.len(), 1);
+        assert_eq!(agg.move_px, (10.0f64).hypot(5.0));
     }
 }

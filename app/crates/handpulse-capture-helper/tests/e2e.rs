@@ -382,6 +382,33 @@ fn trace_enable_acks_and_streams_points() {
         "开启轨迹后 simulate 的移动事件应当产生 Trace 帧"
     );
 
+    // 关闭屏障：Ack 后不应再有 Trace 帧（Ack 之前到达的帧允许，读循环里丢弃）。
+    client.send(ClientMessage::SetTraceEnabled(SetTraceEnabled {
+        request_id: 79,
+        enabled: false,
+    }));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut stop_acked = false;
+    while Instant::now() < deadline && !stop_acked {
+        match client.read(Duration::from_millis(500)) {
+            Ok(HelperMessage::Ack(ack)) if ack.request_id == 79 => {
+                assert!(ack.ok, "停止轨迹采集应在屏障确认后成功");
+                stop_acked = true;
+            }
+            Ok(_) | Err(IpcError::ReadTimeout) => {}
+            Err(err) => panic!("读取失败：{err}"),
+        }
+    }
+    assert!(stop_acked, "SetTraceEnabled(false) 应当 Ack");
+    let quiet_until = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < quiet_until {
+        match client.read(Duration::from_millis(100)) {
+            Ok(HelperMessage::Trace(_)) => panic!("停采 Ack 之后不应再出现 Trace 帧"),
+            Ok(_) | Err(IpcError::ReadTimeout) => {}
+            Err(_) => break,
+        }
+    }
+
     // 收尾：请求关闭，避免 helper 等心跳超时。
     client.send(ClientMessage::Shutdown(Shutdown { request_id: 78 }));
     let deadline = Instant::now() + Duration::from_secs(2);

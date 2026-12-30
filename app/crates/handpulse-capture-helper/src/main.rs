@@ -196,11 +196,7 @@ fn run() -> Result<ExitCode, String> {
 }
 
 fn exit_code_for(err: &HelperError) -> u8 {
-    if err.is_expected_end() {
-        0
-    } else {
-        1
-    }
+    if err.is_expected_end() { 0 } else { 1 }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,7 +292,7 @@ fn print_help() {
            --register-capture-task  注册 HandPulse-Capture 按需任务（无登录触发，一次 UAC）\n\
            --configure-autostart    注册 HandPulse-Capture 登录任务（登录后静默启动，一次 UAC）\n\
            --remove-autostart       删除计划任务（一次 UAC）\n\
-           --pipe            覆盖管道名（默认 handpulse-capture-v1-<会话 id>）",
+           --pipe            覆盖管道名（默认 handpulse-capture-v2-<会话 id>）",
         env!("CARGO_PKG_VERSION")
     );
 }

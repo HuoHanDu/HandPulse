@@ -89,10 +89,11 @@ cargo tree -p handpulse-capture-helper | Select-String "reqwest|tokio|hyper|rusq
 - **数据内容**：`(ts, x, y)`（时间 + 虚拟桌面光标坐标），属新的敏感数据类别；
   不记录窗口标题、输入内容、按键序列；
 - **helper 仍不写文件/数据库**：轨迹块通过既有命名管道（`Trace` 消息）交给主程序，
-  由主程序写入本地 SQLite（`trace_chunk` 表，zstd+postcard）；
+  由主程序写入本地 SQLite（`trace_chunk` 表，zstd + delta-varint v2；历史 postcard 仍可读）；
 - **本地与生命周期**：不联网、不进入分享卡/导出；随 `retentionDays` 清理；
   「清空全部数据」一并删除；log 不记录坐标；
-- **协议**：0.9.30 升 `PROTOCOL_VERSION=3`（新增 `Trace` / `SetTraceEnabled`），
+- **协议**：0.9.30 升 `PROTOCOL_VERSION=3`（新增 `Trace` / `SetTraceEnabled`）；
+  0.9.33 因 `LiveFrame` 追加 `trace` 字段升到 `4` 并改管道前缀为 `handpulse-capture-v2-`，
   主程序与 helper 必须同版本；
 - **限制**：全屏独占游戏锁光标时只能记录相对设备轨迹（POC 不落盘）；多显示器/DPI
   变化后回放按当前布局绘制，历史轨迹可能偏移。

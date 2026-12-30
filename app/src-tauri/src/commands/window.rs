@@ -73,8 +73,8 @@ fn validate_import_db(path: &std::path::Path) -> Result<(), String> {
         return Err("选择的文件不是 SQLite 数据库".into());
     }
 
-    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = rusqlite::Connection::open_with_flags(path, flags)
         .map_err(|e| format!("无法以只读方式打开数据库：{e}"))?;
 
@@ -106,6 +106,59 @@ fn validate_import_db(path: &std::path::Path) -> Result<(), String> {
         ));
     }
 
+    validate_import_traces(&conn)?;
+
+    Ok(())
+}
+
+/// 导入校验：若存在 `trace_chunk` 表，检查列结构并逐块确认载荷可解码。
+///
+/// 错误信息只包含时间戳/错误原因，绝不输出坐标。
+fn validate_import_traces(conn: &rusqlite::Connection) -> Result<(), String> {
+    let has_trace: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='trace_chunk'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("校验轨迹表失败：{e}"))?;
+    if has_trace == 0 {
+        return Ok(());
+    }
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(trace_chunk)")
+        .map_err(|e| format!("读取轨迹表结构失败：{e}"))?;
+    let columns: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| format!("读取轨迹表结构失败：{e}"))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("读取轨迹表结构失败：{e}"))?;
+    for required in ["start_ts", "end_ts", "points"] {
+        if !columns.iter().any(|c| c == required) {
+            return Err(format!("轨迹表缺少 {required} 列，无法导入"));
+        }
+    }
+    let mut decoder = crate::storage::trace::TraceDecoder::new()
+        .map_err(|e| format!("初始化轨迹解码器失败：{e}"))?;
+    let mut stmt = conn
+        .prepare("SELECT start_ts, end_ts, points FROM trace_chunk")
+        .map_err(|e| format!("读取轨迹数据失败：{e}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("读取轨迹数据失败：{e}"))?;
+    while let Some(row) = rows.next().map_err(|e| format!("读取轨迹数据失败：{e}"))? {
+        let start_ts: i64 = row.get(0).map_err(|e| format!("读取轨迹时间戳失败：{e}"))?;
+        let end_ts: i64 = row.get(1).map_err(|e| format!("读取轨迹时间戳失败：{e}"))?;
+        let blob: Vec<u8> = row.get(2).map_err(|e| format!("读取轨迹载荷失败：{e}"))?;
+        if start_ts > end_ts {
+            return Err(format!(
+                "轨迹块时间范围无效（start_ts={start_ts} > end_ts={end_ts}）"
+            ));
+        }
+        decoder
+            .validate(&blob)
+            .map_err(|e| format!("轨迹块无法解码（start_ts={start_ts}）：{e}"))?;
+    }
     Ok(())
 }
 
@@ -125,8 +178,7 @@ pub async fn pick_and_stage_database_import(app: tauri::AppHandle) -> Result<boo
         let Some(src) = picked else {
             return Ok(false);
         };
-        let meta =
-            std::fs::metadata(&src).map_err(|e| format!("无法读取所选文件信息：{e}"))?;
+        let meta = std::fs::metadata(&src).map_err(|e| format!("无法读取所选文件信息：{e}"))?;
         if !meta.is_file() {
             return Err("选择的路径不是普通文件".into());
         }

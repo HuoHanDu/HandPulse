@@ -89,7 +89,7 @@ pub struct CaptureHandle {
     pub db: Option<Arc<Db>>,
     pub init_error: Option<String>,
     /// 与 `hp-writer` 共享的未落盘轨迹点缓冲；`get_trajectory` 实时合并，避免 5 秒批处理延迟。
-    pub pending_trace: Arc<Mutex<Vec<handpulse_capture_core::TracePoint>>>,
+    pub pending_trace: Arc<Mutex<crate::storage::PendingTrace>>,
     writer_tx: Mutex<Option<Sender<WriteMsg>>>,
     writer_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// helper 模式下的客户端；初始化失败时为 None。
@@ -128,7 +128,7 @@ impl CaptureHandle {
             shared: Shared::new(bucket_seconds),
             db,
             init_error,
-            pending_trace: Arc::new(Mutex::new(Vec::new())),
+            pending_trace: Arc::new(Mutex::new(crate::storage::PendingTrace::new())),
             writer_tx: Mutex::new(None),
             writer_handle: Mutex::new(None),
             client: Mutex::new(None),

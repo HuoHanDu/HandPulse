@@ -26,8 +26,12 @@ pub const DEFAULT_MAX_POINTS: u32 = 200_000;
 /// meta 里表示开关的键。
 pub const TRACE_ENABLED_KEY: &str = "trace_enabled";
 
-/// v2 delta-varint 载荷魔数（`"TR\x02"`）。
-const V2_MAGIC: [u8; 3] = [0x54, 0x52, 0x02];
+/// v2 delta-varint 载荷魔数（8 字节，避免与旧 postcard 首字节碰撞）。
+const V2_MAGIC: [u8; 8] = *b"HPTPv2\0\0";
+/// 0.9.33 候选期写出的旧 3 字节魔数（`"TR\x02"`）；只读兼容，不再写出。
+const V2_MAGIC_LEGACY: [u8; 3] = [0x54, 0x52, 0x02];
+/// 单块 v2 点数独立上限（约 16 MiB 解压上限 / 16B 每点）；防止畸形 count 触发内存放大。
+const MAX_V2_POINTS: usize = 1_000_000;
 
 /// zstd level 1：在 delta-varint 坐标流上压缩率与 level 3 几乎相同，速度快 3–4×。
 const ZSTD_LEVEL: i32 = 1;
@@ -130,26 +134,43 @@ fn encode_v2_points(points: &[TracePoint]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// 解码 v2 delta-varint 字节流（已确认以 `V2_MAGIC` 开头）。
-fn decode_v2_points(raw: &[u8]) -> Result<Vec<TracePoint>> {
-    let mut pos = V2_MAGIC.len();
+/// 识别 v2 魔数并返回其长度（兼容旧 3 字节魔数）。
+fn v2_magic_len(raw: &[u8]) -> Option<usize> {
+    if raw.starts_with(&V2_MAGIC) {
+        Some(V2_MAGIC.len())
+    } else if raw.starts_with(&V2_MAGIC_LEGACY) {
+        Some(V2_MAGIC_LEGACY.len())
+    } else {
+        None
+    }
+}
+
+/// 流式解码 v2 delta-varint 字节流，逐点回调，避免一次性分配整块 Vec。
+fn decode_v2_points_into(
+    raw: &[u8],
+    magic_len: usize,
+    mut f: impl FnMut(TracePoint),
+) -> Result<()> {
+    let mut pos = magic_len;
     let count = read_varint_u32(raw, &mut pos)? as usize;
     if count == 0 {
         if pos != raw.len() {
             anyhow::bail!("轨迹 v2 空块存在多余尾部字节");
         }
-        return Ok(Vec::new());
+        return Ok(());
+    }
+    if count > MAX_V2_POINTS {
+        anyhow::bail!("轨迹 v2 点数 {count} 超过单块上限 {MAX_V2_POINTS}");
     }
     // 每个点至少占 3 字节（dt/dx/dy 各至少 1 字节 varint），先校验防止畸形 count 触发 OOM。
     let remaining = raw.len().saturating_sub(pos);
     if count > remaining / 3 {
         anyhow::bail!("轨迹 v2 点数与载荷长度不匹配");
     }
-    let mut points = Vec::with_capacity(count);
     let mut ts = zigzag_decode_i64(read_varint_u64(raw, &mut pos)?);
     let mut x = zigzag_decode_i32(read_varint_u32(raw, &mut pos)?);
     let mut y = zigzag_decode_i32(read_varint_u32(raw, &mut pos)?);
-    points.push(TracePoint { ts, x, y });
+    f(TracePoint { ts, x, y });
     for _ in 1..count {
         let dt = zigzag_decode_i64(read_varint_u64(raw, &mut pos)?);
         let dx = zigzag_decode_i32(read_varint_u32(raw, &mut pos)?);
@@ -157,21 +178,56 @@ fn decode_v2_points(raw: &[u8]) -> Result<Vec<TracePoint>> {
         ts = ts.wrapping_add(dt);
         x = x.wrapping_add(dx);
         y = y.wrapping_add(dy);
-        points.push(TracePoint { ts, x, y });
+        f(TracePoint { ts, x, y });
     }
     if pos != raw.len() {
         anyhow::bail!("轨迹 v2 存在未消费尾部字节");
     }
+    Ok(())
+}
+
+/// 解码 v2 delta-varint 字节流（已确认以 v2 魔数开头）。
+#[cfg_attr(not(test), allow(dead_code))]
+fn decode_v2_points(raw: &[u8]) -> Result<Vec<TracePoint>> {
+    let magic_len = v2_magic_len(raw).ok_or_else(|| anyhow::anyhow!("轨迹 v2 魔数缺失"))?;
+    let mut points = Vec::new();
+    decode_v2_points_into(raw, magic_len, |p| points.push(p))?;
     Ok(points)
 }
 
 /// 解码已解压载荷：识别 v2 魔数走 delta-varint，其余透明回退历史 postcard 格式。
-fn decode_raw_points(raw: &[u8]) -> Result<Vec<TracePoint>> {
-    if raw.starts_with(&V2_MAGIC) {
-        decode_v2_points(raw)
-    } else {
-        postcard::from_bytes(raw).context("轨迹 postcard 反序列化失败")
+///
+/// 若载荷以 v2 魔数开头但 v2 解码失败，再尝试 postcard：消除旧 postcard
+/// 首字节恰好与魔数相同的极小概率碰撞（旧块仍可读）。
+fn decode_raw_points_into(raw: &[u8], mut f: impl FnMut(TracePoint)) -> Result<()> {
+    if let Some(magic_len) = v2_magic_len(raw) {
+        match decode_v2_points_into(raw, magic_len, &mut f) {
+            Ok(()) => return Ok(()),
+            Err(v2_err) => {
+                return match postcard::from_bytes::<Vec<TracePoint>>(raw) {
+                    Ok(points) => {
+                        for p in points {
+                            f(p);
+                        }
+                        Ok(())
+                    }
+                    Err(_) => Err(v2_err),
+                };
+            }
+        }
     }
+    let points: Vec<TracePoint> =
+        postcard::from_bytes(raw).context("轨迹 postcard 反序列化失败")?;
+    for p in points {
+        f(p);
+    }
+    Ok(())
+}
+
+fn decode_raw_points(raw: &[u8]) -> Result<Vec<TracePoint>> {
+    let mut points = Vec::new();
+    decode_raw_points_into(raw, |p| points.push(p))?;
+    Ok(points)
 }
 
 /// 创建供写线程长期复用的 zstd level-1 压缩器（避免每次落盘分配 ~1 MiB `ZSTD_CCtx`）。
@@ -213,8 +269,7 @@ pub struct TraceDecoder {
 
 impl TraceDecoder {
     pub fn new() -> Result<Self> {
-        let decompressor =
-            zstd::bulk::Decompressor::new().context("轨迹 zstd 解压器初始化失败")?;
+        let decompressor = zstd::bulk::Decompressor::new().context("轨迹 zstd 解压器初始化失败")?;
         Ok(Self {
             decompressor,
             scratch: vec![0u8; INITIAL_DECODE_SCRATCH],
@@ -249,11 +304,31 @@ impl TraceDecoder {
         let raw_len = self.decompress_bounded(bytes)?;
         decode_raw_points(&self.scratch[..raw_len])
     }
+
+    /// 流式解码：逐点回调，不分配整块点 Vec（查询直接喂给 Downsampler）。
+    pub fn decode_into(&mut self, bytes: &[u8], f: impl FnMut(TracePoint)) -> Result<()> {
+        let raw_len = self.decompress_bounded(bytes)?;
+        decode_raw_points_into(&self.scratch[..raw_len], f)
+    }
+
+    /// 只校验载荷可解码（导入校验用），不保留点。
+    pub fn validate(&mut self, bytes: &[u8]) -> Result<()> {
+        self.decode_into(bytes, |_| {})
+    }
 }
 
 /// 使用复用的 [`TraceDecoder`] 解码单块轨迹 BLOB。
 pub fn decode_chunk_with(decoder: &mut TraceDecoder, bytes: &[u8]) -> Result<Vec<TracePoint>> {
     decoder.decode(bytes)
+}
+
+/// 流式解码单块轨迹 BLOB，逐点交给回调。
+pub fn decode_chunk_into(
+    decoder: &mut TraceDecoder,
+    bytes: &[u8],
+    f: impl FnMut(TracePoint),
+) -> Result<()> {
+    decoder.decode_into(bytes, f)
 }
 
 /// BLOB → 点列表（兼容 v2 delta-varint 与历史 postcard）。
@@ -285,6 +360,63 @@ pub fn insert_chunk(conn: &Connection, chunk: &TraceChunk) -> Result<()> {
     )?;
     stmt.execute(rusqlite::params![chunk.start_ts, chunk.end_ts(), points])?;
     Ok(())
+}
+
+/// 落一个 chunk；若同一 `start_ts` 已有行（相邻批次首点落在同一毫秒），
+/// 合并两点集合并去重，而不是用 REPLACE 覆盖旧批次。
+pub fn insert_chunk_merge_with(
+    conn: &Connection,
+    compressor: &mut zstd::bulk::Compressor<'_>,
+    chunk: &TraceChunk,
+) -> Result<()> {
+    let existing: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT points FROM trace_chunk WHERE start_ts=?1",
+            [chunk.start_ts],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match existing {
+        Some(blob) => {
+            let mut decoder = TraceDecoder::new()?;
+            let mut points = decoder.decode(&blob)?;
+            points.extend_from_slice(&chunk.points);
+            points.sort_by_key(|p| p.ts);
+            points.dedup();
+            let merged = TraceChunk {
+                start_ts: chunk.start_ts,
+                points,
+            };
+            insert_chunk_with(conn, compressor, &merged)
+        }
+        None => insert_chunk_with(conn, compressor, chunk),
+    }
+}
+
+/// 同 [`insert_chunk_merge_with`]，使用线程局部压缩器。
+pub fn insert_chunk_merge(conn: &Connection, chunk: &TraceChunk) -> Result<()> {
+    let existing: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT points FROM trace_chunk WHERE start_ts=?1",
+            [chunk.start_ts],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match existing {
+        Some(blob) => {
+            let mut decoder = TraceDecoder::new()?;
+            let mut points = decoder.decode(&blob)?;
+            points.extend_from_slice(&chunk.points);
+            points.sort_by_key(|p| p.ts);
+            points.dedup();
+            let merged = TraceChunk {
+                start_ts: chunk.start_ts,
+                points,
+            };
+            insert_chunk(conn, &merged)
+        }
+        None => insert_chunk(conn, chunk),
+    }
 }
 
 /// 返回给前端的轨迹视图（camelCase：`startTs` / `endTs`）。
@@ -410,8 +542,9 @@ fn drain_rows(
             Some(d) => d,
             None => decoder.insert(TraceDecoder::new()?),
         };
-        for p in decode_chunk_with(dec, blob)? {
-            sampler.push(p);
+        // 坏块跳过而不是让整次查询失败；流式解码直接喂给 Downsampler。
+        if let Err(err) = decode_chunk_into(dec, blob, |p| sampler.push(p)) {
+            eprintln!("[handpulse] 跳过损坏的轨迹块：{err}");
         }
     }
     Ok(())
@@ -435,7 +568,9 @@ pub fn query_range_with_pending(
     if end_ts < start_ts {
         return Ok(TrajectoryView::default());
     }
-    let max_points = max_points.unwrap_or(DEFAULT_MAX_POINTS).max(1) as usize;
+    let max_points = max_points
+        .unwrap_or(DEFAULT_MAX_POINTS)
+        .clamp(1, DEFAULT_MAX_POINTS) as usize;
     let mut decoder: Option<TraceDecoder> = None;
     let mut sampler = Downsampler::new(start_ts, end_ts, since_ts, max_points);
 
@@ -928,5 +1063,69 @@ mod tests {
             err.contains("16 MiB"),
             "超过 16 MiB 必须被明确拒绝，实际错误：{err}"
         );
+    }
+
+    #[test]
+    fn v2_rejects_count_over_independent_limit() {
+        let mut raw = Vec::from(V2_MAGIC);
+        write_varint_u32(&mut raw, MAX_V2_POINTS as u32 + 1);
+        let err = decode_v2_points(&raw).unwrap_err().to_string();
+        assert!(err.contains("超过单块上限"), "实际错误：{err}");
+        let err = decode_v2_points(&[0x00, 0x01]).unwrap_err().to_string();
+        assert!(err.contains("魔数"), "实际错误：{err}");
+    }
+
+    #[test]
+    fn legacy_three_byte_magic_still_decodes_and_streams() {
+        let pts = vec![p(1_700_000_000_000, 10, 20), p(1_700_000_000_016, 30, 40)];
+        let encoded = encode_v2_points(&pts).unwrap();
+        assert!(encoded.starts_with(&V2_MAGIC));
+        let mut legacy_raw = Vec::from(V2_MAGIC_LEGACY);
+        legacy_raw.extend_from_slice(&encoded[V2_MAGIC.len()..]);
+        let legacy_blob = zstd::stream::encode_all(&legacy_raw[..], 1).unwrap();
+        let mut dec = TraceDecoder::new().unwrap();
+        let mut streamed = Vec::new();
+        dec.decode_into(&legacy_blob, |pt| streamed.push(pt))
+            .unwrap();
+        assert_eq!(streamed, pts);
+        dec.validate(&legacy_blob).unwrap();
+    }
+
+    #[test]
+    fn postcard_payload_with_v2_legacy_magic_prefix_falls_back() {
+        // 84 点旧 postcard 首字节 0x54（count varint），再让首点 ts=41 (zigzag 0x52)、
+        // x=1 (zigzag 0x02)，恰好凑出旧魔数 "TR\x02"；必须回退 postcard 而不是误判失败。
+        let mut pts = vec![p(41, 1, 0)];
+        for i in 1..84 {
+            pts.push(p(100 + i64::from(i), i, -i));
+        }
+        let raw = postcard::to_stdvec(&pts).unwrap();
+        assert!(raw.starts_with(&V2_MAGIC_LEGACY), "构造的碰撞前缀不匹配");
+        let decoded = decode_raw_points(&raw).unwrap();
+        assert_eq!(decoded, pts);
+    }
+
+    #[test]
+    fn query_skips_corrupt_chunk_and_still_returns_good_points() {
+        let c = mem();
+        insert_chunk(&c, &chunk(1000, &[1000, 1010])).unwrap();
+        c.execute(
+            "INSERT INTO trace_chunk(start_ts,end_ts,points) VALUES(500,2000,?1)",
+            rusqlite::params![vec![0xffu8, 0x00, 0x01, 0x02]],
+        )
+        .unwrap();
+        let view = query_range(&c, 0, 3000, None, None).unwrap();
+        let ts: Vec<i64> = view.points.iter().map(|p| p.ts).collect();
+        assert_eq!(ts, vec![1000, 1010], "坏块应跳过而不是让整次查询失败");
+    }
+
+    #[test]
+    fn query_clamps_max_points_to_default() {
+        let c = mem();
+        let ts: Vec<i64> = (1..=100).collect();
+        insert_chunk(&c, &chunk(1, &ts)).unwrap();
+        let view = query_range(&c, 1, 100, Some(u32::MAX), None).unwrap();
+        assert_eq!(view.points.len(), 100);
+        assert!(!view.truncated);
     }
 }

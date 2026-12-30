@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::{Local, TimeZone, Timelike};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use handpulse_capture_core::{TraceChunk, TracePoint};
+use handpulse_capture_core::TraceChunk;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use super::payload::{Device, KbPayload, MousePayload, PadPayload, PersistBucket, decode, encode};
 use super::trace;
-use super::{bump_data_version, purge_tx, read_meta_u64, retention_cutoff_ts};
+use super::{PendingTrace, bump_data_version, purge_tx, read_meta_u64, retention_cutoff_ts};
 
 /// 轨迹内存批处理上限：累计达到该点数立刻合块落库。
 const TRACE_BATCH_MAX_POINTS: usize = 1024;
@@ -21,6 +21,68 @@ const TRACE_BATCH_MAX_POINTS: usize = 1024;
 const TRACE_BATCH_MAX_DELAY: Duration = Duration::from_secs(5);
 /// 无未落盘轨迹点时的通道休眠超时（兼顾每小时保留期清理检查）。
 const IDLE_RECV_TIMEOUT: Duration = Duration::from_secs(30);
+/// 轨迹落盘失败后的首次重试退避；连续失败按 2× 增长，封顶 30s，避免磁盘满/只读时忙等。
+const TRACE_RETRY_MIN: Duration = Duration::from_secs(1);
+const TRACE_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// 轨迹批处理的调度状态：正常攒批 5s / 1024 点，失败后指数退避。
+struct TraceFlushState {
+    /// 下一次允许落盘的时间；None 表示当前没有待落盘点。
+    due: Option<Instant>,
+    /// 失败退避时长（成功后重置为 [`TRACE_RETRY_MIN`]）。
+    retry_delay: Duration,
+    /// 是否处于失败退避中（退避期间不因点数达到批量上限而立即重试）。
+    in_backoff: bool,
+}
+
+impl TraceFlushState {
+    fn new() -> Self {
+        Self {
+            due: None,
+            retry_delay: TRACE_RETRY_MIN,
+            in_backoff: false,
+        }
+    }
+
+    fn note_points(&mut self, now: Instant, total_len: usize) {
+        if self.due.is_none() {
+            self.due = Some(now + TRACE_BATCH_MAX_DELAY);
+        }
+        if !self.in_backoff && total_len >= TRACE_BATCH_MAX_POINTS {
+            self.due = Some(now);
+        }
+    }
+
+    fn due_now(&self, now: Instant) -> bool {
+        self.due.is_some_and(|due| now >= due)
+    }
+
+    fn timeout(&self, now: Instant) -> Duration {
+        match self.due {
+            Some(due) => due.saturating_duration_since(now).min(IDLE_RECV_TIMEOUT),
+            None => IDLE_RECV_TIMEOUT,
+        }
+    }
+
+    fn on_success(&mut self, now: Instant, remaining: usize) {
+        self.in_backoff = false;
+        self.retry_delay = TRACE_RETRY_MIN;
+        self.due = (remaining > 0).then(|| now + TRACE_BATCH_MAX_DELAY);
+    }
+
+    fn on_failure(&mut self, now: Instant) {
+        let delay = self.retry_delay;
+        self.retry_delay = (self.retry_delay * 2).min(TRACE_RETRY_MAX);
+        self.in_backoff = true;
+        self.due = Some(now + delay);
+    }
+
+    fn clear(&mut self) {
+        self.due = None;
+        self.in_backoff = false;
+        self.retry_delay = TRACE_RETRY_MIN;
+    }
+}
 
 pub enum WriteMsg {
     Bucket(Box<PersistBucket>),
@@ -51,7 +113,7 @@ pub fn spawn(
     path: std::path::PathBuf,
     storage_error: Arc<Mutex<Option<String>>>,
     data_version: Arc<AtomicU64>,
-    pending_trace: Arc<Mutex<Vec<TracePoint>>>,
+    pending_trace: Arc<Mutex<PendingTrace>>,
 ) -> (Sender<WriteMsg>, std::thread::JoinHandle<()>) {
     let (tx, rx) = crossbeam_channel::bounded(1024);
     let handle = std::thread::Builder::new()
@@ -93,49 +155,55 @@ fn purge_all(conn: &Connection, retention_days: u32) -> Result<()> {
 fn flush_pending_trace(
     conn: &Connection,
     compressor: &mut Option<zstd::bulk::Compressor<'static>>,
-    pending_trace: &Arc<Mutex<Vec<TracePoint>>>,
-    pending_since: &mut Option<Instant>,
+    pending_trace: &Arc<Mutex<PendingTrace>>,
+    state: &mut TraceFlushState,
     storage_error: &Arc<Mutex<Option<String>>>,
 ) {
-    let mut snapshot = {
+    let now = Instant::now();
+    let snapshot = {
         let buf = pending_trace.lock();
         if buf.is_empty() {
-            *pending_since = None;
+            state.clear();
             return;
         }
-        buf.clone()
+        buf.snapshot()
     };
-    let count = snapshot.len();
-    snapshot.sort_by_key(|p| p.ts);
-    let Some(chunk) = TraceChunk::from_points(snapshot) else {
-        *pending_since = None;
+    let count = snapshot.points.len();
+    let mut points = snapshot.points;
+    points.sort_by_key(|p| p.ts);
+    let Some(chunk) = TraceChunk::from_points(points) else {
+        state.clear();
         return;
     };
     let res = match compressor.as_mut() {
-        Some(comp) => trace::insert_chunk_with(conn, comp, &chunk),
-        None => trace::insert_chunk(conn, &chunk),
+        Some(comp) => trace::insert_chunk_merge_with(conn, comp, &chunk),
+        None => trace::insert_chunk_merge(conn, &chunk),
     };
     match res {
         Ok(()) => {
             *storage_error.lock() = None;
             let mut buf = pending_trace.lock();
-            let drain_len = count.min(buf.len());
-            buf.drain(..drain_len);
-            *pending_since = if buf.is_empty() {
-                None
-            } else {
-                Some(Instant::now())
-            };
+            // 只删除快照对应的前缀；若期间发生过 clear（generation 变化）则不动新点。
+            buf.drain_snapshot_prefix(snapshot.generation, count);
+            let remaining = buf.len();
+            drop(buf);
+            state.on_success(now, remaining);
         }
         Err(err) => {
             *storage_error.lock() = Some(format!("写入轨迹失败：{err}"));
             let mut buf = pending_trace.lock();
             if buf.len() >= TRACE_BATCH_MAX_POINTS * 4 {
-                let drain_len = count.min(buf.len());
-                buf.drain(..drain_len);
-                if buf.is_empty() {
-                    *pending_since = None;
+                // 快照前缀删除失败（期间被清空过）时仍要压回内存上限，只丢最旧的点。
+                if !buf.drain_snapshot_prefix(snapshot.generation, count) {
+                    buf.trim_to(TRACE_BATCH_MAX_POINTS * 2);
                 }
+            }
+            let remaining = buf.len();
+            drop(buf);
+            if remaining == 0 {
+                state.clear();
+            } else {
+                state.on_failure(now);
             }
         }
     }
@@ -146,18 +214,15 @@ fn run(
     rx: Receiver<WriteMsg>,
     storage_error: Arc<Mutex<Option<String>>>,
     data_version: Arc<AtomicU64>,
-    pending_trace: Arc<Mutex<Vec<TracePoint>>>,
+    pending_trace: Arc<Mutex<PendingTrace>>,
 ) {
     let mut last_purge = Instant::now();
     // 整个 writer 线程生命周期复用同一个 zstd level-1 Compressor，避免每次落盘分配 ~1 MiB CCtx。
     let mut trace_compressor = trace::new_compressor().ok();
-    let mut pending_since: Option<Instant> = None;
+    let mut trace_state = TraceFlushState::new();
 
     loop {
-        let timeout = match pending_since {
-            Some(since) => TRACE_BATCH_MAX_DELAY.saturating_sub(since.elapsed()),
-            None => IDLE_RECV_TIMEOUT,
-        };
+        let timeout = trace_state.timeout(Instant::now());
         match rx.recv_timeout(timeout) {
             Ok(WriteMsg::Bucket(bucket)) => match apply_bucket_versioned(&mut conn, &bucket) {
                 Ok(Some(version)) => {
@@ -169,21 +234,18 @@ fn run(
             },
             Ok(WriteMsg::Trace(chunk)) => {
                 if !chunk.points.is_empty() {
-                    let should_flush = {
+                    let total = {
                         let mut buf = pending_trace.lock();
-                        if buf.is_empty() {
-                            pending_since = Some(Instant::now());
-                        }
-                        buf.extend_from_slice(&chunk.points);
-                        buf.len() >= TRACE_BATCH_MAX_POINTS
-                            || pending_since.is_some_and(|s| s.elapsed() >= TRACE_BATCH_MAX_DELAY)
+                        buf.extend_from_slice(&chunk.points)
                     };
-                    if should_flush {
+                    let now = Instant::now();
+                    trace_state.note_points(now, total);
+                    if trace_state.due_now(now) {
                         flush_pending_trace(
                             &conn,
                             &mut trace_compressor,
                             &pending_trace,
-                            &mut pending_since,
+                            &mut trace_state,
                             &storage_error,
                         );
                     }
@@ -192,7 +254,7 @@ fn run(
             }
             Ok(WriteMsg::Clear(ack)) => {
                 pending_trace.lock().clear();
-                pending_since = None;
+                trace_state.clear();
                 let res = match clear_conn_versioned(&mut conn) {
                     Ok(version) => {
                         data_version.store(version, Ordering::Release);
@@ -206,7 +268,7 @@ fn run(
             }
             Ok(WriteMsg::ClearTrace(ack)) => {
                 pending_trace.lock().clear();
-                pending_since = None;
+                trace_state.clear();
                 let res = match clear_trace_conn_versioned(&mut conn) {
                     Ok(version) => {
                         data_version.store(version, Ordering::Release);
@@ -223,7 +285,7 @@ fn run(
                     &conn,
                     &mut trace_compressor,
                     &pending_trace,
-                    &mut pending_since,
+                    &mut trace_state,
                     &storage_error,
                 );
                 let ret = read_meta_u64(&conn, "retention_days")
@@ -243,7 +305,7 @@ fn run(
                     &conn,
                     &mut trace_compressor,
                     &pending_trace,
-                    &mut pending_since,
+                    &mut trace_state,
                     &storage_error,
                 );
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -251,12 +313,12 @@ fn run(
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {
-                if pending_since.is_some_and(|s| s.elapsed() >= TRACE_BATCH_MAX_DELAY) {
+                if trace_state.due_now(Instant::now()) {
                     flush_pending_trace(
                         &conn,
                         &mut trace_compressor,
                         &pending_trace,
-                        &mut pending_since,
+                        &mut trace_state,
                         &storage_error,
                     );
                 }
@@ -279,7 +341,7 @@ fn run(
                     &conn,
                     &mut trace_compressor,
                     &pending_trace,
-                    &mut pending_since,
+                    &mut trace_state,
                     &storage_error,
                 );
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -287,12 +349,12 @@ fn run(
             }
         }
         // 处理完 Bucket 等消息后若批处理窗口已到，顺带落盘。
-        if pending_since.is_some_and(|s| s.elapsed() >= TRACE_BATCH_MAX_DELAY) {
+        if trace_state.due_now(Instant::now()) {
             flush_pending_trace(
                 &conn,
                 &mut trace_compressor,
                 &pending_trace,
-                &mut pending_since,
+                &mut trace_state,
                 &storage_error,
             );
         }
@@ -681,6 +743,7 @@ mod tests {
     use crate::storage::payload::{KbPayload, MousePayload, encode, px_to_cm};
     use crate::storage::schema;
     use crate::storage::set_meta;
+    use handpulse_capture_core::TracePoint;
 
     fn test_conn() -> Connection {
         let mut c = Connection::open_in_memory().unwrap();
@@ -872,6 +935,140 @@ mod tests {
     }
 
     #[test]
+    fn flush_failure_backs_off_instead_of_busy_loop() {
+        // 没有 trace_chunk 表的连接：写入必然失败。
+        let c = Connection::open_in_memory().unwrap();
+        let pending = Arc::new(Mutex::new(PendingTrace::new()));
+        pending.lock().extend_from_slice(&[
+            TracePoint {
+                ts: 1000,
+                x: 1,
+                y: 2,
+            },
+            TracePoint {
+                ts: 1010,
+                x: 3,
+                y: 4,
+            },
+        ]);
+        let storage_error = Arc::new(Mutex::new(None));
+        let mut compressor = None;
+        let mut state = TraceFlushState::new();
+        flush_pending_trace(&c, &mut compressor, &pending, &mut state, &storage_error);
+        assert!(storage_error.lock().is_some(), "失败必须记录 storage_error");
+        assert_eq!(pending.lock().len(), 2, "失败且未超上限时保留待重试点");
+        let now = Instant::now();
+        let first_due = state.due.expect("失败后必须安排下一次重试时间");
+        assert!(
+            first_due >= now + Duration::from_millis(800),
+            "失败后至少退避 ~1s，不能在下一轮 100ms 立即重试"
+        );
+        assert!(!state.due_now(now), "退避期内不应到期");
+        assert!(state.due_now(first_due), "到期后允许重试");
+
+        // 连续失败：指数退避（下一次 2s）。
+        state.on_failure(first_due);
+        let second_due = state.due.unwrap();
+        let second_wait = second_due.saturating_duration_since(first_due);
+        assert!(
+            second_wait >= Duration::from_millis(1900)
+                && second_wait <= Duration::from_millis(2100),
+            "第二次失败退避应翻倍到 2s，实际 {second_wait:?}"
+        );
+        assert_eq!(state.retry_delay, Duration::from_secs(4));
+        assert!(!state.due_now(first_due + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn pending_trace_drain_respects_generation_after_clear() {
+        let mut pending = PendingTrace::new();
+        pending.extend_from_slice(&[TracePoint {
+            ts: 1000,
+            x: 1,
+            y: 1,
+        }]);
+        let snapshot = pending.snapshot();
+        // 清库/清空后 generation 推进，再到达新点。
+        pending.clear();
+        pending.extend_from_slice(&[TracePoint {
+            ts: 2000,
+            x: 9,
+            y: 9,
+        }]);
+        assert!(
+            !pending.drain_snapshot_prefix(snapshot.generation, snapshot.points.len()),
+            "generation 变化后不得按旧快照数量删除新点"
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.points_snapshot()[0].ts, 2000);
+
+        // 同 generation：只删快照对应的前缀，保留快照之后新追加的点。
+        let mut pending = PendingTrace::new();
+        pending.extend_from_slice(&[TracePoint {
+            ts: 3000,
+            x: 1,
+            y: 1,
+        }]);
+        let snapshot = pending.snapshot();
+        pending.extend_from_slice(&[TracePoint {
+            ts: 3010,
+            x: 2,
+            y: 2,
+        }]);
+        assert!(pending.drain_snapshot_prefix(snapshot.generation, snapshot.points.len()));
+        assert_eq!(pending.points_snapshot()[0].ts, 3010);
+    }
+
+    #[test]
+    fn flush_merges_batches_with_same_start_ts() {
+        let c = test_conn();
+        let pending = Arc::new(Mutex::new(PendingTrace::new()));
+        let storage_error = Arc::new(Mutex::new(None));
+        let mut compressor = trace::new_compressor().ok();
+        let mut state = TraceFlushState::new();
+
+        // 两批首点同为 ts=1000（单调时间戳钳制/同毫秒可能发生）。
+        pending.lock().extend_from_slice(&[
+            TracePoint {
+                ts: 1000,
+                x: 1,
+                y: 1,
+            },
+            TracePoint {
+                ts: 1010,
+                x: 2,
+                y: 2,
+            },
+        ]);
+        flush_pending_trace(&c, &mut compressor, &pending, &mut state, &storage_error);
+        pending.lock().extend_from_slice(&[
+            TracePoint {
+                ts: 1000,
+                x: 5,
+                y: 5,
+            },
+            TracePoint {
+                ts: 1020,
+                x: 6,
+                y: 6,
+            },
+        ]);
+        flush_pending_trace(&c, &mut compressor, &pending, &mut state, &storage_error);
+        assert!(storage_error.lock().is_none());
+        assert!(pending.lock().is_empty());
+
+        let rows: i64 = c
+            .query_row("SELECT COUNT(*) FROM trace_chunk", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "同一 start_ts 应合并为一行而不是覆盖");
+        let ts_list: Vec<i64> = {
+            let view = trace::query_range(&c, 0, 2000, None, None).unwrap();
+            view.points.iter().map(|p| p.ts).collect()
+        };
+        assert_eq!(ts_list, vec![1000, 1000, 1010, 1020]);
+    }
+
+    #[test]
     fn writer_batches_traces_and_syncs_data_version() {
         let dir = std::env::temp_dir().join(format!(
             "handpulse-writer-batch-test-{}",
@@ -888,7 +1085,7 @@ mod tests {
         assert_eq!(db.cached_data_version(), db.data_version().unwrap());
 
         let storage_error = Arc::new(Mutex::new(None));
-        let pending = Arc::new(Mutex::new(Vec::new()));
+        let pending = Arc::new(Mutex::new(PendingTrace::new()));
         let (tx, handle) = spawn(
             db.path().to_path_buf(),
             storage_error.clone(),

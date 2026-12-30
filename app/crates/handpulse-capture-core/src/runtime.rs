@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crossbeam_channel::bounded;
 
 use crate::aggregator;
-use crate::event::RawEvent;
+use crate::event::CapturedEvent;
 use crate::keymap;
 use crate::sink::BucketSink;
 use crate::state::Shared;
@@ -22,7 +22,7 @@ use crate::state::Shared;
 pub fn start(shared: Arc<Shared>, bucket_sink: Option<Arc<dyn BucketSink>>) {
     let keymap = Arc::new(keymap::load());
 
-    let (tx, rx) = bounded::<RawEvent>(8192);
+    let (tx, rx) = bounded::<CapturedEvent>(8192);
     let agg_shared = shared.clone();
     let agg_keymap = keymap.clone();
     let agg_sink = bucket_sink;

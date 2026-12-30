@@ -1,6 +1,6 @@
 [package]
 name = "handpulse"
-version = "0.9.32"
+version = "0.9.33"
 description = "HandPulse — local keyboard and mouse usage analytics"
 authors = ["HandPulse"]
 edition = "2024"
@@ -61,7 +61,6 @@ windows = { version = "0.62", features = [
 
 
 # release profile 放在 workspace 根（app/Cargo.toml）：member 里的 [profile.*] 会被忽略。
-
 
 
 

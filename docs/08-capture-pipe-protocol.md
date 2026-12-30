@@ -1,6 +1,6 @@
-# HandPulse 采集组件命名管道协议（HPCP v1）
+# HandPulse 采集组件命名管道协议（HPCP，当前协议 v4）
 
-- 状态：Phase 2 已实现（helper 侧 + 传输层 + 协议 + 端到端测试）；主程序 **尚未接入**（Phase 3）
+- 状态：Phase 6 已完成（2026-12-05）；当前协议 **v4**（0.9.33），helper 与主程序已接入。当前进程模型、权限模式与打包流程以第 17 节和 `CHANGELOG.md` 为准。
 - 相关：`docs/07-capture-helper-refactor-plan.md` §6（协议）、§8.4（helper）、§9 Phase 2
 - 代码：`app/crates/handpulse-capture-protocol`（帧/消息）、`app/crates/handpulse-capture-ipc`（命名管道）、`app/crates/handpulse-capture-helper`（进程）
 - 序列化：**postcard 1.x**（serde derive，固定大版本；协议只依赖类型布局，不依赖 JSON）
@@ -18,12 +18,12 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
 
 - helper 先启动时：创建管道并等 `ClientHello`，**握手完成前不启动采集**；
 - 主程序先启动时：连接失败按 500ms 级重试（Phase 3 客户端实现）；
-- 本阶段 helper 不注册管理员清单、不创建计划任务（Phase 4/5）。
+- 以上两行是 Phase 2 阶段的早期说明；后续 Phase 4/5 已加入管理员计划任务与 sidecar 打包，当前行为见第 17 节。
 
 ## 2. endpoint 与单实例
 
 ```text
-\\.\pipe\handpulse-capture-v1-{sessionId}
+\\.\pipe\handpulse-capture-v2-{sessionId}
 ```
 
 - `sessionId` = 当前进程的 Windows Terminal Services 会话 id（`ProcessIdToSessionId`）；
@@ -31,7 +31,8 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
 - 管道以 `nMaxInstances = 1` 创建；同名实例已存在时 `CreateNamedPipeW` 失败，
   helper 据此直接退出（`IpcError::AlreadyRunning`）。helper 另外还持有
   `Local\HandPulse-Capture-Helper-{sessionId}` 互斥量做第二道保险。
-- 协议版本变化时把前缀改成 `-v2-`，避免新旧进程误连。
+- 协议版本变化时同步改前缀（v4 起为 `-v2-`），避免新旧进程误连。
+  旧版 `-v1-` 前缀的 helper 与新主程序不会连到同一条管道，主程序会重新拉起同版本 helper。
 
 ## 3. 安全属性
 
@@ -54,7 +55,7 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
 | 字段 | 长度 | 说明 |
 |---|---|---|
 | magic | 4 B | `"HPCP"` |
-| version | u16 | 帧协议版本，当前 `3`（0.9.30 起；0.9.29 为 `2`） |
+| version | u16 | 帧协议版本，当前 `4`（0.9.33 起；0.9.30–0.9.32 为 `3`，0.9.29 为 `2`） |
 | kind | u16 | 消息类型，见 §5 |
 | length | u32 | payload 字节数，≤ 4 MB |
 | payload | length B | postcard 序列化的消息体 |
@@ -71,7 +72,7 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
 | 1 | `HelperHello` | `{protocol, helper_version, helper_pid, elevated}` | 连上后第一帧 |
 | 3 | `CaptureStats` | `CaptureStats` | 启动时 + 每秒一次 |
 | 4 | `SessionSnapshot` | `SessionSnapshot` | 启动时 / 请求 / 重置后 |
-| 5 | `LiveFrame` | `LiveFrame` | 聚合器每 100ms 一帧 |
+| 5 | `LiveFrame` | `LiveFrame` | 有增量时 20ms 一批（活跃）；空闲每 1s 一个空心跳帧（前端不重渲染） |
 | 6 | `Bucket` | `PersistBucket {ts, granularity, device, actions, payload}` | 桶关闭时；`payload` 仍是主程序 storage 的 zstd(JSON) 字节 |
 | 7 | `Error` | `{code, message}` | 握手失败等 |
 | 8 | `Ack` | `{request_id, ok, error}` | 控制命令应答 |
@@ -79,7 +80,7 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
 | 17 | `GamepadState` | `GamepadState` | 手柄实时状态，约 10Hz（Phase 3） |
 | 18 | `CurrentBucket` | `CurrentBucket` | 当前未关闭桶，约 1Hz；主程序 `today` 查询依赖它（Phase 3） |
 | 19 | `SessionSummary` | `SessionSummary` | 会话摘要，约 1Hz（Phase 3） |
-| 21 | `Trace` | `TraceChunk {start_ts, points:[{ts,x,y}]}` | 鼠标轨迹块，约 2Hz；仅用户开启「记录鼠标轨迹」时发送（0.9.30） |
+| 21 | `Trace` | `TraceChunk {start_ts, points:[{ts,x,y}]}` | 鼠标轨迹冷分片：攒满 256 点或 1.5s 发一块；仅用户开启「记录鼠标轨迹」时发送（0.9.30） |
 
 ### 5.2 Main → Helper
 
@@ -151,12 +152,17 @@ helper                                   main
 
 ## 9. 版本与兼容
 
-- `PROTOCOL_VERSION = 3`（0.9.30 起；0.9.29 及更早为 `2`），同时出现在帧头和两个 Hello 里；
-- 0.9.30 追加 `Trace`(21) / `SetTraceEnabled`(22) 并升版本：主程序与 helper 必须同版本；
+- `PROTOCOL_VERSION = 4`（0.9.33 起；0.9.30–0.9.32 为 `3`，0.9.29 及更早为 `2`），同时出现在帧头和两个 Hello 里；
+- 0.9.30 追加 `Trace`(21) / `SetTraceEnabled`(22) 并升到 3；0.9.33 在 `LiveFrame` 末尾追加 `trace` 字段并升到 4：
+  主程序与 helper 必须同版本；
 - `kind` 数值只会追加，不改号、不复用；
 - 结构体字段只增不减（serde 带 `default` 的字段才是可选的；postcard 按序编码，
   因此**新增字段必须追加在末尾并双方同时升级**）；
-- 协议不兼容时升 `PROTOCOL_VERSION` 并改管道名前缀，旧主程序会连不上而不是连错。
+- 协议不兼容时升 `PROTOCOL_VERSION` 并改管道名前缀（当前 `handpulse-capture-v2-`），
+  旧主程序会连不上而不是连错。
+- `LiveFrame` 线格式：0.9.30 追加 `move_grid`、`pairs`、`pair_gap`、`apps`、`current_app`；
+  0.9.33 末尾追加 `trace: Vec<(i64,i32,i32)>`（仅实时轨迹点，帧内无增量时为空）。
+  空闲心跳帧同样递增 `seq`，`liveStore` 对无增量帧不通知 React 订阅者。
 
 ## 10. helper CLI 与退出码
 
@@ -394,8 +400,9 @@ helper 改为 **Windows GUI 子系统**（`#![cfg_attr(windows, windows_subsyste
 
 - 连接失败连续 5 次后，把真实原因写进 `capture.error`，Inspector 直接显示
   「采集组件未连接（…），自动重试中」；
-- 计划任务触发改为 60 秒缓存任务存在性 + 10 秒触发间隔，任务不存在时不再每轮
+- 计划任务触发改为 300 秒缓存任务存在性 + 10 秒触发间隔，任务不存在时不再每轮
   `schtasks /Run`；
+  （缓存 TTL 常量见 `capture_mode`；任务状态变化/切换采集模式时会主动失效缓存。）
 - 主程序与 helper 都写文件日志（见下）。
 
 ### 17.4 日志位置
@@ -444,13 +451,14 @@ Win32 错误、握手结果、任务触发结果。
 实时链路（分离后未变）：
 
 ```text
-helper Raw Input/钩子 → Aggregator（≥100ms 或事件积压时提前）
+helper Raw Input/钩子 → Aggregator（有增量 20ms 一批；空闲每 1s 心跳帧）
   → LiveFrame(seq/keys/clicks/move/apps) → 命名管道 HPCP
   → 主程序 CaptureClient dispatch（改写 seq）
   → Tauri Channel<LiveFrame> → 前端 liveStore（rAF 合批）→ 键盘/鼠标/时间轴
 ```
 
-正常延迟：helper 侧 100ms 心跳/事件提前发 + 管道与前端 rAF，约 100~150ms。
+正常延迟：有输入时 helper 侧约 20ms 一批 + 管道与前端 rAF，约 20~50ms；
+空闲时每 1s 一个空心跳帧（只用于前端看门狗健康确认，不触发重渲染）。
 
 ### 17.8 实时增量的两个细节：不丢帧、不回退
 
@@ -527,7 +535,7 @@ Inspector 新增「实时帧/秒」：正常打字约 20~50；如果数字正常
   避免「查询发起→数据返回」这段已经显示的增量被丢掉。
 
 注意：帧率显示的 20 左右是正常值——有输入时 20ms 一帧（≈50fps），空闲时
-100ms 心跳（10fps）；切屏/看视频等无输入阶段掉到十几属于预期，不代表采集异常。
+1s 一个心跳帧（1fps）；切屏/看视频等无输入阶段帧率降到 1 属于预期，不代表采集异常。
 
 ### 17.12 “每按几下就回退”的真正原因（每秒强制刷新）
 
@@ -552,7 +560,7 @@ dispatch({ type: 'setDataVersion', value: gen });
 - 基线用水位取“数据到达时”（用查询发起时的 seq 会把后端读快照前的增量重复计入）；
 - 累计数字用 `useMonotonic` 兜底，同一范围内只增不减。
 
-帧率参考：有输入 20~50、空闲心跳 10；切屏时没有输入掉到十几属正常。
+帧率参考：有输入 20~50、空闲心跳 1；切屏时没有输入掉到 1 属正常。
 
 ### 17.13 移动热力图实时化（LiveFrame v2）
 

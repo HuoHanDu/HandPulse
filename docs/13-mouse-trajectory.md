@@ -199,8 +199,8 @@ interface TrajectoryView {
 | 层 | 文件 | 内容 |
 |---|---|---|
 | core | `crates/handpulse-capture-core/src/{trace.rs,aggregator.rs,state.rs,windows_raw.rs,lib.rs}` | `TracePoint/TraceChunk/TraceSink`、`trace_should_sample`、`grid_line`；`Shared` 轨迹开关/缓冲；50ms 采样点之间线段补格；`cursor_pos()` |
-| protocol | `crates/handpulse-capture-protocol/src/{frame.rs,messages.rs,lib.rs}` | `PROTOCOL_VERSION=3`；`Kind::Trace(21)` / `Kind::SetTraceEnabled(22)`；`HelperMessage::Trace`、`ClientMessage::SetTraceEnabled` |
-| helper | `crates/handpulse-capture-helper/src/{session.rs,outbound.rs,echo_client.rs,main.rs}` | 控制循环处理开关并 Ack；StateTicker 每 500ms 打包轨迹块（队列满丢弃）；退出前 flush；echo 统计轨迹点 |
+| protocol | `crates/handpulse-capture-protocol/src/{frame.rs,messages.rs,lib.rs}` | `PROTOCOL_VERSION=4`（0.9.30 为 3；0.9.33 起为 4）；`Kind::Trace(21)` / `Kind::SetTraceEnabled(22)`；`HelperMessage::Trace`、`ClientMessage::SetTraceEnabled` |
+| helper | `crates/handpulse-capture-helper/src/{session.rs,outbound.rs,echo_client.rs,main.rs}` | 控制循环处理开关并 Ack；StateTicker 冷分片（0.9.30 为每 500ms，0.9.33 起为 1.5s/256 点，背压回放）；退出前 flush；echo 统计轨迹点 |
 | client | `src-tauri/src/capture_client.rs` | 轨迹 sink 转发、握手同步开关、`set_trace_enabled` 控制命令 |
 | capture | `src-tauri/src/capture/mod.rs` | `WriterTraceSink`、启动时读持久化开关、`sync_trace_enabled` |
 | storage | `src-tauri/src/storage/{schema.rs,trace.rs,writer.rs,mod.rs}` | schema v2（`trace_chunk`）；postcard+zstd 编解码；范围查询/流式降采样；保留期与清空；开关 meta |
@@ -278,6 +278,23 @@ interface TrajectoryView {
   按键/点击/距离等其它统计不受影响。之后记录的轨迹与显示器边界一致。
 - **回归**：新增 e2e 测试，启动真实 helper 进程并断言其 DPI awareness = 2（Per-Monitor）；
   新增 storage 单测覆盖一次性清空与标记。
-- **帧率说明**：LiveFrame 是聚合器设计值 10Hz（空闲 100ms/帧；有输入时 20ms/帧，最高约 50Hz）。
+- **帧率说明**：有输入时 LiveFrame 为 20ms/帧（最高约 50Hz）；0.9.33 起空闲改为 1s 一个心跳帧。
   9–10 属正常窗口计数抖动，不代表采集卡顿；检查器已加说明。轨迹记录只在开启时每 8ms/4px 取一个点、
-  每 500ms 发一块，和帧率下降无直接关系。
+  0.9.33 起冷分片每 1.5s/256 点发一块，和帧率下降无直接关系。
+
+## 11. 0.9.33 修复：性能优化回归与轨迹一致性
+
+- **协议升到 v4（管道前缀 `handpulse-capture-v2-`）**：`LiveFrame` 末尾新增实时轨迹字段 `trace`，
+  旧 helper 与新主程序不会再握手后反复解码失败；升级需安装同版本包。
+- **冷轨迹分片**：helper 状态线程攒满 **256 点或 1.5s** 发一个 `TraceChunk`（切换关闭时先清空缓冲并
+  等待聚合器/状态线程确认停止屏障再 Ack）；实时点通过 `LiveFrame.trace` 直推，端到端 < 20ms。
+- **已移除 1s 轮询**：轨迹页仅在激活/切换范围/清空时做一次历史加载；实时态走 `liveStore` 直推。
+  加载、回放结束、重新订阅、隐藏恢复可见后各做一次 `sinceTs` 对账，并保留 **每 5s 低频补拉**
+  兜底（覆盖实时帧背压丢点、管道抖动）；加载/回放/对账期间的实时点先排队后合入，不再直接丢弃。
+- **清空轨迹屏障**：清库前先关闭 helper 采集并等待停采 Ack，禁用期间到达的 Trace 帧在主程序直接丢弃；
+  未落盘缓冲按 generation 只删除快照前缀，清库后不会复现旧点。
+- **状态显示**：实时状态恢复老化显示「刚刚 / N 秒前」（每秒刷新）；回放/同步中/已关闭保持原状态文案。
+- **回放与画布**：回放距离改为前缀和 O(1) 查询；缓冲区头部被裁剪时离屏层全量重绘清除旧折线；
+  窗口隐藏时释放离屏/背景 canvas 位图，恢复可见时重建重绘。
+- **隐私判定**：隐私屏蔽在 Raw Input/钩子事件到达瞬间判定并随事件传递；敏感窗口/暂停期间的
+  按键与坐标（含 WM_INPUT 预采）不会进入统计或轨迹。

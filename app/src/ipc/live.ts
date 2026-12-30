@@ -7,7 +7,8 @@ import type { LiveFrame } from './types';
 /**
  * 实时数据源。
  *
- * - Tauri：`Channel<LiveFrame>` + `subscribe_live`，Rust 有事件时 20ms 一批、空闲 100ms 心跳；
+ * - Tauri：`Channel<LiveFrame>` + `subscribe_live`，Rust 有事件时 20ms 一批、空闲 1s 心跳
+ *   （心跳帧不触发 React 重渲染，仅用于看门狗健康确认）；
  * - 浏览器 dev：100ms mock ticker；
  * 两条路径都走 `liveStore`，键盘/鼠标/时间轴只认 store 的增量。
  */
@@ -63,7 +64,7 @@ async function startTauriLive(options: StartLiveOptions): Promise<() => void> {
 
   const startWatchdog = () => {
     if (stopped || isHidden() || watchdog !== null) return;
-    // 心跳看门狗：Rust 空闲时每 100ms 仍会发空帧；超过 2s 没帧就重建订阅。
+    // 心跳看门狗：Rust 空闲时每 1s 发一个空心跳帧；超过 2s 没帧就重建订阅。
     watchdog = window.setInterval(() => {
       if (stopped || isHidden()) return;
       if (options.isPaused?.()) {

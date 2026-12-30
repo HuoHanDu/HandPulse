@@ -6,6 +6,7 @@ pub mod schema;
 pub mod trace;
 pub mod writer;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +14,83 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, anyhow};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
+
+use handpulse_capture_core::TracePoint;
+
+/// 未落盘轨迹点缓冲（writer 与命令/查询线程共享）。
+///
+/// `generation` 在每次清空时递增：writer 先快照再落库，成功后只允许删除
+/// **同一 generation 的快照前缀**，避免清库/清空后误删快照之后新到的点。
+#[derive(Default)]
+pub struct PendingTrace {
+    buf: VecDeque<TracePoint>,
+    generation: u64,
+}
+
+/// writer 落盘用的快照：点列表 + 生成号。
+pub struct PendingTraceSnapshot {
+    pub generation: u64,
+    pub points: Vec<TracePoint>,
+}
+
+impl PendingTrace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// 清空并推进 generation（命令线程 / 清库 / 暂停时调用）。
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// 追加一批轨迹点，返回追加后的总点数。
+    pub fn extend_from_slice(&mut self, points: &[TracePoint]) -> usize {
+        self.buf.extend(points.iter().copied());
+        self.buf.len()
+    }
+
+    /// 快照当前全部点（按到达顺序）。
+    pub fn snapshot(&self) -> PendingTraceSnapshot {
+        PendingTraceSnapshot {
+            generation: self.generation,
+            points: self.buf.iter().copied().collect(),
+        }
+    }
+
+    /// 查询用点列表快照。
+    pub fn points_snapshot(&self) -> Vec<TracePoint> {
+        self.buf.iter().copied().collect()
+    }
+
+    /// 仅当 generation 未变时删除快照对应的前缀；返回是否删除成功。
+    ///
+    /// 若期间发生过 clear（generation 变化），说明快照已失效，不能按数量误删新点。
+    pub fn drain_snapshot_prefix(&mut self, generation: u64, count: usize) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        let n = count.min(self.buf.len());
+        self.buf.drain(..n);
+        true
+    }
+
+    /// 丢弃最旧的点，把缓冲压回 `max_len` 以内（写库持续失败时的内存保护）。
+    pub fn trim_to(&mut self, max_len: usize) {
+        let excess = self.buf.len().saturating_sub(max_len);
+        if excess > 0 {
+            self.buf.drain(..excess);
+        }
+    }
+}
 
 /// 采集/查询共享的数据库句柄。
 ///
@@ -23,6 +101,8 @@ pub struct Db {
     path: PathBuf,
     data_version: Arc<AtomicU64>,
     read_conn: Arc<Mutex<Option<Connection>>>,
+    /// 轨迹长查询专用只读连接：与 `read_conn` 分离，避免解码大量 chunk 时阻塞设置读取。
+    trace_conn: Arc<Mutex<Option<Connection>>>,
 }
 
 impl Db {
@@ -36,6 +116,7 @@ impl Db {
             path,
             data_version: Arc::new(AtomicU64::new(1)),
             read_conn: Arc::new(Mutex::new(None)),
+            trace_conn: Arc::new(Mutex::new(None)),
         };
         let mut conn = db.open_write()?;
         schema::migrate(&mut conn)?;
@@ -85,6 +166,16 @@ impl Db {
             *guard = Some(self.open_read()?);
         }
         let conn = guard.as_ref().expect("read_conn initialized");
+        f(conn)
+    }
+
+    /// 轨迹查询专用只读连接（独立于 `with_read_conn` 的连接与锁）。
+    pub fn with_trace_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut guard = self.trace_conn.lock();
+        if guard.is_none() {
+            *guard = Some(self.open_read()?);
+        }
+        let conn = guard.as_ref().expect("trace_conn initialized");
         f(conn)
     }
 

@@ -48,9 +48,10 @@ pub async fn get_trajectory(
 ) -> Result<TrajectoryView, String> {
     let db = get_db(&state)?;
     // 先快照未落盘的内存轨迹点，再查 SQLite：与 hp-writer 先落库再 drain 配合，保证无可见性空洞。
-    let pending = state.pending_trace.lock().clone();
+    let pending = state.pending_trace.lock().points_snapshot();
     tauri::async_runtime::spawn_blocking(move || {
-        db.with_read_conn(|conn| {
+        // 轨迹查询走独立只读连接，避免长查询阻塞 get_settings / get_trace_enabled 等高频读。
+        db.with_trace_conn(|conn| {
             trace::query_range_with_pending(conn, start_ts, end_ts, max_points, since_ts, &pending)
         })
         .map_err(|e| e.to_string())
@@ -64,9 +65,12 @@ pub async fn get_trajectory(
 pub fn clear_trajectory(state: State<'_, CaptureHandle>) -> Result<(), String> {
     let db = get_db(&state)?;
     let was_enabled = trace::is_enabled(&db);
-    // 尽力临时关闭一次让 helper 清空尚未刷盘的内存轨迹缓冲，清库完成后恢复。
-    if was_enabled {
-        let _ = state.sync_trace_enabled(false);
+    // 屏障：先让 helper 停止采样并确认（SetTraceEnabled(false) 的 Ack 在聚合器/状态线程
+    // 都观察到关闭并清空缓冲后才返回）；禁用期间主程序丢弃迟到的 Trace 帧。
+    if was_enabled && let Err(err) = state.sync_trace_enabled(false) {
+        // 停止失败时恢复本地期望状态，避免 helper 仍在采样而主程序以为已关闭。
+        let _ = state.sync_trace_enabled(true);
+        return Err(format!("停止轨迹采集失败：{err}"));
     }
     state.shared.trace_buf.lock().clear();
     state.pending_trace.lock().clear();

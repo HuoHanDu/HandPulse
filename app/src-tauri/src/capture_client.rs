@@ -499,8 +499,11 @@ impl Inner {
             }
             Ok(HelperMessage::Pong) | Ok(HelperMessage::Hello(_)) => {}
             Ok(HelperMessage::Trace(chunk)) => {
+                // 禁用期间（清库屏障/用户关闭）迟到的 Trace 直接丢弃，避免旧点重新落库。
                 // 轨迹不是关键数据：写库失败只丢弃这一块，不影响采集。
-                if let Some(sink) = &self.trace_sink {
+                if self.trace_enabled.load(Ordering::Relaxed)
+                    && let Some(sink) = &self.trace_sink
+                {
                     let _ = sink.send(chunk);
                 }
             }
@@ -587,8 +590,7 @@ fn process_image_path(_pid: u32) -> Option<PathBuf> {
 
 /// 校验服务端进程身份：必须与当前主程序同目录下的 `handpulse-capture-helper.exe` 一致。
 fn verify_server_pid(pid: u32) -> Result<(), String> {
-    let main_exe =
-        std::env::current_exe().map_err(|e| format!("无法定位主程序路径：{e}"))?;
+    let main_exe = std::env::current_exe().map_err(|e| format!("无法定位主程序路径：{e}"))?;
     let expected = crate::autostart::helper_exe(&main_exe)?;
     let actual = process_image_path(pid)
         .ok_or_else(|| format!("无法读取采集组件进程路径（pid={pid}），已拒绝连接"))?;
@@ -700,7 +702,11 @@ fn run(inner: Arc<Inner>) {
 fn session(inner: &Arc<Inner>, connection: PipeConnection) {
     crate::diag::log("client session start");
     if inner.verify_server {
-        match connection.query_server_pid().map_err(|e| format!("无法获取管道服务端 PID：{e}")).and_then(verify_server_pid) {
+        match connection
+            .query_server_pid()
+            .map_err(|e| format!("无法获取管道服务端 PID：{e}"))
+            .and_then(verify_server_pid)
+        {
             Ok(()) => {}
             Err(msg) => {
                 crate::diag::log(format!("client server verify rejected: {msg}"));
@@ -1349,11 +1355,47 @@ mod tests {
             ],
         };
         let frame = HelperMessage::Trace(chunk.clone()).encode().unwrap();
+        client.set_trace_enabled_state(true);
         assert!(client.inner.dispatch(frame), "Trace 帧应被正常处理");
         let got = got.lock();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].points.len(), 2);
         assert_eq!(got[0].start_ts, chunk.start_ts);
+    }
+
+    /// 禁用期间的迟到 Trace 必须丢弃（清库屏障/关闭开关后不能重新落库）。
+    #[test]
+    fn trace_messages_are_dropped_while_disabled() {
+        use handpulse_capture_core::{TraceChunk, TracePoint};
+
+        struct Collect(Arc<Mutex<Vec<TraceChunk>>>);
+        impl TraceSink for Collect {
+            fn send(&self, chunk: TraceChunk) -> bool {
+                self.0.lock().push(chunk);
+                true
+            }
+        }
+        let shared = Shared::new(60);
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let client = CaptureClient::with_endpoint_hook_trace(
+            shared,
+            None,
+            unique_endpoint("trace-drop-disabled"),
+            None,
+            Some(Arc::new(Collect(got.clone()))),
+        );
+        let frame = HelperMessage::Trace(TraceChunk {
+            start_ts: 1000,
+            points: vec![TracePoint {
+                ts: 1000,
+                x: 1,
+                y: 2,
+            }],
+        })
+        .encode()
+        .unwrap();
+        assert!(client.inner.dispatch(frame));
+        assert!(got.lock().is_empty(), "默认关闭时必须丢弃 Trace");
     }
 
     /// 收到闭桶消息时必须立即清空 live_bucket 对应设备的同时间戳缓存，避免落库瞬间双重计数。
@@ -1373,18 +1415,17 @@ mod tests {
             mouse: mouse.clone(),
         });
 
-        let client = CaptureClient::with_endpoint(shared.clone(), None, unique_endpoint("clear-live"));
-        let kb_bucket = PersistBucket::new(
-            1_700_000_040,
-            60,
-            Device::Kb,
-            15,
-            encode(&kb).unwrap(),
-        );
+        let client =
+            CaptureClient::with_endpoint(shared.clone(), None, unique_endpoint("clear-live"));
+        let kb_bucket = PersistBucket::new(1_700_000_040, 60, Device::Kb, 15, encode(&kb).unwrap());
         let frame = HelperMessage::Bucket(kb_bucket).encode().unwrap();
         assert!(client.inner.dispatch(frame));
 
-        let cur = shared.live_bucket.lock().clone().expect("live_bucket 应仍存在");
+        let cur = shared
+            .live_bucket
+            .lock()
+            .clone()
+            .expect("live_bucket 应仍存在");
         assert_eq!(cur.kb.keys(), 0, "同时间戳键盘未关桶缓存应已清零");
         assert_eq!(cur.mouse.clicks(), 7, "未闭桶的鼠标设备缓存不应被误清");
         client.shutdown();

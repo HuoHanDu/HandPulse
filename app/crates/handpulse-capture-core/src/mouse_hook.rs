@@ -18,9 +18,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
-use super::{MouseBtn, RawEvent, Shared};
+use super::{CapturedEvent, MouseBtn, RawEvent, Shared};
 
-static HOOK_TX: OnceLock<Sender<RawEvent>> = OnceLock::new();
+static HOOK_TX: OnceLock<Sender<CapturedEvent>> = OnceLock::new();
+static HOOK_SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn active() -> bool {
@@ -36,56 +37,54 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
         match msg {
-            WM_LBUTTONDOWN
-            | WM_LBUTTONUP
-            | WM_RBUTTONDOWN
-            | WM_RBUTTONUP
-            | WM_MBUTTONDOWN
-            | WM_MBUTTONUP
-            | WM_XBUTTONDOWN
-            | WM_XBUTTONUP
-            | WM_MOUSEWHEEL
-            | WM_MOUSEHWHEEL => {
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
+            | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 if let Some(tx) = HOOK_TX.get() {
                     let at = Instant::now();
+                    let blocked = HOOK_SHARED
+                        .get()
+                        .is_some_and(|shared| shared.input_blocked());
+                    let send = |ev: RawEvent| {
+                        let _ = tx.try_send(CapturedEvent::new(ev, blocked));
+                    };
                     match msg {
                         WM_LBUTTONDOWN => {
-                            let _ = tx.try_send(RawEvent::Button {
+                            send(RawEvent::Button {
                                 btn: MouseBtn::Left,
                                 down: true,
                                 at,
                             });
                         }
                         WM_LBUTTONUP => {
-                            let _ = tx.try_send(RawEvent::Button {
+                            send(RawEvent::Button {
                                 btn: MouseBtn::Left,
                                 down: false,
                                 at,
                             });
                         }
                         WM_RBUTTONDOWN => {
-                            let _ = tx.try_send(RawEvent::Button {
+                            send(RawEvent::Button {
                                 btn: MouseBtn::Right,
                                 down: true,
                                 at,
                             });
                         }
                         WM_RBUTTONUP => {
-                            let _ = tx.try_send(RawEvent::Button {
+                            send(RawEvent::Button {
                                 btn: MouseBtn::Right,
                                 down: false,
                                 at,
                             });
                         }
                         WM_MBUTTONDOWN => {
-                            let _ = tx.try_send(RawEvent::Button {
+                            send(RawEvent::Button {
                                 btn: MouseBtn::Middle,
                                 down: true,
                                 at,
                             });
                         }
                         WM_MBUTTONUP => {
-                            let _ = tx.try_send(RawEvent::Button {
+                            send(RawEvent::Button {
                                 btn: MouseBtn::Middle,
                                 down: false,
                                 at,
@@ -96,28 +95,28 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                             let x = (data.mouseData >> 16) as u16;
                             match (x, msg) {
                                 (1, WM_XBUTTONDOWN) => {
-                                    let _ = tx.try_send(RawEvent::Button {
+                                    send(RawEvent::Button {
                                         btn: MouseBtn::Side1,
                                         down: true,
                                         at,
                                     });
                                 }
                                 (1, WM_XBUTTONUP) => {
-                                    let _ = tx.try_send(RawEvent::Button {
+                                    send(RawEvent::Button {
                                         btn: MouseBtn::Side1,
                                         down: false,
                                         at,
                                     });
                                 }
                                 (2, WM_XBUTTONDOWN) => {
-                                    let _ = tx.try_send(RawEvent::Button {
+                                    send(RawEvent::Button {
                                         btn: MouseBtn::Side2,
                                         down: true,
                                         at,
                                     });
                                 }
                                 (2, WM_XBUTTONUP) => {
-                                    let _ = tx.try_send(RawEvent::Button {
+                                    send(RawEvent::Button {
                                         btn: MouseBtn::Side2,
                                         down: false,
                                         at,
@@ -129,7 +128,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                             let data = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
                             let delta = ((data.mouseData >> 16) as u16) as i16;
-                            let _ = tx.try_send(RawEvent::Wheel { delta, at });
+                            send(RawEvent::Wheel { delta, at });
                         }
                         _ => {}
                     }
@@ -141,8 +140,9 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-pub fn run(_shared: Arc<Shared>, tx: Sender<RawEvent>) {
+pub fn run(shared: Arc<Shared>, tx: Sender<CapturedEvent>) {
     let _ = HOOK_TX.set(tx);
+    let _ = HOOK_SHARED.set(shared);
     let hook = match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(hook_proc), None, 0) } {
         Ok(hook) => hook,
         Err(err) => {

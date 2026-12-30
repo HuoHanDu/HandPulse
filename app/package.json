@@ -1,11 +1,12 @@
 {
   "name": "handpulse",
   "private": true,
-  "version": "0.9.32",
+  "version": "0.9.33",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test:frontend": "node --test tests/*.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "build:helper": "node ../scripts/build-helper-sidecar.mjs",
