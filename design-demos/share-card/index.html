@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HandPulse 分享卡方向</title>
+<style>
+  :root{
+    --ink:#f5f7fa; --muted:#8d96a3; --blue:#4c8dff; --lime:#c8f45a;
+    --paper:#f2eee4; --paper-ink:#111214; --red:#d9553f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:#16181c;color:#fff;font-family:Inter,"Microsoft YaHei","Noto Sans SC",sans-serif;padding:32px}
+  h1{font-size:16px;font-weight:500;margin:0 0 20px;color:#9ba4b0}
+  .stack{display:flex;flex-direction:column;gap:32px;align-items:center}
+  .card{width:1080px;height:1440px;position:relative;overflow:hidden;flex:0 0 auto}
+  .mono{font-family:"Cascadia Mono","JetBrains Mono",Consolas,monospace}
+
+  /* ---------- A. NIGHT POSTER ---------- */
+  .poster{background:#05070b;color:var(--ink);padding:64px 68px;display:flex;flex-direction:column}
+  .poster:before{content:"";position:absolute;inset:0;background:
+    radial-gradient(70% 45% at 70% 8%,rgba(76,141,255,.18),transparent 68%),
+    radial-gradient(45% 30% at 10% 92%,rgba(200,244,90,.06),transparent 70%);pointer-events:none}
+  .poster>*{position:relative}
+  .top{display:flex;justify-content:space-between;align-items:flex-start}
+  .brand{font-size:24px;letter-spacing:-.04em;font-weight:600}
+  .brand small{font-size:10px;letter-spacing:.22em;color:var(--muted);margin-left:12px;font-weight:400}
+  .period{font-size:12px;line-height:1.7;text-align:right;color:var(--muted)}
+  .hero{margin-top:72px}
+  .eyebrow{font-size:11px;letter-spacing:.24em;color:var(--lime);text-transform:uppercase}
+  .hero-num{font-family:"Cascadia Mono",Consolas,monospace;font-size:168px;line-height:.86;letter-spacing:-.09em;font-weight:600;margin:18px 0 16px}
+  .hero-num span{font-family:Inter,"Microsoft YaHei",sans-serif;font-size:28px;letter-spacing:0;color:var(--muted);margin-left:24px;font-weight:400}
+  .hero-sub{font-size:16px;color:#c4cbd4}
+  .hero-sub b{color:var(--ink);font-weight:500}
+  .module-label{display:flex;justify-content:space-between;align-items:baseline;margin:58px 0 14px;font-size:11px;letter-spacing:.18em;color:var(--muted);text-transform:uppercase}
+  .module-label b{color:var(--ink);font-weight:500;letter-spacing:.04em;font-size:12px;text-transform:none}
+  .heat{display:grid;grid-template-columns:repeat(32,1fr);grid-template-rows:repeat(6,1fr);gap:3px;height:132px}
+  .heat i{display:block;border-radius:2px;background:rgba(255,255,255,.055)}
+  .poster-grid{display:grid;grid-template-columns:1.1fr .9fr .9fr;gap:48px;margin-top:58px;border-top:1px solid rgba(255,255,255,.12);padding-top:28px}
+  .kicker{font-size:10px;letter-spacing:.18em;color:var(--muted);text-transform:uppercase;margin-bottom:15px}
+  .rank{display:flex;flex-direction:column;gap:13px}
+  .rank-row{display:grid;grid-template-columns:26px 1fr 72px;align-items:center;gap:12px;font-size:14px}
+  .rank-row em{font-style:normal;color:var(--muted);font-size:11px}
+  .rank-row b{font-family:"Cascadia Mono",Consolas,monospace;text-align:right;font-weight:500}
+  .rank-bar{height:4px;background:rgba(255,255,255,.08);border-radius:2px;overflow:hidden;margin-top:6px}
+  .rank-bar span{display:block;height:100%;background:var(--blue)}
+  .big-2{font-family:"Cascadia Mono",Consolas,monospace;font-size:36px;letter-spacing:-.05em;line-height:1}
+  .big-2 small{font-size:11px;color:var(--muted);letter-spacing:0;margin-left:5px}
+  .habit-chips{display:flex;flex-wrap:wrap;gap:7px;margin-top:16px}
+  .chip{border:1px solid rgba(255,255,255,.18);border-radius:999px;padding:4px 9px;font-size:10px;color:#c7ced7}
+  .rhythm{margin-top:42px}.days{display:grid;grid-template-columns:repeat(7,1fr);gap:14px;height:150px;align-items:end}.day{height:100%;display:flex;flex-direction:column;justify-content:flex-end;gap:7px}.day i{display:block;background:rgba(76,141,255,.35);border-top:1px solid #4c8dff}.day b{font-family:'Cascadia Mono',Consolas,monospace;font-size:10px;font-weight:400;color:#d7dee7}.day span{font-size:9px;color:#657080;letter-spacing:.1em}.poster-foot{margin-top:auto;display:flex;justify-content:space-between;font-size:10px;color:#647080;letter-spacing:.06em;border-top:1px solid rgba(255,255,255,.09);padding-top:18px}
+  .poster-foot b{color:#98a4b2;font-weight:500}
+
+  /* ---------- B. EDITORIAL REPORT ---------- */
+  .report{background:var(--paper);color:var(--paper-ink);padding:58px 64px;display:flex;flex-direction:column}
+  .report-top{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid var(--paper-ink);padding-bottom:18px}
+  .report-title{font-family:"Songti SC","SimSun",Georgia,serif;font-size:38px;line-height:1;letter-spacing:-.07em}
+  .report-title small{display:block;font-family:Inter,"Microsoft YaHei",sans-serif;font-size:10px;letter-spacing:.25em;margin-top:12px}
+  .report-meta{font-size:10px;line-height:1.7;text-align:right;letter-spacing:.06em}
+  .report-hero{display:grid;grid-template-columns:1.2fr .8fr;gap:48px;padding:46px 0 34px;border-bottom:1px solid rgba(17,18,20,.22)}
+  .report-hero .huge{font-family:"Songti SC","SimSun",Georgia,serif;font-size:120px;line-height:.85;letter-spacing:-.1em}
+  .report-hero .huge small{font-family:Inter,"Microsoft YaHei",sans-serif;font-size:14px;letter-spacing:.02em;margin-left:14px}
+  .report-hero p{font-size:14px;line-height:1.7;margin:18px 0 0;max-width:390px}
+  .report-hero p b{color:var(--red);font-weight:500}
+  .report-stats{display:grid;grid-template-columns:1fr 1fr;gap:0 28px;align-content:start}
+  .rs{border-top:1px solid rgba(17,18,20,.28);padding:10px 0 18px}
+  .rs dt{font-size:10px;letter-spacing:.1em;color:#6d685e;text-transform:uppercase}
+  .rs dd{font-size:26px;font-family:"Cascadia Mono",Consolas,monospace;margin:8px 0 0;letter-spacing:-.05em}
+  .report-mid{display:grid;grid-template-columns:1.25fr .75fr;gap:48px;padding:34px 0 28px}
+  .report-mid .heat{height:150px;gap:3px}
+  .report .heat i{background:rgba(17,18,20,.075);border-radius:0}
+  .report .module-label{border-bottom:1px solid rgba(17,18,20,.22);padding-bottom:9px;margin:0 0 15px;color:#6d685e}
+  .report .module-label b{color:var(--paper-ink)}
+  .report .rank-row{grid-template-columns:24px 1fr 60px;font-size:13px}
+  .report .rank-row em{color:#6d685e}
+  .report .rank-bar{background:rgba(17,18,20,.12)}
+  .report .rank-bar span{background:var(--red)}
+  .report .r-line{color:#5e5a52;border:0;padding:0}
+  .report .r-line b{color:var(--paper-ink)}
+  .report .r-line .dots{border-bottom-color:rgba(17,18,20,.25)}
+  .week-strip{margin-top:28px;border-top:1px solid rgba(17,18,20,.22);padding-top:12px}
+  .week-bars{display:grid;grid-template-columns:repeat(7,1fr);gap:12px;height:116px;align-items:end;margin-top:12px}
+  .wday{height:100%;display:flex;flex-direction:column;justify-content:flex-end;gap:6px}
+  .wday i{background:var(--paper-ink);display:block}
+  .wday b{font-size:9px;font-family:'Cascadia Mono',Consolas,monospace;font-weight:400;color:#6d685e;text-align:center}
+  .wday span{font-size:9px;text-align:center;color:#6d685e;letter-spacing:.08em}
+  .report-apps{border-top:1px solid rgba(17,18,20,.22);padding-top:24px;display:grid;grid-template-columns:1fr 1fr;gap:0 48px}
+  .app-row{display:grid;grid-template-columns:1fr 72px;gap:12px;align-items:center;font-size:12px;margin-top:10px}
+  .app-row i{display:block;height:5px;background:rgba(17,18,20,.12);margin-top:5px}
+  .app-row i b{display:block;height:100%;background:var(--paper-ink)}
+  .app-row em{font-style:normal;text-align:right;color:#6d685e;font-family:"Cascadia Mono",Consolas,monospace;font-size:10px}
+  .report-foot{margin-top:auto;border-top:2px solid var(--paper-ink);padding-top:14px;display:flex;justify-content:space-between;font-size:10px;letter-spacing:.08em}
+  .report-foot b{color:var(--red)}
+
+  /* ---------- C. RECEIPT ---------- */
+  .receipt{background:#0b0b0b;color:#ecebe6;padding:52px 56px;display:flex;flex-direction:column;font-family:"Cascadia Mono","JetBrains Mono",Consolas,monospace}
+  .receipt:before{content:"";position:absolute;left:0;right:0;top:0;height:10px;background:repeating-linear-gradient(90deg,#0b0b0b 0 12px,#ecebe6 12px 20px)}
+  .r-top{display:flex;justify-content:space-between;font-size:11px;letter-spacing:.12em;padding-top:12px}
+  .r-brand{font-size:22px;letter-spacing:-.04em;text-align:center;margin:54px 0 6px}
+  .r-no{text-align:center;font-size:9px;color:#777;letter-spacing:.2em}
+  .r-rule{border-top:1px dashed #444;margin:22px 0}
+  .r-hero{text-align:center;margin:40px 0 26px}
+  .r-hero small{display:block;font-size:10px;letter-spacing:.22em;color:#777;margin-bottom:12px}
+  .r-hero b{font-size:132px;line-height:.85;letter-spacing:-.1em;font-weight:500}
+  .r-hero span{display:block;font-size:10px;color:#8b8b86;margin-top:16px;letter-spacing:.06em}
+  .r-line{display:flex;justify-content:space-between;gap:12px;font-size:11px;line-height:2.05;color:#b7b7b0}
+  .r-line b{color:#fff;font-weight:400}
+  .r-line .dots{flex:1;border-bottom:1px dotted #3b3b38;margin-bottom:5px}
+  .r-grid{display:grid;grid-template-columns:repeat(16,1fr);grid-template-rows:repeat(5,1fr);gap:2px;height:88px;margin:14px 0 20px}
+  .r-grid i{background:#1a1a19;display:block}
+  .r-keys{display:flex;gap:18px;align-items:flex-end;margin:10px 0 22px}
+  .r-key{font-size:10px;color:#8e8e88}
+  .r-key b{display:block;font-size:20px;color:#fff;margin-top:5px;font-weight:400}
+  .r-note{font-size:9px;line-height:1.8;color:#777;letter-spacing:.04em;margin-top:22px}
+  .r-week{margin-top:18px}.r-days{display:grid;grid-template-columns:repeat(7,1fr);gap:8px;height:76px;align-items:end}.r-day{height:100%;display:flex;flex-direction:column;justify-content:flex-end;gap:4px}.r-day i{background:#d8d8d1;display:block}.r-day span{font-size:8px;color:#666;text-align:center;letter-spacing:.08em}.barcode{height:54px;background:repeating-linear-gradient(90deg,#ecebe6 0 2px,transparent 2px 5px,#ecebe6 5px 6px,transparent 6px 9px);margin-top:auto;opacity:.85}
+  .r-foot{display:flex;justify-content:space-between;font-size:9px;letter-spacing:.08em;color:#777;padding-top:16px}
+  .r-stamp{border:1px solid #777;color:#8f8f88;padding:3px 8px;font-size:8px;letter-spacing:.16em;transform:rotate(-2deg)}
+
+  .caption{width:1080px;color:#8b95a2;font-size:11px;letter-spacing:.08em;margin-top:-18px}
+  @media(max-width:1150px){body{padding:16px;zoom:.72}}
+</style>
+</head>
+<body>
+<h1>HANDPULSE / 分享卡方向 · 3 directions · demo data</h1>
+<div class="stack">
+
+  <!-- A -->
+  <section class="card poster" id="poster">
+    <div class="top">
+      <div class="brand">手脉 <small>HANDPULSE</small></div>
+      <div class="period">2026.11.10 — 11.16<br>近 7 天 · 本机统计</div>
+    </div>
+    <div class="hero">
+      <div class="eyebrow">WEEKLY INPUT VOLUME</div>
+      <div class="hero-num">12,846<span>次操作</span></div>
+      <div class="hero-sub"><b>9h 18m</b> 前台活跃 · 平均 <b>1,835</b> 次/天</div>
+    </div>
+    <div class="module-label"><b>键盘热区</b><span>32 × 6 / W A D 占 31%</span></div>
+    <div class="heat" data-heat="poster"></div>
+    <div class="poster-grid">
+      <div>
+        <div class="kicker">TOP KEYS</div>
+        <div class="rank">
+          <div class="rank-row"><em>01</em><div>W<div class="rank-bar"><span style="width:100%"></span></div></div><b>1,284</b></div>
+          <div class="rank-row"><em>02</em><div>A<div class="rank-bar"><span style="width:77%"></span></div></div><b>986</b></div>
+          <div class="rank-row"><em>03</em><div>D<div class="rank-bar"><span style="width:72%"></span></div></div><b>921</b></div>
+        </div>
+      </div>
+      <div>
+        <div class="kicker">MOUSE</div>
+        <div class="big-2">3.8<small>km</small></div>
+        <div class="habit-chips"><span class="chip">4,636 点击</span><span class="chip">滚轮 1,208</span></div>
+      </div>
+      <div>
+        <div class="kicker">HABITS</div>
+        <div class="big-2">62<small>%</small></div>
+        <div class="habit-chips"><span class="chip">A/D 快速交替</span><span class="chip">Q + RMB ×418</span></div>
+      </div>
+    </div>
+    <div class="rhythm">
+      <div class="module-label"><b>本周节奏</b><span>每日操作次数</span></div>
+      <div class="days">
+        <div class="day"><b>1.4k</b><i style="height:48%"></i><span>一</span></div>
+        <div class="day"><b>2.1k</b><i style="height:72%"></i><span>二</span></div>
+        <div class="day"><b>1.8k</b><i style="height:62%"></i><span>三</span></div>
+        <div class="day"><b>1.2k</b><i style="height:41%"></i><span>四</span></div>
+        <div class="day"><b>2.3k</b><i style="height:80%"></i><span>五</span></div>
+        <div class="day"><b>2.9k</b><i style="height:100%"></i><span>六</span></div>
+        <div class="day"><b>1.1k</b><i style="height:37%"></i><span>日</span></div>
+      </div>
+    </div>
+    <div class="poster-foot"><span>本地统计 · 不含输入内容 · 不含窗口标题</span><b>HANDPULSE / 07</b></div>
+  </section>
+  <div class="caption">A — NIGHT POSTER / 社交分享优先，大数字 + 热区 + 三个习惯切面</div>
+
+  <!-- B -->
+  <section class="card report" id="report">
+    <div class="report-top">
+      <div class="report-title">手脉使用报告<small>WEEKLY INPUT REPORT</small></div>
+      <div class="report-meta">NO. 07 / 2026.11.17<br>近 7 天 · 本地生成</div>
+    </div>
+    <div class="report-hero">
+      <div>
+        <div class="huge">9h18m<small>前台活跃</small></div>
+        <p>本周共 <b>12,846</b> 次操作。W、A、D 构成主要键位；鼠标移动 <b>3.8 km</b>，A/D 快速交替占比 <b>62%</b>。</p>
+      </div>
+      <dl class="report-stats">
+        <div class="rs"><dt>总操作</dt><dd>12,846</dd></div>
+        <div class="rs"><dt>平均 / 天</dt><dd>1,835</dd></div>
+        <div class="rs"><dt>按键</dt><dd>8,210</dd></div>
+        <div class="rs"><dt>点击</dt><dd>4,636</dd></div>
+        <div class="rs"><dt>移动</dt><dd>3.8 km</dd></div>
+        <div class="rs"><dt>峰值 APM</dt><dd>250</dd></div>
+      </dl>
+    </div>
+    <div class="report-mid">
+      <div>
+        <div class="module-label"><b>键盘热区</b><span>按次数着色</span></div>
+        <div class="heat" data-heat="report"></div>
+      </div>
+      <div>
+        <div class="module-label"><b>高频键位</b><span>TOP 3</span></div>
+        <div class="rank">
+          <div class="rank-row"><em>01</em><div>W<div class="rank-bar"><span style="width:100%"></span></div></div><b>1,284</b></div>
+          <div class="rank-row"><em>02</em><div>A<div class="rank-bar"><span style="width:77%"></span></div></div><b>986</b></div>
+          <div class="rank-row"><em>03</em><div>D<div class="rank-bar"><span style="width:72%"></span></div></div><b>921</b></div>
+        </div>
+      </div>
+    </div>
+    <div class="report-apps">
+      <div>
+        <div class="module-label"><b>应用分布</b><span>可选 / 默认关闭</span></div>
+        <div class="app-row"><div>League of Legends<div><i><b style="width:78%"></b></i></div></div><em>3h12m</em></div>
+        <div class="app-row"><div>Chrome<div><i><b style="width:52%"></b></i></div></div><em>2h40m</em></div>
+        <div class="app-row"><div>Code<div><i><b style="width:29%"></b></i></div></div><em>1h28m</em></div>
+      </div>
+      <div>
+        <div class="module-label"><b>操作习惯</b><span>UNORDERED PAIRS</span></div>
+        <div class="r-line"><span>A / D 快速交替</span><span class="dots"></span><b>62%</b></div>
+        <div class="r-line"><span>Q + 右键</span><span class="dots"></span><b>418 次</b></div>
+        <div class="r-line"><span>鼠标移动</span><span class="dots"></span><b>3.8 km</b></div>
+        <div class="r-line"><span>滚轮</span><span class="dots"></span><b>1,208 格</b></div>
+      </div>
+    </div>
+    <div class="week-strip">
+      <div class="module-label"><b>每日操作</b><span>MON — SUN</span></div>
+      <div class="week-bars">
+        <div class="wday"><b>1.4k</b><i style="height:48%"></i><span>一</span></div>
+        <div class="wday"><b>2.1k</b><i style="height:72%"></i><span>二</span></div>
+        <div class="wday"><b>1.8k</b><i style="height:62%"></i><span>三</span></div>
+        <div class="wday"><b>1.2k</b><i style="height:41%"></i><span>四</span></div>
+        <div class="wday"><b>2.3k</b><i style="height:80%"></i><span>五</span></div>
+        <div class="wday"><b>2.9k</b><i style="height:100%"></i><span>六</span></div>
+        <div class="wday"><b>1.1k</b><i style="height:37%"></i><span>日</span></div>
+      </div>
+    </div>
+    <div class="report-foot"><span>HANDPULSE · 本机统计 · 不含输入内容</span><b>WEEKLY / 07</b></div>
+  </section>
+  <div class="caption">B — EDITORIAL REPORT / 更像一份周报，适合社群分享或打印</div>
+
+  <!-- C -->
+  <section class="card receipt" id="receipt">
+    <div class="r-top"><span>HAND PULSE / TAPE</span><span>NO. 0007</span></div>
+    <div class="r-brand">手脉 / INPUT TAPE</div>
+    <div class="r-no">2026.11.10 — 11.16 · LOCAL ONLY</div>
+    <div class="r-rule"></div>
+    <div class="r-hero"><small>WEEKLY INPUT VOLUME</small><b>12,846</b><span>9h 18m 前台 · 1,835 次/天</span></div>
+    <div class="r-rule"></div>
+    <div class="r-line"><span>KEYS</span><span class="dots"></span><b>8,210</b></div>
+    <div class="r-line"><span>CLICKS</span><span class="dots"></span><b>4,636</b></div>
+    <div class="r-line"><span>MOUSE TRAVEL</span><span class="dots"></span><b>3.8 KM</b></div>
+    <div class="r-line"><span>A/D ALTERNATION</span><span class="dots"></span><b>62%</b></div>
+    <div class="r-line"><span>TOP PAIR</span><span class="dots"></span><b>Q + RMB 418</b></div>
+    <div class="r-rule"></div>
+    <div class="r-line"><span>KEYBOARD HEAT / 32 × 5</span></div>
+    <div class="r-grid" data-heat="receipt"></div>
+    <div class="r-keys"><div class="r-key">01 / W<b>1,284</b></div><div class="r-key">02 / A<b>986</b></div><div class="r-key">03 / D<b>921</b></div></div>
+    <div class="r-note">NO WINDOW TITLES<br>NO INPUT CONTENT<br>ALL DATA STAYS ON THIS DEVICE</div>
+    <div class="r-week">
+      <div class="r-line"><span>DAILY TAPE</span><span class="dots"></span><b>MON — SUN</b></div>
+      <div class="r-days">
+        <div class="r-day"><i style="height:48%"></i><span>一</span></div>
+        <div class="r-day"><i style="height:72%"></i><span>二</span></div>
+        <div class="r-day"><i style="height:62%"></i><span>三</span></div>
+        <div class="r-day"><i style="height:41%"></i><span>四</span></div>
+        <div class="r-day"><i style="height:80%"></i><span>五</span></div>
+        <div class="r-day"><i style="height:100%"></i><span>六</span></div>
+        <div class="r-day"><i style="height:37%"></i><span>日</span></div>
+      </div>
+    </div>
+    <div class="barcode"></div>
+    <div class="r-foot"><span>THANK YOU FOR PULSING</span><span class="r-stamp">LOCAL / PRIVATE</span></div>
+  </section>
+  <div class="caption">C — INPUT TAPE / 极简票据，适合技术社群、隐私优先场景</div>
+
+</div>
+<script>
+  const palettes = {
+    poster: ['rgba(76,141,255,', 'rgba(200,244,90,'],
+    report: ['rgba(17,18,20,', 'rgba(217,85,63,'],
+    receipt: ['rgba(236,235,230,', 'rgba(236,235,230,']
+  };
+  function fillHeat(el, cols, rows, mode) {
+    const total = cols * rows;
+    el.style.gridTemplateColumns = `repeat(${cols},1fr)`;
+    el.style.gridTemplateRows = `repeat(${rows},1fr)`;
+    for (let i=0;i<total;i++) {
+      const x=i%cols, y=Math.floor(i/cols);
+      const wave = Math.sin(x*0.7 + y*1.4) * .35 + Math.sin(x*.19 + y*.81) * .35;
+      const center = Math.max(0, 1 - Math.abs(x-cols*.43)/(cols*.55)) * Math.max(0, 1-Math.abs(y-rows*.55)/(rows*.8));
+      let v = Math.max(0, Math.min(1, .06 + wave*.35 + center*.9 + (i%17===0?.23:0)));
+      const [base, second] = palettes[mode];
+      const color = mode === 'report'
+        ? (v > .72 ? second + '.9)' : base + (0.07 + v*.72) + ')')
+        : base + (0.06 + v*.85) + ')';
+      const node=document.createElement('i');
+      node.style.background=color;
+      el.appendChild(node);
+    }
+  }
+  fillHeat(document.querySelector('[data-heat="poster"]'),32,6,'poster');
+  fillHeat(document.querySelector('[data-heat="report"]'),32,6,'report');
+  fillHeat(document.querySelector('[data-heat="receipt"]'),16,5,'receipt');
+</script>
+</body>
+</html>
+
+

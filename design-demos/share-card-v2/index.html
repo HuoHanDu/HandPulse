@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HandPulse 分享卡 · 布局 2 / 视觉 1</title>
+<style>
+  :root{
+    --ink:#f5f7fa; --muted:#8c96a4; --faint:#5f6b7a;
+    --blue:#4c8dff; --blue-soft:#9cc0ff; --lime:#c8f45a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:#111318;color:#fff;font-family:Inter,"Microsoft YaHei","Noto Sans SC",sans-serif;padding:32px}
+  h1{font-size:14px;font-weight:500;color:#8e98a6;margin:0 0 22px}
+  .stack{display:flex;flex-direction:column;gap:38px;align-items:center}
+  .card{
+    width:1080px;height:1440px;position:relative;overflow:hidden;flex:0 0 auto;
+    background:#05070b;color:var(--ink);padding:58px 64px 40px;display:flex;flex-direction:column;
+  }
+  .card:before{
+    content:"";position:absolute;inset:0;pointer-events:none;
+    background:
+      radial-gradient(75% 42% at 72% 0%,rgba(76,141,255,.20),transparent 68%),
+      radial-gradient(45% 28% at 5% 96%,rgba(200,244,90,.055),transparent 70%);
+  }
+  .card>*{position:relative}
+  .top{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:1px solid rgba(255,255,255,.14);padding-bottom:18px}
+  .brand{font-size:22px;font-weight:600;letter-spacing:-.04em}
+  .brand small{font-size:9px;letter-spacing:.24em;color:var(--muted);margin-left:12px;font-weight:400}
+  .period{font-size:10px;line-height:1.8;text-align:right;color:var(--muted);letter-spacing:.08em}
+  .kicker{font-size:9px;letter-spacing:.22em;color:var(--lime);text-transform:uppercase}
+  .hero{display:grid;grid-template-columns:1.25fr .75fr;gap:52px;padding:46px 0 28px;border-bottom:1px solid rgba(255,255,255,.14)}
+  .metric-stack{display:flex;flex-direction:column;gap:26px}
+  .metric .kicker{margin-bottom:10px;color:var(--muted)}
+  .metric strong{display:block;font-family:"Cascadia Mono","JetBrains Mono",Consolas,monospace;font-weight:500;letter-spacing:-.08em;line-height:.82}
+  .metric.keys strong{font-size:112px}
+  .metric.time strong{font-size:88px;color:#dfe7f0}
+  .metric .unit{font-family:Inter,"Microsoft YaHei",sans-serif;font-size:17px;color:var(--muted);letter-spacing:0;margin-left:12px;font-weight:400}
+  .side-notes{display:flex;flex-direction:column;border-left:1px solid rgba(255,255,255,.12);padding-left:28px}
+  .sn{padding:12px 0;border-bottom:1px solid rgba(255,255,255,.09)}
+  .sn:first-child{padding-top:0}
+  .sn:last-child{border-bottom:0}
+  .sn span{display:block;font-size:9px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase;margin-bottom:6px}
+  .sn b{font-family:"Cascadia Mono","JetBrains Mono",Consolas,monospace;font-size:18px;font-weight:400;letter-spacing:-.02em}
+  .sn b small{font-family:Inter,"Microsoft YaHei",sans-serif;font-size:10px;color:var(--muted);margin-left:4px;letter-spacing:0}
+  .main{flex:0 0 auto;min-height:0;padding-top:26px}
+  .module-head{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px;font-size:9px;letter-spacing:.18em;color:var(--muted);text-transform:uppercase}
+  .module-head b{font-size:11px;letter-spacing:.04em;color:var(--ink);font-weight:500;text-transform:none}
+  .heat{display:grid;grid-template-columns:repeat(32,1fr);grid-template-rows:repeat(6,1fr);gap:3px;height:132px}
+  .heat i{display:block;border-radius:2px;background:rgba(255,255,255,.055)}
+  .with-apps .heat{height:116px}
+  .heat-wrap{width:100%}
+  .with-apps .heat-row{display:grid;grid-template-columns:1.55fr .75fr;gap:40px}
+  .without-apps .heat{width:100%}
+  .rank{display:flex;flex-direction:column;gap:12px;padding-top:2px}
+  .rank-row{display:grid;grid-template-columns:22px 1fr 58px;gap:10px;align-items:center;font-size:12px}
+  .rank-row em{font-style:normal;color:var(--faint);font-size:9px;font-family:"Cascadia Mono",Consolas,monospace}
+  .rank-row b{font-family:"Cascadia Mono",Consolas,monospace;font-size:12px;font-weight:400;text-align:right}
+  .rank-bar{height:3px;background:rgba(255,255,255,.09);margin-top:6px}
+  .rank-bar span{display:block;height:100%;background:var(--blue)}
+  .bottom-row{display:grid;grid-template-columns:1fr 1fr;gap:40px;margin-top:28px;border-top:1px solid rgba(255,255,255,.14);padding-top:20px}
+  .habit-line{display:flex;justify-content:space-between;gap:12px;font-size:11px;line-height:2.1;color:#b8c1cc}
+  .habit-line b{color:#fff;font-weight:400;font-family:"Cascadia Mono",Consolas,monospace;white-space:nowrap}
+  .habit-line i{flex:1;border-bottom:1px dotted #343b45;margin-bottom:6px}
+  .app-bars{display:grid;grid-template-columns:1fr 1fr;gap:0 34px}
+  .app-row{display:grid;grid-template-columns:1fr 52px;gap:9px;align-items:center;font-size:10px;margin-top:8px;color:#cdd4dd}
+  .app-row i{display:block;height:4px;background:rgba(255,255,255,.09);margin-top:4px}
+  .app-row i b{display:block;height:100%;background:var(--blue)}
+  .app-row em{font-style:normal;text-align:right;font-family:"Cascadia Mono",Consolas,monospace;font-size:9px;color:var(--muted)}
+  .devices{margin-top:22px;border-top:1px solid rgba(255,255,255,.14);padding-top:16px;display:grid;grid-template-columns:1fr 1fr;gap:34px}
+  .dev-label{font-size:9px;letter-spacing:.18em;color:var(--muted);text-transform:uppercase;margin-bottom:7px}
+  .dev-main{font-family:"Cascadia Mono",Consolas,monospace;font-size:13px;color:#e8edf4}
+  .dev-sub{font-size:9px;color:var(--faint);line-height:1.7;margin-top:5px}
+  .dev-sub b{color:#aeb8c5;font-weight:400}
+  .dev-empty{font-size:9px;color:var(--faint);font-style:normal}
+  .week{margin-top:20px;border-top:1px solid rgba(255,255,255,.14);padding-top:16px}
+  .week-bars{display:grid;grid-template-columns:repeat(7,1fr);gap:14px;height:104px;align-items:end;margin-top:10px}
+  .wday{height:100%;display:flex;flex-direction:column;justify-content:flex-end;gap:5px}
+  .wday i{display:block;background:rgba(76,141,255,.5);border-top:1px solid #4c8dff}
+  .wday b{font-family:"Cascadia Mono",Consolas,monospace;font-size:9px;font-weight:400;color:#b9c4d1;text-align:center}
+  .wday span{font-size:8px;color:#697687;letter-spacing:.1em;text-align:center}
+  .week-note{display:flex;justify-content:space-between;margin-top:12px;font-size:9px;color:#788595;letter-spacing:.05em}
+  .week-note b{color:#aeb9c6;font-weight:400}  .devices{margin-top:20px;border-top:1px solid rgba(255,255,255,.14);padding-top:16px;display:grid;grid-template-columns:1fr 1fr;gap:34px}
+  .device-panel{min-width:0}
+  .dev-kpis{display:flex;gap:15px;align-items:baseline;flex-wrap:wrap;margin:10px 0 12px}
+  .dev-kpis span{font-size:10px;color:#8d99a7}
+  .dev-kpis b{font-family:"Cascadia Mono",Consolas,monospace;font-size:16px;color:#f1f4f8;font-weight:400;letter-spacing:-.03em;margin-right:3px}
+  .mouse-grid{display:grid;grid-template-columns:repeat(32,1fr);grid-template-rows:repeat(9,1fr);gap:2px;height:82px;margin:2px 0 12px}
+  .mouse-grid i{background:rgba(76,141,255,.08);display:block;border-radius:1px}
+  .mouse-bars{display:flex;flex-direction:column;gap:5px}
+  .mb{display:grid;grid-template-columns:34px 1fr 44px;gap:8px;align-items:center;font-size:9px;color:#8492a1}
+  .mb i{display:block;height:3px;background:rgba(255,255,255,.09)}
+  .mb i b{display:block;height:100%;background:rgba(76,141,255,.8)}
+  .mb em{font-style:normal;font-family:"Cascadia Mono",Consolas,monospace;font-size:9px;color:#b4bfcb;text-align:right}
+  .pad-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0 12px;margin-top:4px}
+  .pad-item{display:flex;flex-direction:column;gap:3px;padding:7px 0 6px;border-top:1px solid rgba(255,255,255,.09)}
+  .pad-item span{font-size:9px;color:#8a97a5}
+  .pad-item b{font-family:"Cascadia Mono",Consolas,monospace;font-size:13px;font-weight:400;color:#e6edf4}
+  .pad-item i{display:block;height:2px;background:rgba(255,255,255,.08);margin-top:2px}
+  .pad-item i b{display:block;height:100%;background:rgba(200,244,90,.65)}
+  .pad-note{font-size:8px;color:#697687;letter-spacing:.05em;margin-top:9px}  .foot{margin-top:auto;display:flex;justify-content:space-between;gap:20px;border-top:1px solid rgba(255,255,255,.12);padding-top:14px;font-size:9px;color:var(--faint);letter-spacing:.06em}
+  .foot b{color:#8f9baa;font-weight:400}
+  .caption{width:1080px;color:#7e8895;font-size:11px;letter-spacing:.06em;margin-top:-20px}
+  @media(max-width:1150px){body{zoom:.72;padding:16px}}
+</style>
+</head>
+<body>
+<h1>HANDPULSE / 分享卡 · 视觉 1 × 布局 2 · demo data</h1>
+<div class="stack">
+
+  <!-- DEFAULT: no app distribution -->
+  <section class="card without-apps" id="card-default">
+    <div class="top">
+      <div class="brand">手脉 <small>HANDPULSE</small></div>
+      <div class="period">2026.11.10 — 11.16<br>近 7 天 · 本机统计</div>
+    </div>
+
+    <div class="hero">
+      <div class="metric-stack">
+        <div class="metric keys">
+          <div class="kicker">按键次数</div>
+          <strong>8,210</strong>
+        </div>
+        <div class="metric time">
+          <div class="kicker">使用时长</div>
+          <strong>9h 18m<span class="unit">前台活跃</span></strong>
+        </div>
+      </div>
+      <div class="side-notes">
+        <div class="sn"><span>总操作</span><b>12,846<small>次</small></b></div>
+        <div class="sn"><span>平均 / 天</span><b>1,835<small>次</small></b></div>
+        <div class="sn"><span>峰值</span><b>250<small>APM</small></b></div>
+        <div class="sn"><span>活跃天数</span><b>7<small>/ 7</small></b></div>
+      </div>
+    </div>
+
+    <div class="main">
+      <div class="module-head"><b>键盘热区</b><span>32 × 6 / 按次数着色</span></div>
+      <div class="heat" data-heat="default"></div>
+
+      <div class="bottom-row">
+        <div>
+          <div class="module-head"><b>高频键位</b><span>TOP 3</span></div>
+          <div class="rank">
+            <div class="rank-row"><em>01</em><div>W<div class="rank-bar"><span style="width:100%"></span></div></div><b>1,284</b></div>
+            <div class="rank-row"><em>02</em><div>A<div class="rank-bar"><span style="width:77%"></span></div></div><b>986</b></div>
+            <div class="rank-row"><em>03</em><div>D<div class="rank-bar"><span style="width:72%"></span></div></div><b>921</b></div>
+          </div>
+        </div>
+        <div>
+          <div class="module-head"><b>操作习惯</b><span>UNORDERED PAIRS</span></div>
+          <div class="habit-line"><span>A / D 快速交替</span><i></i><b>62%</b></div>
+          <div class="habit-line"><span>Q + 右键</span><i></i><b>418 次</b></div>
+          <div class="habit-line"><span>W + Space</span><i></i><b>236 次</b></div>
+        </div>
+      </div>
+
+      <div class="devices">
+        <div class="device-panel">
+          <div class="module-head"><b>鼠标</b><span>MOUSE / 点击热区</span></div>
+          <div class="dev-kpis"><span><b>4,636</b>次点击</span><span><b>3.8</b>km</span><span><b>1,208</b>滚轮</span></div>
+          <div class="mouse-grid" data-heat="mouse" data-cols="32" data-rows="9"></div>
+          <div class="mouse-bars">
+            <div class="mb"><span>左键</span><i><b style="width:100%"></b></i><em>3,120</em></div>
+            <div class="mb"><span>右键</span><i><b style="width:41%"></b></i><em>1,280</em></div>
+            <div class="mb"><span>中键</span><i><b style="width:4%"></b></i><em>120</em></div>
+            <div class="mb"><span>侧键</span><i><b style="width:4%"></b></i><em>116</em></div>
+          </div>
+        </div>
+        <div class="device-panel">
+          <div class="module-head"><b>手柄</b><span>GAMEPAD / 按键频次</span></div>
+          <div class="dev-kpis"><span><b>1,240</b>次按键</span><span><b>8</b>个键位</span></div>
+          <div class="pad-grid">
+            <div class="pad-item"><span>A</span><b>360</b><i><b style="width:100%"></b></i></div>
+            <div class="pad-item"><span>B</span><b>280</b><i><b style="width:78%"></b></i></div>
+            <div class="pad-item"><span>X</span><b>200</b><i><b style="width:56%"></b></i></div>
+            <div class="pad-item"><span>Y</span><b>150</b><i><b style="width:42%"></b></i></div>
+            <div class="pad-item"><span>LB</span><b>80</b><i><b style="width:22%"></b></i></div>
+            <div class="pad-item"><span>RB</span><b>60</b><i><b style="width:17%"></b></i></div>
+            <div class="pad-item"><span>RT</span><b>60</b><i><b style="width:17%"></b></i></div>
+            <div class="pad-item"><span>LT</span><b>50</b><i><b style="width:14%"></b></i></div>
+          </div>
+          <div class="pad-note">摇杆 / 扳机目前仅实时显示，不进入历史</div>
+        </div>
+      </div>
+      <div class="week">
+        <div class="module-head"><b>本周节奏</b><span>每日按键次数</span></div>
+        <div class="week-bars">
+          <div class="wday"><b>1.4k</b><i style="height:48%"></i><span>一</span></div>
+          <div class="wday"><b>2.1k</b><i style="height:72%"></i><span>二</span></div>
+          <div class="wday"><b>1.8k</b><i style="height:62%"></i><span>三</span></div>
+          <div class="wday"><b>1.2k</b><i style="height:41%"></i><span>四</span></div>
+          <div class="wday"><b>2.3k</b><i style="height:80%"></i><span>五</span></div>
+          <div class="wday"><b>2.9k</b><i style="height:100%"></i><span>六</span></div>
+          <div class="wday"><b>1.1k</b><i style="height:37%"></i><span>日</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="foot"><span>只记录按键次数与操作量 · 不含输入内容 · 不含窗口标题</span><b>HANDPULSE / 07</b></div>
+  </section>
+  <div class="caption">默认：应用分布关闭 → 热力图全宽；高频键位下移，与操作习惯并排；鼠标/手柄为可选设备行</div>
+
+  <!-- WITH APPS -->
+  <section class="card with-apps" id="card-apps">
+    <div class="top">
+      <div class="brand">手脉 <small>HANDPULSE</small></div>
+      <div class="period">2026.11.10 — 11.16<br>近 7 天 · 本机统计</div>
+    </div>
+
+    <div class="hero">
+      <div class="metric-stack">
+        <div class="metric keys"><div class="kicker">按键次数</div><strong>8,210</strong></div>
+        <div class="metric time"><div class="kicker">使用时长</div><strong>9h 18m<span class="unit">前台活跃</span></strong></div>
+      </div>
+      <div class="side-notes">
+        <div class="sn"><span>总操作</span><b>12,846<small>次</small></b></div>
+        <div class="sn"><span>平均 / 天</span><b>1,835<small>次</small></b></div>
+        <div class="sn"><span>峰值</span><b>250<small>APM</small></b></div>
+        <div class="sn"><span>活跃天数</span><b>7<small>/ 7</small></b></div>
+      </div>
+    </div>
+
+    <div class="main">
+      <div class="heat-row">
+        <div>
+          <div class="module-head"><b>键盘热区</b><span>32 × 6 / 按次数着色</span></div>
+          <div class="heat" data-heat="apps"></div>
+        </div>
+        <div>
+          <div class="module-head"><b>高频键位</b><span>TOP 3</span></div>
+          <div class="rank">
+            <div class="rank-row"><em>01</em><div>W<div class="rank-bar"><span style="width:100%"></span></div></div><b>1,284</b></div>
+            <div class="rank-row"><em>02</em><div>A<div class="rank-bar"><span style="width:77%"></span></div></div><b>986</b></div>
+            <div class="rank-row"><em>03</em><div>D<div class="rank-bar"><span style="width:72%"></span></div></div><b>921</b></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="bottom-row">
+        <div>
+          <div class="module-head"><b>应用分布</b><span>可选 / 默认关闭</span></div>
+          <div class="app-bars">
+            <div>
+              <div class="app-row"><div>League of Legends<div><i><b style="width:78%"></b></i></div></div><em>3h12m</em></div>
+              <div class="app-row"><div>Chrome<div><i><b style="width:52%"></b></i></div></div><em>2h40m</em></div>
+              <div class="app-row"><div>Code<div><i><b style="width:29%"></b></i></div></div><em>1h28m</em></div>
+            </div>
+          </div>
+        </div>
+        <div>
+          <div class="module-head"><b>操作习惯</b><span>UNORDERED PAIRS</span></div>
+          <div class="habit-line"><span>A / D 快速交替</span><i></i><b>62%</b></div>
+          <div class="habit-line"><span>Q + 右键</span><i></i><b>418 次</b></div>
+          <div class="habit-line"><span>W + Space</span><i></i><b>236 次</b></div>
+        </div>
+      </div>
+
+      <div class="devices">
+        <div class="device-panel">
+          <div class="module-head"><b>鼠标</b><span>MOUSE / 点击热区</span></div>
+          <div class="dev-kpis"><span><b>4,636</b>次点击</span><span><b>3.8</b>km</span><span><b>1,208</b>滚轮</span></div>
+          <div class="mouse-grid" data-heat="mouse" data-cols="32" data-rows="9"></div>
+          <div class="mouse-bars">
+            <div class="mb"><span>左键</span><i><b style="width:100%"></b></i><em>3,120</em></div>
+            <div class="mb"><span>右键</span><i><b style="width:41%"></b></i><em>1,280</em></div>
+            <div class="mb"><span>中键</span><i><b style="width:4%"></b></i><em>120</em></div>
+            <div class="mb"><span>侧键</span><i><b style="width:4%"></b></i><em>116</em></div>
+          </div>
+        </div>
+        <div class="device-panel">
+          <div class="module-head"><b>手柄</b><span>GAMEPAD / 按键频次</span></div>
+          <div class="dev-kpis"><span><b>1,240</b>次按键</span><span><b>8</b>个键位</span></div>
+          <div class="pad-grid">
+            <div class="pad-item"><span>A</span><b>360</b><i><b style="width:100%"></b></i></div>
+            <div class="pad-item"><span>B</span><b>280</b><i><b style="width:78%"></b></i></div>
+            <div class="pad-item"><span>X</span><b>200</b><i><b style="width:56%"></b></i></div>
+            <div class="pad-item"><span>Y</span><b>150</b><i><b style="width:42%"></b></i></div>
+            <div class="pad-item"><span>LB</span><b>80</b><i><b style="width:22%"></b></i></div>
+            <div class="pad-item"><span>RB</span><b>60</b><i><b style="width:17%"></b></i></div>
+            <div class="pad-item"><span>RT</span><b>60</b><i><b style="width:17%"></b></i></div>
+            <div class="pad-item"><span>LT</span><b>50</b><i><b style="width:14%"></b></i></div>
+          </div>
+          <div class="pad-note">摇杆 / 扳机目前仅实时显示，不进入历史</div>
+        </div>
+      </div>
+      <div class="week">
+        <div class="module-head"><b>本周节奏</b><span>每日按键次数</span></div>
+        <div class="week-bars">
+          <div class="wday"><b>1.4k</b><i style="height:48%"></i><span>一</span></div>
+          <div class="wday"><b>2.1k</b><i style="height:72%"></i><span>二</span></div>
+          <div class="wday"><b>1.8k</b><i style="height:62%"></i><span>三</span></div>
+          <div class="wday"><b>1.2k</b><i style="height:41%"></i><span>四</span></div>
+          <div class="wday"><b>2.3k</b><i style="height:80%"></i><span>五</span></div>
+          <div class="wday"><b>2.9k</b><i style="height:100%"></i><span>六</span></div>
+          <div class="wday"><b>1.1k</b><i style="height:37%"></i><span>日</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="foot"><span>只记录按键次数与操作量 · 不含输入内容 · 不含窗口标题</span><b>HANDPULSE / 07</b></div>
+  </section>
+  <div class="caption">应用分布开启：热力图收窄，高频键位回到右侧；应用分布与操作习惯并排</div>
+
+</div>
+<script>
+  function heat(el, cols, rows){
+    for(let i=0;i<cols*rows;i++){
+      const x=i%cols,y=Math.floor(i/cols);
+      const wave=Math.sin(x*.7+y*1.35)*.32+Math.sin(x*.19+y*.81)*.3;
+      const center=Math.max(0,1-Math.abs(x-cols*.43)/(cols*.58))*Math.max(0,1-Math.abs(y-rows*.52)/(rows*.85));
+      const v=Math.max(.02,Math.min(1,.05+wave*.35+center*.92));
+      const n=document.createElement('i');
+      n.style.background='rgba(76,141,255,'+(0.05+v*.88).toFixed(2)+')';
+      el.appendChild(n);
+    }
+  }
+  document.querySelectorAll('[data-heat]').forEach(el=>heat(el,Number(el.dataset.cols||32),Number(el.dataset.rows||6)));
+</script>
+</body>
+</html>
+
+
+
+
+
+
+

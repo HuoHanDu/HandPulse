@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 441 383" role="img" aria-label="Xbox controller aligned draft">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a313a"/><stop offset=".55" stop-color="#1a1f26"/><stop offset="1" stop-color="#0d1014"/>
+    </linearGradient>
+    <linearGradient id="cap" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a4450"/><stop offset="1" stop-color="#171c22"/></linearGradient>
+    <radialGradient id="well" cx="50%" cy="42%" r="60%"><stop offset="0" stop-color="#11151a"/><stop offset="1" stop-color="#07090c"/></radialGradient>
+    <filter id="sh" x="-25%" y="-25%" width="150%" height="160%"><feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#000" flood-opacity=".75"/></filter>
+  </defs>
+
+  <!-- trigger / shoulder -->
+  <g>
+    <rect x="119" y="52" width="60" height="10" rx="5" fill="#101419" stroke="#38424d"/>
+    <rect x="264" y="52" width="60" height="10" rx="5" fill="#101419" stroke="#38424d"/>
+    <path d="M116 66h44v17h-44c-4 0-7-3-7-7v-3c0-4 3-7 7-7Z" fill="#20262e" stroke="#3d4854"/>
+    <path d="M281 66h44c4 0 7 3 7 7v3c0 4-3 7-7 7h-44Z" fill="#20262e" stroke="#3d4854"/>
+    <text x="138" y="79" text-anchor="middle" font-family="Inter,sans-serif" font-size="9" fill="#9aa6b4">LB</text>
+    <text x="303" y="79" text-anchor="middle" font-family="Inter,sans-serif" font-size="9" fill="#9aa6b4">RB</text>
+  </g>
+
+  <!-- body silhouette (own path, original control coordinates) -->
+  <path d="M164 92h112c35 0 62 17 76 48l34 92c10 27-2 55-30 62-25 6-43-12-57-36l-18-30c-9-14-22-22-43-22h-44c-21 0-34 8-43 22l-18 30c-14 24-32 42-57 36-28-7-40-35-30-62l34-92c14-31 41-48 76-48Z"
+        fill="url(#body)" stroke="#3a4551" stroke-width="2.2" filter="url(#sh)"/>
+  <path d="M174 102c18-14 46-20 76-20h21c30 0 58 6 76 20" fill="none" stroke="#566372" stroke-width="1.2" opacity=".55"/>
+
+  <!-- left stick 113,160 -->
+  <g>
+    <circle cx="113" cy="160" r="37.5" fill="url(#well)" stroke="#35404b" stroke-width="1.8"/>
+    <circle cx="113" cy="160" r="28" fill="url(#cap)" stroke="#566273" stroke-width="1.4"/>
+    <circle cx="113" cy="160" r="22" fill="#1e252e" stroke="#3c4753"/>
+    <circle cx="113" cy="160" r="10" fill="#2c3540"/>
+    <path d="M101 146c4-3 10-4 16-2" fill="none" stroke="#7d8b9b" stroke-width="1.3" opacity=".5" stroke-linecap="round"/>
+  </g>
+  <text x="113" y="207" text-anchor="middle" font-family="Inter,sans-serif" font-size="8" fill="#75818f">左摇杆</text>
+
+  <!-- right stick 278,238 -->
+  <g>
+    <circle cx="278" cy="238" r="37.5" fill="url(#well)" stroke="#35404b" stroke-width="1.8"/>
+    <circle cx="278" cy="238" r="28" fill="url(#cap)" stroke="#566273" stroke-width="1.4"/>
+    <circle cx="278" cy="238" r="22" fill="#1e252e" stroke="#3c4753"/>
+    <circle cx="278" cy="238" r="10" fill="#2c3540"/>
+    <path d="M266 224c4-3 10-4 16-2" fill="none" stroke="#7d8b9b" stroke-width="1.3" opacity=".5" stroke-linecap="round"/>
+  </g>
+  <text x="278" y="285" text-anchor="middle" font-family="Inter,sans-serif" font-size="8" fill="#75818f">右摇杆</text>
+
+  <!-- dpad 166,238 -->
+  <g filter="url(#sh)">
+    <rect x="159" y="211" width="14" height="20" rx="2" fill="#20262e" stroke="#46515d"/>
+    <rect x="159" y="239" width="14" height="20" rx="2" fill="#20262e" stroke="#46515d"/>
+    <rect x="142" y="228" width="20" height="14" rx="2" fill="#20262e" stroke="#46515d"/>
+    <rect x="170" y="228" width="20" height="14" rx="2" fill="#20262e" stroke="#46515d"/>
+    <rect x="159" y="228" width="14" height="14" fill="#20262e"/>
+    <circle cx="166" cy="238" r="2.2" fill="#0d1115"/>
+  </g>
+
+  <!-- face buttons 329,160 -->
+  <g font-family="Inter,sans-serif" font-size="10" font-weight="600" text-anchor="middle">
+    <g><circle cx="329" cy="140" r="13" fill="#14181e" stroke="#c8a84e" stroke-width="1.6"/><text x="329" y="144" fill="#d9ba62">Y</text></g>
+    <g><circle cx="310" cy="162" r="13" fill="#14181e" stroke="#4b8dd8" stroke-width="1.6"/><text x="310" y="166" fill="#6ba7ee">X</text></g>
+    <g><circle cx="348" cy="161" r="13" fill="#14181e" stroke="#d85b5b" stroke-width="1.6"/><text x="348" y="165" fill="#ec7373">B</text></g>
+    <g><circle cx="330" cy="181" r="13" fill="#14181e" stroke="#4fbf8f" stroke-width="1.6"/><text x="330" y="185" fill="#68d5a5">A</text></g>
+  </g>
+
+  <!-- home 220.5,125 -->
+  <g>
+    <circle cx="220.5" cy="125" r="16" fill="#11151a" stroke="#3d4a58"/>
+    <path d="M220.5 117l5 7-5 7-5-7Z" fill="#2997ff" opacity=".9"/>
+  </g>
+  <text x="220.5" y="150" text-anchor="middle" font-family="Inter,sans-serif" font-size="7" fill="#687482" letter-spacing="1">HOME</text>
+
+  <!-- back/start 188/253,162 -->
+  <g>
+    <circle cx="188" cy="162" r="10" fill="#1a2027" stroke="#3b4652"/>
+    <circle cx="253" cy="162" r="10" fill="#1a2027" stroke="#3b4652"/>
+    <path d="M183 162h10M188 157v10" stroke="#7c8896" stroke-width="1.4" opacity=".7"/>
+    <path d="M249 158h8M249 163h8M249 167h8" stroke="#7c8896" stroke-width="1.4" opacity=".7"/>
+  </g>
+</svg>

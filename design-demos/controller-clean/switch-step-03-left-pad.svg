@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 250" width="400" height="250">
+  <!-- HandPulse · Switch Joy-Con 重画
+       Step 01：壳体 70×200（外圆角 r32）
+       Step 02：肩键 ZL/L、ZR/R
+       Step 03：左按键区 —— 摇杆 / 方向四圆 / 截屏键 / 减号 -->
+  <path d="M75,57 C75,37 87,25 107,25 L145,25 L145,225 L107,225 C87,225 75,213 75,193 Z" fill="#0b6574"/>
+  <path d="M325,57 C325,37 313,25 293,25 L255,25 L255,225 L293,225 C313,225 325,213 325,193 Z" fill="#8d3933"/>
+  <g stroke="#3c434e" stroke-width="8" fill="none" stroke-linecap="round"><path d="M70,64 C70,40 85,21 110,21"/><path d="M116,21 L141,21"/><path d="M330,64 C330,40 315,21 290,21"/><path d="M284,21 L259,21"/></g>
+
+  <!-- 左 Joy-Con 按键区：摇杆 (110,85) / 方向四圆 (110,155)±17 / 截屏 (120,195) / 减号 (119,43) -->
+  <g id="leftStick">
+    <circle cx="110" cy="85" r="18" fill="#111419" stroke="#343b45" stroke-width="2"/>
+    <circle cx="110" cy="85" r="14" fill="#3c434e" stroke="#161a20" stroke-width="2"/>
+    <circle cx="110" cy="85" r="10" fill="none" stroke="rgba(255,255,255,0.06)" stroke-width="2"/>
+  </g>
+  <g id="dpadButtons" fill="#3c434e">
+    <circle cx="110" cy="138" r="7"/>
+    <circle cx="93"  cy="155" r="7"/>
+    <circle cx="127" cy="155" r="7"/>
+    <circle cx="110" cy="172" r="7"/>
+  </g>
+  <rect id="capture" x="120" y="195" width="10" height="10" rx="2" fill="#3c434e"/>
+  <rect id="minus" x="119" y="43" width="12" height="4" rx="1" fill="#3c434e"/>
+</svg>

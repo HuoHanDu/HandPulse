@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#000;color:#f5f5f7;font-family:Inter,"Noto Sans SC",system-ui,sans-serif;padding:24px}
+  .wrap{max-width:1150px;margin:0 auto;display:grid;grid-template-columns:minmax(0,1fr) 344px;gap:16px}
+  .card{border:1px solid rgba(255,255,255,.09);border-radius:14px;background:radial-gradient(ellipse at 50% 38%,#15191e 0%,#090a0c 76%);padding:16px}
+  .head{display:flex;align-items:center;gap:10px;margin-bottom:4px}
+  .dot{width:7px;height:7px;border-radius:50%;background:#2997ff;box-shadow:0 0 10px #2997ff}
+  .title{font-size:14px;font-weight:600}
+  .sub{font-size:11px;color:#7e8894;margin-left:auto;font-family:"JetBrains Mono",monospace}
+  .stage{position:relative;width:min(100%,520px);margin:0 auto;aspect-ratio:400/250}
+  .stage svg{position:absolute;inset:0;width:100%;height:100%}
+  .duo{display:grid;grid-template-columns:1.15fr 1fr;gap:10px;max-width:520px;margin:12px auto 0}
+  .box{border:1px solid rgba(255,255,255,.06);border-radius:10px;background:#0a0b0d;padding:8px 10px}
+  .box svg{display:block;width:100%;height:auto}
+  .cap{font-size:10.5px;color:#8e8e93;margin-top:6px;text-align:center}
+  h3{font-size:12px;margin:0 0 8px;color:#c7c7cc;font-weight:600}
+  .note{font-size:11.5px;line-height:1.72;color:#9aa6b4}
+  .note b{color:#69b6ff;font-weight:500}
+  .k{font-family:"JetBrains Mono",monospace;font-size:10.5px;color:#c7d2df}
+  ul{margin:8px 0 0;padding-left:16px} li{margin:5px 0}
+</style></head><body>
+<div class="wrap">
+  <div class="card">
+    <div class="head"><span class="dot"></span><span class="title">Switch Step 02 · 肩键</span><span class="sub">ZL / L · ZR / R</span></div>
+    <div class="stage">
+      <svg viewBox="0 0 400 250">
+        <path d="M75,57 C75,37 87,25 107,25 L145,25 L145,225 L107,225 C87,225 75,213 75,193 Z" fill="#0b6574"/><path d="M325,57 C325,37 313,25 293,25 L255,25 L255,225 L293,225 C313,225 325,213 325,193 Z" fill="#8d3933"/><g stroke="#3c434e" stroke-width="8" fill="none" stroke-linecap="round"><path d="M70,64 C70,40 85,21 110,21"/><path d="M116,21 L141,21"/><path d="M330,64 C330,40 315,21 290,21"/><path d="M284,21 L259,21"/></g>
+      </svg>
+    </div>
+    <div class="duo">
+      <div class="box">
+<svg viewBox="58 8 100 84">
+  <path d="M75,57 C75,37 87,25 107,25 L145,25 L145,225 L107,225 C87,225 75,213 75,193 Z" fill="#0b6574"/>
+  <g stroke="#3c434e" stroke-width="8" fill="none" stroke-linecap="round"><path d="M70,64 C70,40 85,21 110,21"/><path d="M116,21 L141,21"/><path d="M330,64 C330,40 315,21 290,21"/><path d="M284,21 L259,21"/></g>
+  <g stroke="#2997ff" stroke-width=".5" fill="none">
+    
+    
+  </g>
+  <g fill="#7fb4e8" font-family="'JetBrains Mono',monospace" font-size="3.4">
+    <text x="84" y="13">ZL</text>
+    <text x="124" y="13">L</text>
+    <text x="60" y="80" fill="#78869a">壳体</text>
+  </g>
+</svg><div class="cap">左上手柄顶：ZL 包住圆角，L 是平的那一段</div></div>
+      <div class="box">
+<svg viewBox="0 0 400 250">
+  <path d="M60,65 C60,35 70,25 100,25 L130,25 L130,225 L100,225 C70,225 60,215 60,185 Z" fill="#0b6574"/><path d="M310,65 C310,35 300,25 270,25 L240,25 L240,225 L270,225 C300,225 310,215 310,185 Z" fill="#8d3933"/>
+  <path d="M60,55 C60,35 70,25 90,25 L90,19 C65,19 54,30 54,55 Z" fill="#3c434e"/><path d="M94,19 L126,19 L126,25 L94,25 Z" fill="#3c434e"/>
+  <path d="M310,55 C310,35 300,25 280,25 L280,19 C305,19 316,30 316,55 Z" fill="#3c434e"/><path d="M306,19 L274,19 L274,25 L306,25 Z" fill="#3c434e"/>
+</svg><div class="cap">原图的四个肩键块</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>这一步做了什么</h3>
+    <div class="note">
+      <p>肩键不再是“贴在顶上的小方块”，改成<b>贴着壳体外缘的一圈粗边</b>（8px 圆头描边，向外偏 4）。这样它天然跟着壳的圆角走，不会像原图那样出现直角和壳对不齐的缝。</p>
+      <ul>
+        <li><b>ZL</b>：从左侧边 <span class="k">(70,64)</span> 绕过左上圆角到顶边 <span class="k">(110,21)</span></li>
+        <li><b>L</b>：顶边平段 <span class="k">116 → 141</span>（y=21）</li>
+        <li><b>ZR / R</b>：以 x=200 镜像</li>
+        <li>颜色 <span class="k">#3c434e</span>，描边宽 8、圆头</li>
+      </ul>
+      <p style="margin-top:10px">原图的肩键是两块独立 shape（一块包角、一块平条），坐标是手摆在 <span class="k">translate</span> 局部系里的，边缘是直角，和壳的圆角之间会露缝。新版用描边，圆角和接缝自然连上。</p>
+      <p style="margin-top:8px">ZL 和 L 之间留了 6 的小缝（<span class="k">110 → 116</span>），能看出是两个键。</p>
+      <p style="margin-top:12px;color:#7d8a99">下一步：左半边按键区（摇杆 + 方向 4 圆 + 截屏键）。</p>
+    </div>
+  </div>
+</div>
+</body></html>

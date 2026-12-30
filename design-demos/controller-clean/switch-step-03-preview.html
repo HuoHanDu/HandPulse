@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#000;color:#f5f5f7;font-family:Inter,"Noto Sans SC",system-ui,sans-serif;padding:24px}
+  .wrap{max-width:1150px;margin:0 auto;display:grid;grid-template-columns:minmax(0,1fr) 344px;gap:16px}
+  .card{border:1px solid rgba(255,255,255,.09);border-radius:14px;background:radial-gradient(ellipse at 50% 38%,#15191e 0%,#090a0c 76%);padding:16px}
+  .head{display:flex;align-items:center;gap:10px;margin-bottom:4px}
+  .dot{width:7px;height:7px;border-radius:50%;background:#2997ff;box-shadow:0 0 10px #2997ff}
+  .title{font-size:14px;font-weight:600}
+  .sub{font-size:11px;color:#7e8894;margin-left:auto;font-family:"JetBrains Mono",monospace}
+  .stage{position:relative;width:min(100%,520px);margin:0 auto;aspect-ratio:400/250}
+  .stage svg{position:absolute;inset:0;width:100%;height:100%}
+  .duo{display:grid;grid-template-columns:1fr 1fr;gap:10px;max-width:520px;margin:12px auto 0}
+  .box{border:1px solid rgba(255,255,255,.06);border-radius:10px;background:#0a0b0d;padding:8px 10px;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:330px}
+  .box svg{display:block;height:290px;width:auto;max-width:100%}
+  .cap{font-size:10.5px;color:#8e8e93;margin-top:6px;text-align:center}
+  h3{font-size:12px;margin:0 0 8px;color:#c7c7cc;font-weight:600}
+  .note{font-size:11.5px;line-height:1.72;color:#9aa6b4}
+  .note b{color:#69b6ff;font-weight:500}
+  .k{font-family:"JetBrains Mono",monospace;font-size:10.5px;color:#c7d2df}
+  ul{margin:8px 0 0;padding-left:16px} li{margin:5px 0}
+  table{width:100%;border-collapse:collapse;margin-top:8px;font-size:10.5px}
+  th,td{text-align:left;padding:5px 6px;border-bottom:1px solid rgba(255,255,255,.06);color:#9aa6b4}
+  th{color:#6f7b88;font-weight:500;font-size:10px}
+  td.n{font-family:"JetBrains Mono",monospace;color:#c7d2df}
+</style></head><body>
+<div class="wrap">
+  <div class="card">
+    <div class="head"><span class="dot"></span><span class="title">Switch Step 03 · 左按键区</span><span class="sub">摇杆 / 方向 / 截屏 / 减号</span></div>
+    <div class="stage">
+      <svg viewBox="0 0 400 250">
+        <path d="M75,57 C75,37 87,25 107,25 L145,25 L145,225 L107,225 C87,225 75,213 75,193 Z" fill="#0b6574"/><path d="M325,57 C325,37 313,25 293,25 L255,25 L255,225 L293,225 C313,225 325,213 325,193 Z" fill="#8d3933"/><g stroke="#3c434e" stroke-width="8" fill="none" stroke-linecap="round"><path d="M70,64 C70,40 85,21 110,21"/><path d="M116,21 L141,21"/><path d="M330,64 C330,40 315,21 290,21"/><path d="M284,21 L259,21"/></g>
+        <g id="leftStick"><circle cx="110" cy="85" r="18" fill="#111419" stroke="#343b45" stroke-width="2"/><circle cx="110" cy="85" r="14" fill="#3c434e" stroke="#161a20" stroke-width="2"/><circle cx="110" cy="85" r="10" fill="none" stroke="rgba(255,255,255,0.06)" stroke-width="2"/></g><g fill="#3c434e"><circle cx="110" cy="138" r="7"/><circle cx="93" cy="155" r="7"/><circle cx="127" cy="155" r="7"/><circle cx="110" cy="172" r="7"/></g><rect x="120" y="195" width="10" height="10" rx="2" fill="#3c434e"/><rect x="119" y="43" width="12" height="4" rx="1" fill="#3c434e"/>
+      </svg>
+    </div>
+    <div class="duo">
+      <div class="box"><svg viewBox="68 28 84 204"><path d="M75,57 C75,37 87,25 107,25 L145,25 L145,225 L107,225 C87,225 75,213 75,193 Z" fill="#0b6574"/><circle cx="110" cy="85" r="18" fill="#111419" stroke="#343b45" stroke-width="2"/><circle cx="110" cy="85" r="14" fill="#3c434e" stroke="#161a20" stroke-width="2"/><circle cx="110" cy="85" r="10" fill="none" stroke="rgba(255,255,255,0.06)" stroke-width="2"/><g fill="#3c434e"><circle cx="110" cy="138" r="7"/><circle cx="93" cy="155" r="7"/><circle cx="127" cy="155" r="7"/><circle cx="110" cy="172" r="7"/></g><rect x="120" y="195" width="10" height="10" rx="2" fill="#3c434e"/><rect x="119" y="43" width="12" height="4" rx="1" fill="#3c434e"/></svg><div class="cap">新版：摇杆三层</div></div>
+      <div class="box"><svg viewBox="53 28 84 204"><path d="M60,65 C60,35 70,25 100,25 L130,25 L130,225 L100,225 C70,225 60,215 60,185 Z" fill="#0b6574" opacity=".9"/><circle cx="95" cy="85" r="18" fill="#1a1e24"/><circle cx="95" cy="85" r="14" fill="#1a1e24"/><g fill="#3c434e"><circle cx="95" cy="138" r="7"/><circle cx="78" cy="155" r="7"/><circle cx="112" cy="155" r="7"/><circle cx="95" cy="172" r="7"/></g><rect x="105" y="195" width="10" height="10" rx="2" fill="#3c434e"/><rect x="104" y="43" width="12" height="4" rx="1" fill="#3c434e"/></svg><div class="cap">原图：两层同色圆</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>这一步做了什么</h3>
+    <div class="note">
+      <p>左半边四个按键区，位置全部沿用原图（跟着壳体右移 15）：</p>
+      <table>
+        <tr><th>部件</th><th>位置 / 尺寸</th></tr>
+        <tr><td>摇杆</td><td class="n">110,85 · r18 / r14 / r10</td></tr>
+        <tr><td>方向四圆</td><td class="n">110,155 ±17 · r7</td></tr>
+        <tr><td>截屏键</td><td class="n">120,195 · 10×10 rx2</td></tr>
+        <tr><td>减号键</td><td class="n">119,43 · 12×4 rx1</td></tr>
+      </table>
+      <p style="margin-top:10px">摇杆按 Xbox 那套拆成三层：<b>深底盘 → 浅杆帽 → 一圈 6% 白的内圈</b>。原图两层都是 stone-800，实际只看到一个黑饼（右边对比图）。</p>
+      <p style="margin-top:8px">方向键仍是 4 个独立圆（r7），菱形半径 17，比 Xbox 十字小一号。</p>
+      <p style="margin-top:12px;color:#7d8a99">下一步：右按键区（摇杆 + ABXY 四圆 + 加号）。</p>
+    </div>
+  </div>
+</div>
+</body></html>

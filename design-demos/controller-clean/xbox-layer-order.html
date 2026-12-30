@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Xbox SVG · 逐层拼装</title>
+<style>
+  @font-face{font-family:'Inter';src:url('../assets/fonts/InterVariable.woff2') format('woff2');font-weight:100 900;font-display:swap}
+  @font-face{font-family:'JetBrains Mono';src:url('../assets/fonts/jetbrains-mono-latin-400-normal.woff2') format('woff2');font-weight:400;font-display:swap}
+  @font-face{font-family:'JetBrains Mono';src:url('../assets/fonts/jetbrains-mono-latin-500-normal.woff2') format('woff2');font-weight:500;font-display:swap}
+
+  :root{
+    --bg:#000; --panel:#0a0a0b; --panel-2:#0d0e11; --line:rgba(255,255,255,.09);
+    --text:#f5f5f7; --text-2:#c7c7cc; --text-3:#8e8e93; --text-4:#6a6a70;
+    --accent:#2997ff; --accent-dim:rgba(41,151,255,.12);
+    --mono:'JetBrains Mono',ui-monospace,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0;background:var(--bg);color:var(--text);
+    font-family:'Inter','Noto Sans SC','Microsoft YaHei',system-ui,sans-serif;font-size:13px;line-height:1.5;
+    display:flex;flex-direction:column;overflow:hidden;min-width:960px;
+  }
+
+  /* ---------- 顶栏 ---------- */
+  header{
+    flex:0 0 auto;display:flex;align-items:center;gap:14px;
+    padding:10px 16px;border-bottom:1px solid var(--line);background:#050506;
+  }
+  .brand{display:flex;align-items:center;gap:9px;min-width:0}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent);flex:0 0 auto}
+  .h-title{font-size:13.5px;font-weight:600;letter-spacing:.01em}
+  .h-sub{font-size:11px;color:var(--text-3)}
+  .src{margin-left:auto;font-family:var(--mono);font-size:10.5px;color:var(--text-4)}
+  .src b{color:var(--text-3);font-weight:400}
+
+  /* ---------- 主体 ---------- */
+  main{flex:1 1 auto;display:grid;grid-template-columns:minmax(0,1.12fr) minmax(430px,.88fr);gap:12px;padding:12px;min-height:0}
+
+  .panel{border:1px solid var(--line);border-radius:12px;background:var(--panel);min-height:0;display:flex;flex-direction:column;overflow:hidden}
+
+  /* ---------- 左：画布 ---------- */
+  .stage-panel{background:radial-gradient(ellipse at 50% 40%,#14171c 0%,#090a0c 74%)}
+  .stage-head{display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid rgba(255,255,255,.06)}
+  .step-no{font-family:var(--mono);font-size:11px;color:var(--accent);min-width:56px}
+  .step-label{font-size:13px;font-weight:500;color:var(--text)}
+  .chip{font-family:var(--mono);font-size:9.5px;color:var(--text-3);border:1px solid var(--line);border-radius:999px;padding:1px 7px;white-space:nowrap}
+  .step-count{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--text-4)}
+
+  .canvas-wrap{flex:1 1 auto;display:grid;place-items:center;padding:16px;min-height:0;position:relative}
+  .canvas{
+    position:relative;
+    border-radius:8px;outline:1px dashed rgba(255,255,255,.12);outline-offset:0;
+  }
+  .canvas svg{position:absolute;inset:0;width:100%;height:100%;display:block;overflow:visible}
+  .hint-corner{position:absolute;font-family:var(--mono);font-size:9px;color:#4d5662;pointer-events:none;letter-spacing:.04em}
+  .hc-tl{left:5px;top:4px}.hc-tr{right:5px;top:4px}.hc-bl{left:5px;bottom:3px}.hc-br{right:5px;bottom:3px}
+  .axis-x{position:absolute;right:5px;top:18px;font-family:var(--mono);font-size:9px;color:#3f4854;pointer-events:none}
+  .axis-y{position:absolute;left:5px;top:34px;font-family:var(--mono);font-size:9px;color:#3f4854;pointer-events:none}
+  .guides{position:absolute;inset:0;pointer-events:none;opacity:0;transition:opacity .18s}
+  .guides.on{opacity:1}
+  .g-line{position:absolute;background:rgba(41,151,255,.28)}
+  .g-v{top:0;bottom:0;width:1px;left:50%}
+  .g-h{left:0;right:0;height:1px}
+  .g-h1{top:24.02%}   /* y=92 */
+  .g-h2{top:76.89%}   /* y=294.5 */
+  .g-tag{position:absolute;left:calc(50% + 5px);top:2px;font-family:var(--mono);font-size:8.5px;color:#5f7f9f}
+
+  .stage-foot{flex:0 0 auto;padding:9px 14px 11px;border-top:1px solid rgba(255,255,255,.06);font-size:11.5px;color:var(--text-3);line-height:1.65;min-height:58px}
+  .stage-foot b{color:var(--text-2);font-weight:500}
+  .stage-foot .k{font-family:var(--mono);font-size:11px;color:#9db8d8}
+
+  /* ---------- 右：代码 ---------- */
+  .code-head{display:flex;align-items:center;gap:8px;padding:9px 12px;border-bottom:1px solid rgba(255,255,255,.06);font-family:var(--mono);font-size:10.5px;color:var(--text-3)}
+  .code-head .file{color:var(--text-2)}
+  .code-meta{margin-left:auto;display:flex;gap:10px;align-items:center}
+  .code-meta .n{color:var(--accent)}
+  .code-body{flex:1 1 auto;overflow:auto;padding:8px 0 40px;background:var(--panel-2);min-height:0}
+  .ln{display:flex;font-family:var(--mono);font-size:11px;line-height:1.75;white-space:pre;color:#c3ccd8}
+  .ln .no{flex:0 0 40px;text-align:right;padding-right:12px;color:#3f464f;user-select:none}
+  .ln .tx{flex:1 1 auto;padding-right:16px}
+  .ln.new{background:rgba(41,151,255,.09);box-shadow:inset 2px 0 0 var(--accent);animation:lineIn .4s ease-out}
+  @keyframes lineIn{from{background:rgba(41,151,255,.24)}to{background:rgba(41,151,255,.09)}}
+  .t{color:#7fb4e8}.a{color:#9aa7b8}.s{color:#7f8f7f}.cm{color:#5d6b7a}
+
+  /* ---------- 工具条 ---------- */
+  .bar{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:10px 16px;border-top:1px solid var(--line);background:#050506}
+  button{
+    font:inherit;font-size:12px;color:var(--text-2);background:#141518;border:1px solid var(--line);
+    border-radius:7px;padding:6px 13px;cursor:pointer;transition:background .12s,border-color .12s,color .12s;
+  }
+  button:hover:not(:disabled){background:#1b1d22;color:var(--text)}
+  button:disabled{opacity:.34;cursor:default}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#00121f;font-weight:600;padding:6px 20px}
+  button.primary:hover:not(:disabled){background:#4aa6ff}
+  button.primary:disabled{background:#1d2733;border-color:#1d2733;color:#5c6b7a}
+  .spacer{flex:1 1 auto}
+  .progress{display:flex;align-items:center;gap:10px;min-width:210px}
+  .pbar{position:relative;flex:1 1 auto;height:4px;border-radius:2px;background:#1a1c21;overflow:hidden}
+  .pfill{position:absolute;left:0;top:0;bottom:0;width:0;background:var(--accent);border-radius:2px;transition:width .2s ease}
+  .ptext{font-family:var(--mono);font-size:10.5px;color:var(--text-3);white-space:nowrap}
+  .kbd{font-family:var(--mono);font-size:9.5px;color:var(--text-4);border:1px solid var(--line);border-radius:4px;padding:0 4px}
+
+  .toggle{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-3);cursor:pointer;user-select:none;white-space:nowrap}
+  .toggle input{appearance:none;width:26px;height:14px;border-radius:8px;background:#22252b;position:relative;cursor:pointer;transition:background .15s;margin:0}
+  .toggle input::after{content:'';position:absolute;top:2px;left:2px;width:10px;height:10px;border-radius:50%;background:#8e8e93;transition:transform .15s,background .15s}
+  .toggle input:checked{background:rgba(41,151,255,.35)}
+  .toggle input:checked::after{transform:translateX(12px);background:var(--accent)}
+
+  /* ---------- 色板映射：与 app/src/styles/gamepad.css 一致 ---------- */
+  .canvas svg [class~="fill-stone-50"],.canvas svg [class~="dark:fill-stone-900"]{fill:#111419}
+  .canvas svg [class~="fill-stone-100"],.canvas svg [class~="dark:fill-stone-800"]{fill:#252a32}
+  .canvas svg [class~="fill-stone-200"],.canvas svg [class~="dark:fill-stone-700"]{fill:#303640}
+  .canvas svg [class~="fill-stone-300"],.canvas svg [class~="dark:fill-stone-600"]{fill:#3c434e}
+  .canvas svg [class~="fill-stone-400"],.canvas svg [class~="fill-stone-400/50"]{fill:#8b949f}
+  .canvas svg [class~="stroke-stone-200"],.canvas svg [class~="dark:stroke-stone-700"]{stroke:#343b45}
+  .canvas svg [class~="stroke-stone-300"],.canvas svg [class~="dark:stroke-stone-600"]{stroke:#414954}
+  .canvas svg [class~="stroke-white"],.canvas svg [class~="dark:stroke-stone-800"]{stroke:#161a20}
+  .canvas svg [class~="stroke-black/5"],.canvas svg [class~="dark:stroke-white/5"]{stroke:rgba(255,255,255,.06)}
+  .canvas svg [class~="stroke-yellow-500/50"]{stroke:#b89a45}
+  .canvas svg [class~="stroke-blue-500/50"]{stroke:#4b8dd8}
+  .canvas svg [class~="stroke-red-500/50"]{stroke:#c76464}
+  .canvas svg [class~="stroke-green-600/50"]{stroke:#4aa77e}
+  .canvas svg [class~="text-stone-400"]{color:#8b949f}
+  .canvas svg #XboxController > path:first-child,.canvas svg #XboxController > path:nth-child(2){stroke-width:3}
+  .canvas svg{font-family:'Inter','Noto Sans SC',sans-serif}
+
+  /* 修正在本项目里“失效”的 Tailwind 工具类（可开关） */
+  body.intent .canvas svg [class~="stroke-2"]{stroke-width:2}
+  body.intent .canvas svg [class~="stroke-[3]"]{stroke-width:3}
+  body.intent .canvas svg [class~="fill-transparent"]{fill:transparent}
+  body.intent .canvas svg [class~="fill-none"]{fill:none}
+  body.intent .canvas svg [class~="text-[10px]"]{font-size:10px}
+  body.intent .canvas svg [class~="text-[12px]"]{font-size:12px}
+  body.intent .canvas svg [class~="font-bold"]{font-weight:700}
+  body.intent .canvas svg [class~="font-black"]{font-weight:900}
+
+  .canvas svg .is-new{animation:layerIn .5s ease-out}
+  @keyframes layerIn{
+    0%{opacity:.15;filter:drop-shadow(0 0 12px rgba(41,151,255,.95))}
+    60%{opacity:1;filter:drop-shadow(0 0 7px rgba(41,151,255,.6))}
+    100%{opacity:1;filter:drop-shadow(0 0 0 rgba(41,151,255,0))}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span class="dot"></span>
+    <span class="h-title">Xbox SVG · 逐层拼装</span>
+    <span class="h-sub">按 document order 一层一层长出来，右边同步长出代码</span>
+  </div>
+  <div class="src">源文件 <b>app/src/components/controller/xbox.svg</b> · 原样内嵌，未做任何改动</div>
+</header>
+
+<main>
+  <!-- 左：画布 -->
+  <section class="panel stage-panel">
+    <div class="stage-head">
+      <span class="step-no" id="stepNo">00 / 30</span>
+      <span class="step-label" id="stepLabel">外层容器</span>
+      <span class="chip" id="stepTag">svg + g</span>
+      <span class="step-count" id="stepCount">0 / 39 个图元</span>
+    </div>
+
+    <div class="canvas-wrap">
+      <div class="canvas" id="canvas">
+        <div class="guides" id="guides">
+          <div class="g-line g-v"></div>
+          <div class="g-line g-h g-h1"></div>
+          <div class="g-line g-h g-h2"></div>
+          <span class="g-tag">x=220.5 中轴</span>
+        </div>
+        <span class="hint-corner hc-tl">0,0</span>
+        <span class="hint-corner hc-tr">441,0</span>
+        <span class="hint-corner hc-bl">0,383</span>
+        <span class="hint-corner hc-br">441,383</span>
+        <span class="axis-x">x →</span>
+        <span class="axis-y">y ↓</span>
+      </div>
+    </div>
+
+    <div class="stage-foot" id="stepDesc">先只有画布和 <b class="k">&lt;g id="XboxController"&gt;</b> 这个外层容器，里面是空的。</div>
+  </section>
+
+  <!-- 右：代码 -->
+  <section class="panel">
+    <div class="code-head">
+      <span class="file">xbox.svg</span>
+      <span>· 已绘制</span>
+      <div class="code-meta">
+        <span class="n" id="metaLayers">0 层</span>
+        <span class="n" id="metaNodes">0 个节点</span>
+      </div>
+    </div>
+    <div class="code-body" id="codeBody"></div>
+  </section>
+</main>
+
+<div class="bar">
+  <button id="btnPrev">← 上一步</button>
+  <button id="btnNext" class="primary">下一步 →</button>
+  <button id="btnReset">↺ 重播</button>
+  <button id="btnAuto">▶ 自动播放</button>
+  <span class="kbd">←</span><span class="kbd">→</span>
+  <span class="spacer"></span>
+  <label class="toggle" title="把 stroke-2 / text-[10px] / fill-transparent 这些在项目里没有生效的工具类补上">
+    <input type="checkbox" id="cbIntent"><span>还原设计意图</span>
+  </label>
+  <label class="toggle" title="显示中轴 x=220.5、上沿 y=92、腰线 y=294.5">
+    <input type="checkbox" id="cbGuides"><span>参考线</span>
+  </label>
+  <span class="progress">
+    <span class="pbar"><span class="pfill" id="pfill"></span></span>
+    <span class="ptext" id="ptext">0 / 30</span>
+  </span>
+</div>
+
+<!-- 原始 SVG，原样内嵌；JS 读取后按 document order 逐层播放 -->
+<script type="text/svg-source" id="xbox-src"><svg viewBox="0 0 441 383" class="w-full h-full drop-shadow-xl filter"><g id="XboxController"><path d="M220.5 294.5C220.5 294.5 195 294.5 150 294.5C105 294.5 81.5 378.5 49.5 378.5C17.5 378.5 4 363.9 4 317.5C4 271.1 43.5 165.5 55 137.5C66.5 109.5 95.5 92.0001 128 92.0001C154 92.0001 200.5 92.0001 220.5 92.0001" class="fill-stone-100 dark:fill-stone-800 stroke-stone-300 dark:stroke-stone-700 stroke-[3]"></path><path d="M220 294.5C220 294.5 245.5 294.5 290.5 294.5C335.5 294.5 359 378.5 391 378.5C423 378.5 436.5 363.9 436.5 317.5C436.5 271.1 397 165.5 385.5 137.5C374 109.5 345 92.0001 312.5 92.0001C286.5 92.0001 240 92.0001 220 92.0001" class="fill-stone-100 dark:fill-stone-800 stroke-stone-300 dark:stroke-stone-700 stroke-[3]"></path><path d="m152.5,52.97c0,4.61 -3.35,8.36 -7.5,8.36l-13,0c-4.14,0 -7.5,-3.74 -7.5,-8.36l0,-22.86c0,-8.62 6.27,-15.61 14,-15.61c7.73,0 14,6.99 14,15.61l0,22.86z" class="fill-stone-200 dark:fill-stone-700 transition-colors duration-200 stroke-stone-300 dark:stroke-stone-600 stroke-2"></path><path d="m316.83,53.44c0,4.64 -3.44,8.39 -7.68,8.39l-13.31,0c-4.24,0 -7.68,-3.76 -7.68,-8.39l0,-22.94c0,-8.65 6.42,-15.67 14.33,-15.67c7.92,0 14.33,7.01 14.33,15.67l0,22.94z" class="fill-stone-200 dark:fill-stone-700 transition-colors duration-200 stroke-stone-300 dark:stroke-stone-600 stroke-2"></path><rect x="116.8" y="66.8" width="43.3" height="17" rx="4" class="fill-stone-200 dark:fill-stone-700 transition-colors duration-200 stroke-stone-300 dark:stroke-stone-600 stroke-2"></rect><text x="138.5" y="79" text-anchor="middle" class="fill-stone-400 text-[10px] font-bold pointer-events-none transition-colors">LB</text><rect x="281.3" y="67" width="42.6" height="17" rx="4" class="fill-stone-200 dark:fill-stone-700 transition-colors duration-200 stroke-stone-300 dark:stroke-stone-600 stroke-2"></rect><text x="302.5" y="79" text-anchor="middle" class="fill-stone-400 text-[10px] font-bold pointer-events-none transition-colors">RB</text><circle cx="113" cy="160" r="37.5" class="fill-stone-50 dark:fill-stone-900 stroke-stone-200 dark:stroke-stone-700 stroke-2"></circle><circle cx="278" cy="238" r="37.5" class="fill-stone-50 dark:fill-stone-900 stroke-stone-200 dark:stroke-stone-700 stroke-2"></circle><g transform="translate(0, 0)"><circle cx="113" cy="160" r="28" class="fill-stone-300 dark:fill-stone-600 transition-colors duration-100 stroke-white dark:stroke-stone-800 stroke-2"></circle><circle cx="113" cy="160" r="22" class="fill-none stroke-black/5 dark:stroke-white/5 stroke-2"></circle><circle cx="113" cy="160" r="10" class="fill-stone-400/50 stroke-none"></circle></g><g transform="translate(0, 0)"><circle cx="278" cy="238" r="28" class="fill-stone-300 dark:fill-stone-600 transition-colors duration-100 stroke-white dark:stroke-stone-800 stroke-2"></circle><circle cx="278" cy="238" r="22" class="fill-none stroke-black/5 dark:stroke-white/5 stroke-2"></circle><circle cx="278" cy="238" r="10" class="fill-stone-400/50 stroke-none"></circle></g><circle cx="166" cy="238" r="37.5" class="fill-stone-50 dark:fill-stone-900 stroke-stone-200 dark:stroke-stone-700 stroke-2"></circle><rect x="159" y="211" width="14" height="20" class="fill-stone-200 dark:fill-stone-700 transition-colors duration-200"></rect><rect x="159" y="239" width="14" height="20" class="fill-stone-200 dark:fill-stone-700 transition-colors duration-200"></rect><rect x="142" y="228" width="20" height="14" class="fill-stone-200 dark:fill-stone-700 transition-colors duration-200"></rect><rect x="170" y="228" width="20" height="14" class="fill-stone-200 dark:fill-stone-700 transition-colors duration-200"></rect><rect x="159" y="228" width="14" height="14" class="fill-stone-200 dark:fill-stone-700"></rect><circle cx="329" cy="160" r="37.5" class="fill-stone-50 dark:fill-stone-900 stroke-stone-200 dark:stroke-stone-700 stroke-2"></circle><circle cx="329" cy="140" r="13" class="fill-transparent stroke-yellow-500/50 stroke-2"></circle><text x="329" y="144" text-anchor="middle" class="fill-stone-400 text-[12px] font-black pointer-events-none">Y</text><circle cx="310" cy="162" r="13" class="fill-transparent stroke-blue-500/50 stroke-2"></circle><text x="310" y="166" text-anchor="middle" class="fill-stone-400 text-[12px] font-black pointer-events-none">X</text><circle cx="348" cy="161" r="13" class="fill-transparent stroke-red-500/50 stroke-2"></circle><text x="348" y="165" text-anchor="middle" class="fill-stone-400 text-[12px] font-black pointer-events-none">B</text><circle cx="330" cy="181" r="13" class="fill-transparent stroke-green-600/50 stroke-2"></circle><text x="330" y="185" text-anchor="middle" class="fill-stone-400 text-[12px] font-black pointer-events-none">A</text><circle cx="188" cy="162" r="10" class="fill-stone-200 dark:fill-stone-700 transition-colors duration-200"></circle><rect x="184" y="158" width="8" height="8" rx="1" fill="none" stroke="currentColor" stroke-width="1.5" class="text-stone-400 pointer-events-none"></rect><circle cx="253" cy="162" r="10" class="fill-stone-200 dark:fill-stone-700 transition-colors duration-200"></circle><path d="M249 158 H257 M249 162 H257 M249 166 H257" stroke="currentColor" stroke-width="1.5" class="text-stone-400 pointer-events-none"></path><rect x="208" y="178" width="24" height="14" rx="7" class="fill-stone-200 dark:fill-stone-700 transition-colors duration-200"></rect><path d="M220 180 V186 M218 182 L220 180 L222 182 M217 188 H223" stroke="currentColor" stroke-width="1.5" class="text-stone-400 pointer-events-none" fill="none" stroke-linecap="round" stroke-linejoin="round"></path><circle cx="220.5" cy="125" r="16" class="fill-stone-200 dark:fill-stone-700"></circle><path d="M216 120 L225 130 M225 120 L216 130" stroke="#a8a29e" stroke-width="3" stroke-linecap="round"></path></g></svg></script>
+
+<script>
+(function(){
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  // 兜底：任何脚本错误直接显示在画布下方，方便肉眼定位
+  window.addEventListener('error', function(e){
+    const d = document.getElementById('stepDesc');
+    if (d) d.innerHTML = '<b style="color:#ff5c5c">JS 错误：</b>' + (e.message || e.type);
+  });
+
+  /* ---------------- 1. 读取原图，按文档顺序摊平成图元序列 ---------------- */
+  /* 原文件没有写 xmlns（它本来就是拿来内联的）。用 XML 解析时必须补上，
+     否则所有节点会落在“无命名空间”里，importNode 到 HTML 文档后不参与 SVG 渲染。 */
+  const source = document.getElementById('xbox-src').textContent.trim();
+  const xmlSource = source.replace(/<svg\b/, '<svg xmlns="http://www.w3.org/2000/svg"');
+  const parsed = new DOMParser().parseFromString(xmlSource, 'image/svg+xml');
+  if (parsed.querySelector('parsererror')) {
+    document.getElementById('stepDesc').textContent = 'SVG 解析失败：' + parsed.querySelector('parsererror').textContent;
+    return;
+  }
+  const srcSvg = parsed.documentElement;
+  const srcG   = srcSvg.querySelector('#XboxController');
+
+  // leaves: [{el, parent}] —— parent 为 null 表示直接挂在 #XboxController 下
+  const leaves = [];
+  (function walk(node, parent){
+    for (const child of Array.from(node.children)) {
+      if (child.tagName === 'g') walk(child, child);
+      else leaves.push({ el: child, parent });
+    }
+  })(srcG, null);
+
+  /* ---------------- 2. 每一「层」包含哪些图元（连续切片，总数必须等于 leaves.length） ---------------- */
+  const LAYERS = [
+    { label:'机身左半', tag:'path', n:1, desc:'第 1 条 <b>path</b>，7 段 C。从 <span class="k">(220.5, 294.5)</span> 沿中央下沿 → 左握把 → 左侧外弧 → 左上沿，收在 <span class="k">(220.5, 92)</span>。<b>没有 Z</b>：填充靠隐式闭合，描边不画那条中缝。' },
+    { label:'机身右半', tag:'path', n:1, desc:'左半的镜像（<span class="k">440.5 − x</span>）。两条半片在 x≈220 处<b>重叠 0.5</b>，刚好盖住抗锯齿白缝。' },
+    { label:'LT 扳机', tag:'path', n:1, desc:'圆顶胶囊，包围盒 <span class="k">124.5–152.5 × 14.5–61.3</span>：底角 r7.5 + 两条直边 22.9 + 半椭圆顶（rx14）。和 LB 共用 x 中心 <span class="k">138.5</span>。' },
+    { label:'RT 扳机', tag:'path', n:1, desc:'镜像的圆顶胶囊，中心 <span class="k">302.5</span>。整块<b>悬空</b>在机身上沿之上，不接机身。' },
+    { label:'LB 肩键', tag:'rect + text', n:2, desc:'<span class="k">rect 116.8, 66.8, 43.3×17, rx4</span> + 文字 LB。下沿 83.8，离机身上沿 92 还有 <b>8.2</b> 的空隙。' },
+    { label:'RB 肩键', tag:'rect + text', n:2, desc:'<span class="k">rect 281.3, 67, 42.6×17, rx4</span> + 文字 RB。' },
+    { label:'左摇杆 · 底盘', tag:'circle', n:1, desc:'<span class="k">(113, 160) r=37.5</span> 的“凹槽底”。后面三层都压在它上面。' },
+    { label:'右摇杆 · 底盘', tag:'circle', n:1, desc:'<span class="k">(278, 238) r=37.5</span>，和左摇杆同一套半径。' },
+    { label:'左摇杆 · 摇杆帽', tag:'circle', n:1, desc:'<span class="k">r=28</span>，直接盖掉底盘中心，只留一圈 9.5 宽的边。' },
+    { label:'左摇杆 · 内圈', tag:'circle', n:1, desc:'<span class="k">r=22</span>，<b>只描边、无填充</b>，是一道浅沟。' },
+    { label:'左摇杆 · 中心点', tag:'circle', n:1, desc:'<span class="k">r=10</span>，压在最上。它写的是 <span class="k">fill-stone-400/50</span>，但样式表把半透明映射成了不透明色。' },
+    { label:'右摇杆 · 摇杆帽', tag:'circle', n:1, desc:'<span class="k">(278,238) r=28</span>。注意 Xbox 是左摇杆在左上、右摇杆在右下，<b>不是镜像布局</b>。' },
+    { label:'右摇杆 · 内圈', tag:'circle', n:1, desc:'<span class="k">r=22</span>，只描边。' },
+    { label:'右摇杆 · 中心点', tag:'circle', n:1, desc:'<span class="k">r=10</span>，收尾。' },
+    { label:'十字键 · 底盘', tag:'circle', n:1, desc:'<span class="k">(166, 238) r=37.5</span>。记住这个圆心，下一层它就要跟十字的几何中心<b>对不上</b>了。' },
+    { label:'十字键 · 上', tag:'rect', n:1, desc:'<span class="k">rect 159, 211, 14×20</span>。十字是 <b>5 个无描边的 rect 拼</b>出来的，不是一个 path。' },
+    { label:'十字键 · 下', tag:'rect', n:1, desc:'<span class="k">rect 159, 239, 14×20</span>。' },
+    { label:'十字键 · 左', tag:'rect', n:1, desc:'<span class="k">rect 142, 228, 20×14</span>。' },
+    { label:'十字键 · 右', tag:'rect', n:1, desc:'<span class="k">rect 170, 228, 20×14</span>。' },
+    { label:'十字键 · 中心', tag:'rect', n:1, desc:'<span class="k">rect 159, 228, 14×14</span> 补齐中间。5 块合成 <b>48×48、臂宽 14</b>，相邻重叠 3 防缝；十字中心 <span class="k">(166,235)</span> 比底盘圆心高 <b>3</b>。' },
+    { label:'ABXY · 底盘', tag:'circle', n:1, desc:'<span class="k">(329, 160) r=37.5</span>。' },
+    { label:'Y 键', tag:'circle + text', n:2, desc:'圆 <span class="k">(329, 140) r=13</span> + 字母。四个键是<b>透明填充 + 彩色描边环</b>，不是实心饼。' },
+    { label:'X 键', tag:'circle + text', n:2, desc:'<span class="k">(310, 162) r=13</span>，蓝色描边。' },
+    { label:'B 键', tag:'circle + text', n:2, desc:'<span class="k">(348, 161) r=13</span>，红色描边。' },
+    { label:'A 键', tag:'circle + text', n:2, desc:'<span class="k">(330, 181) r=13</span>，绿色描边。四键构成菱形，但不是数学对称：Y/A 的 x 差 1，X/B 的 y 差 1。' },
+    { label:'View（Back）', tag:'circle + rect', n:2, desc:'<span class="k">(188, 162) r=10</span> + 8×8 空心方框。和 Menu 精确对称于中轴 220.5。' },
+    { label:'Menu（Start）', tag:'circle + path', n:2, desc:'<span class="k">(253, 162) r=10</span> + 三横线图标。' },
+    { label:'Share', tag:'rect + path', n:2, desc:'<span class="k">rect 208, 178, 24×14, rx7</span> + 上箭头。它<b>没有接任何按钮索引</b>，目前是纯装饰。' },
+    { label:'Guide', tag:'circle', n:1, desc:'<span class="k">(220.5, 125) r=16</span>，全图中轴上唯一的大圆。' },
+    { label:'Guide · X 标', tag:'path', n:1, desc:'最后压上去的 <span class="k">9×10</span> 交叉线，颜色是<b>硬编码的 #a8a29e</b>，改主题改不动它。到这一层，39 个图元全部就位。' }
+  ];
+
+  const totalLayers = LAYERS.length;
+  const totalNodes = leaves.length;
+  let offset = 0;
+  LAYERS.forEach(l => { l.start = offset; offset += l.n; });
+  if (offset !== totalNodes) {
+    console.error('层切分数量与原图不符', offset, totalNodes);
+  }
+
+  /* ---------------- 3. 画布：一个空 svg + 空 g，逐层往里塞 ---------------- */
+  const canvas = document.getElementById('canvas');
+  const stageSvg = document.createElementNS(SVG_NS, 'svg');
+  stageSvg.setAttribute('viewBox', srcSvg.getAttribute('viewBox'));
+  stageSvg.setAttribute('class', srcSvg.getAttribute('class') || '');
+  const stageG = document.createElementNS(SVG_NS, 'g');
+  stageG.setAttribute('id', 'XboxController');
+  stageSvg.appendChild(stageG);
+  canvas.insertBefore(stageSvg, canvas.firstChild);
+
+  let groupClones = new Map();   // 原 g -> 画布里的克隆 g
+  let newNodeSet = new Set();    // 本层新增的节点，用于代码高亮
+
+  function cloneGroup(srcEl){
+    if (groupClones.has(srcEl)) return groupClones.get(srcEl);
+    const g = document.createElementNS(SVG_NS, 'g');
+    for (const a of Array.from(srcEl.attributes)) g.setAttribute(a.name, a.value);
+    stageG.appendChild(g);
+    groupClones.set(srcEl, g);
+    return g;
+  }
+
+  function clearStage(){
+    while (stageG.firstChild) stageG.removeChild(stageG.firstChild);
+    groupClones = new Map();
+  }
+
+  /* ---------------- 4. 代码面板：直接把画布序列化出来，保证“图 = 码” ---------------- */
+  const codeBody = document.getElementById('codeBody');
+
+  function esc(s){
+    return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
+  function attrText(el){
+    return Array.from(el.attributes).map(a => a.name + '="' + a.value + '"').join(' ');
+  }
+  function serialize(el, depth, out){
+    const pad = '  '.repeat(depth);
+    const isNew = newNodeSet.has(el);
+    const kids = Array.from(el.childNodes).filter(n =>
+      n.nodeType === 1 || (n.nodeType === 3 && n.textContent.trim())
+    );
+    const head = '<' + el.tagName + (el.attributes.length ? ' ' + attrText(el) : '');
+
+    if (kids.length === 0){
+      const tag = el.tagName;
+      if (tag === 'g' || tag === 'svg'){
+        out.push({ t: pad + head + '>', n: isNew });
+        out.push({ t: pad + '</' + tag + '>', n: isNew });
+      } else {
+        out.push({ t: pad + head + '/>', n: isNew });
+      }
+      return;
+    }
+    if (kids.length === 1 && kids[0].nodeType === 3){
+      out.push({ t: pad + head + '>' + kids[0].textContent + '</' + el.tagName + '>', n: isNew });
+      return;
+    }
+    out.push({ t: pad + head + '>', n: isNew });
+    for (const k of kids){
+      if (k.nodeType === 3) out.push({ t: pad + '  ' + k.textContent, n: isNew });
+      else serialize(k, depth + 1, out);
+    }
+    out.push({ t: pad + '</' + el.tagName + '>', n: isNew });
+  }
+
+  function hl(text){
+    let s = esc(text);
+    s = s.replace(/([a-zA-Z_:][-a-zA-Z0-9_:.]*)="([^"]*)"/g,
+      '<span class="a">$1</span>=<span class="s">"$2"</span>');
+    s = s.replace(/(&lt;\/?)([a-zA-Z][-a-zA-Z0-9]*)/g, '$1<span class="t">$2</span>');
+    s = s.replace(/(\/&gt;|&gt;)$/, '<span class="t">$1</span>');
+    return s;
+  }
+
+  function renderCode(){
+    const lines = [];
+    serialize(stageSvg, 0, lines);
+    let html = '';
+    lines.forEach((ln, i) => {
+      html += '<div class="ln' + (ln.n ? ' new' : '') + '">'
+            + '<span class="no">' + (i + 1) + '</span>'
+            + '<span class="tx">' + hl(ln.t) + '</span></div>';
+    });
+    codeBody.innerHTML = html;
+    const firstNew = codeBody.querySelector('.ln.new');
+    if (firstNew) firstNew.scrollIntoView({ block: 'nearest' });
+  }
+
+  /* ---------------- 5. 状态与渲染 ---------------- */
+  let idx = 0;              // 0 = 只有容器；idx = 已点过几层
+  let autoTimer = null;
+
+  // 支持 #12 这样的锚点直接跳到第 12 层（方便截图/分享）
+  const h = parseInt((location.hash || '').replace('#', ''), 10);
+  if (!isNaN(h)) idx = Math.max(0, Math.min(totalLayers, h));
+
+  const elNo    = document.getElementById('stepNo');
+  const elLabel = document.getElementById('stepLabel');
+  const elTag   = document.getElementById('stepTag');
+  const elCount = document.getElementById('stepCount');
+  const elDesc  = document.getElementById('stepDesc');
+  const elMetaL = document.getElementById('metaLayers');
+  const elMetaN = document.getElementById('metaNodes');
+  const elPfill = document.getElementById('pfill');
+  const elPtext = document.getElementById('ptext');
+  const btnPrev = document.getElementById('btnPrev');
+  const btnNext = document.getElementById('btnNext');
+
+  function render(){
+    clearStage();
+    newNodeSet = new Set();
+
+    for (let i = 0; i < idx; i++){
+      const layer = LAYERS[i];
+      const isTop = (i === idx - 1);          // 只有最后一层算“刚加上去的”
+      for (let k = 0; k < layer.n; k++){
+        const rec = leaves[layer.start + k];
+        const target = rec.parent ? cloneGroup(rec.parent) : stageG;
+        const node = document.importNode(rec.el, true);
+        if (isTop){
+          node.setAttribute('class', (node.getAttribute('class') || '') + ' is-new');
+          newNodeSet.add(node);
+        }
+        target.appendChild(node);
+      }
+    }
+
+    // 文案
+    if (idx === 0){
+      elNo.textContent = '00 / ' + totalLayers;
+      elLabel.textContent = '外层容器';
+      elTag.textContent = 'svg + g';
+      elDesc.innerHTML = '先只有画布 <b class="k">viewBox="0 0 441 383"</b> 和 <b class="k">&lt;g id="XboxController"&gt;</b> 这个外层容器，里面是空的。坐标原点在左上角，x 向右、y 向下。';
+    } else {
+      const L = LAYERS[idx - 1];
+      elNo.textContent = String(idx).padStart(2, '0') + ' / ' + totalLayers;
+      elLabel.textContent = L.label;
+      elTag.textContent = L.tag;
+      elDesc.innerHTML = L.desc;
+    }
+
+    const drawn = leaves.slice(0, idx === 0 ? 0 : LAYERS[idx-1].start + LAYERS[idx-1].n).length;
+    elCount.textContent = drawn + ' / ' + totalNodes + ' 个图元';
+    elMetaL.textContent = idx + ' 层';
+    elMetaN.textContent = drawn + ' 个节点';
+    elPfill.style.width = (idx / totalLayers * 100) + '%';
+    elPtext.textContent = idx + ' / ' + totalLayers;
+
+    btnPrev.disabled = idx === 0;
+    btnNext.disabled = idx === totalLayers;
+    btnNext.textContent = idx === totalLayers ? '已完成 ✓' : '下一步 →';
+
+    renderCode();
+  }
+
+  function go(next){
+    idx = Math.max(0, Math.min(totalLayers, next));
+    if (idx === totalLayers) stopAuto();
+    render();
+  }
+  const next = () => go(idx + 1);
+  const prev = () => go(idx - 1);
+
+  /* ---------------- 6. 交互 ---------------- */
+  btnNext.addEventListener('click', next);
+  btnPrev.addEventListener('click', prev);
+  document.getElementById('btnReset').addEventListener('click', () => { stopAuto(); go(0); });
+
+  const btnAuto = document.getElementById('btnAuto');
+  function stopAuto(){
+    if (autoTimer){ clearInterval(autoTimer); autoTimer = null; }
+    btnAuto.textContent = '▶ 自动播放';
+  }
+  btnAuto.addEventListener('click', () => {
+    if (autoTimer){ stopAuto(); return; }
+    if (idx === totalLayers) go(0);
+    btnAuto.textContent = '❚❚ 暂停';
+    autoTimer = setInterval(() => {
+      if (idx >= totalLayers) { stopAuto(); return; }
+      next();
+    }, 850);
+  });
+
+  document.addEventListener('keydown', e => {
+    if (e.key === 'ArrowRight' || e.key === ' '){ e.preventDefault(); next(); }
+    else if (e.key === 'ArrowLeft'){ e.preventDefault(); prev(); }
+    else if (e.key === 'r' || e.key === 'R'){ stopAuto(); go(0); }
+  });
+
+  document.getElementById('cbIntent').addEventListener('change', e => {
+    document.body.classList.toggle('intent', e.target.checked);
+  });
+
+  // ?intent=1 直接以“设计意图”渲染
+  if (/[?&]intent=1/.test(location.search)){
+    document.body.classList.add('intent');
+    document.getElementById('cbIntent').checked = true;
+  }
+
+  // 画布按 441:383 等比塞满可用区域（比纯 CSS 的 aspect-ratio + max-width 更可控）
+  const wrap = document.querySelector('.canvas-wrap');
+  function fitCanvas(){
+    const s = Math.min((wrap.clientWidth - 32) / 441, (wrap.clientHeight - 32) / 383);
+    if (!isFinite(s) || s <= 0) return;
+    canvas.style.width  = (441 * s) + 'px';
+    canvas.style.height = (383 * s) + 'px';
+  }
+  new ResizeObserver(fitCanvas).observe(wrap);
+  fitCanvas();
+  document.getElementById('cbGuides').addEventListener('change', e => {
+    document.getElementById('guides').classList.toggle('on', e.target.checked);
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

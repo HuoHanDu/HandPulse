@@ -1,0 +1,3908 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>HandPulse v0.9.32 — HCI / 视觉 UI 审视与重构交互演示</title>
+<style>
+/* ===== Local Repo Fonts (Zero CDN) ===== */
+@font-face {
+  font-family: 'Inter';
+  src: url('../../app/src/assets/fonts/InterVariable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('../../app/src/assets/fonts/jetbrains-mono-400.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('../../app/src/assets/fonts/jetbrains-mono-500.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* ===== HandPulse Dark-Hall Design Tokens ===== */
+:root {
+  --bg-void: #000000;
+  --bg-shell: #050506;
+  --bg-panel: #0a0a0b;
+  --bg-panel-2: #101012;
+  --bg-panel-3: #17171a;
+  --border-hairline: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-primary: #f5f5f7;
+  --text-secondary: #c7c7cc;
+  --text-muted: #8e8e93;
+  --text-dim: #636366;
+  --accent-blue: #2997ff;
+  --accent-blue-dim: rgba(41, 151, 255, 0.16);
+  --accent-blue-border: rgba(41, 151, 255, 0.42);
+  --ok-green: #35d0a5;
+  --ok-green-dim: rgba(53, 208, 165, 0.14);
+  --warn-amber: #f5a623;
+  --warn-amber-dim: rgba(245, 166, 35, 0.14);
+  --err-red: #ff5c5c;
+  --err-red-dim: rgba(255, 92, 92, 0.14);
+  --font-sans: 'Inter', 'Microsoft YaHei', 'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  background: var(--bg-void);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+button, input, select {
+  font-family: inherit;
+  color: inherit;
+}
+.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.hidden { display: none !important; }
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 99px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.24); }
+
+/* ===== Top Studio Header ===== */
+.studio-header {
+  position: sticky;
+  top: 0;
+  z-index: 90;
+  height: 58px;
+  background: rgba(6, 6, 7, 0.92);
+  backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 22px;
+  gap: 16px;
+}
+.studio-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.studio-logo {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #2997ff 0%, #35d0a5 100%);
+  display: grid;
+  place-items: center;
+  color: #000;
+  font-weight: 800;
+  font-size: 13px;
+  flex-shrink: 0;
+  box-shadow: 0 0 18px rgba(41,151,255,0.28);
+}
+.studio-title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.studio-badge {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: var(--bg-panel-2);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.studio-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  padding: 3px;
+}
+.studio-nav-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 7px 14px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.16s ease;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.studio-nav-btn:hover { color: var(--text-primary); background: rgba(255,255,255,0.04); }
+.studio-nav-btn.active {
+  background: var(--accent-blue-dim);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px var(--accent-blue-border);
+}
+.studio-nav-num {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  width: 17px;
+  height: 17px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  background: rgba(255,255,255,0.08);
+  color: var(--text-secondary);
+}
+.studio-nav-btn.active .studio-nav-num {
+  background: var(--accent-blue);
+  color: #000;
+  font-weight: 700;
+}
+
+.studio-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.studio-kpi-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 99px;
+  background: var(--ok-green-dim);
+  border: 1px solid rgba(53,208,165,0.3);
+  color: var(--ok-green);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+/* ===== Main Container ===== */
+.studio-main {
+  max-width: 1680px;
+  margin: 0 auto;
+  padding: 18px 22px 44px;
+}
+
+/* ===== Control Strip ===== */
+.ctrl-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  margin-bottom: 16px;
+}
+.ctrl-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ctrl-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-right: 2px;
+}
+.seg-group {
+  display: inline-flex;
+  background: var(--bg-void);
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+.seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 5px 11px;
+  border-radius: 6px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  white-space: nowrap;
+}
+.seg-btn:hover { color: var(--text-primary); }
+.seg-btn.active {
+  background: var(--bg-panel-3);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.12);
+}
+.seg-btn.active-blue {
+  background: var(--accent-blue-dim);
+  color: var(--accent-blue);
+  box-shadow: inset 0 0 0 1px var(--accent-blue-border);
+}
+.toggle-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel-2);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  user-select: none;
+}
+.toggle-chip:hover { border-color: var(--border-strong); color: var(--text-primary); }
+.toggle-chip.on-red {
+  border-color: rgba(255,92,92,0.5);
+  background: var(--err-red-dim);
+  color: #ff9c9c;
+}
+.toggle-chip.on-amber {
+  border-color: rgba(245,166,35,0.5);
+  background: var(--warn-amber-dim);
+  color: #ffd07a;
+}
+.toggle-chip.on-blue {
+  border-color: var(--accent-blue-border);
+  background: var(--accent-blue-dim);
+  color: #82c4ff;
+}
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  display: inline-block;
+}
+
+/* ===== Mode 1: Current Audit Layout ===== */
+.audit-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 370px;
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 1280px) {
+  .audit-layout { grid-template-columns: 1fr; }
+}
+
+.window-stage {
+  background: radial-gradient(circle at 50% 0%, rgba(41,151,255,0.06), transparent 60%), #050506;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  padding: 16px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.stage-ruler {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-bottom: 10px;
+  padding: 0 2px;
+}
+.stage-ruler-metrics {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.ruler-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: var(--bg-panel-2);
+  border: 1px solid var(--border-hairline);
+}
+.ruler-tag.bad { color: var(--err-red); border-color: rgba(255,92,92,0.35); background: var(--err-red-dim); }
+.ruler-tag.warn { color: var(--warn-amber); border-color: rgba(245,166,35,0.35); background: var(--warn-amber-dim); }
+.ruler-tag.ok { color: var(--ok-green); border-color: rgba(53,208,165,0.35); background: var(--ok-green-dim); }
+
+/* ===== Simulated Desktop Window Frame ===== */
+.app-window {
+  position: relative;
+  background: #000000;
+  border: 1px solid rgba(255,255,255,0.16);
+  border-radius: 12px;
+  box-shadow: 0 24px 70px rgba(0,0,0,0.85), 0 0 0 1px rgba(0,0,0,0.9);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: width 0.25s ease, height 0.25s ease;
+  width: 100%;
+  max-width: 1180px;
+  height: 760px;
+}
+.app-window.size-1100 {
+  max-width: 920px;
+  height: 610px;
+}
+.app-window.proto-full {
+  max-width: 1260px;
+  height: 760px;
+}
+.app-window.proto-full.size-1100 {
+  max-width: 960px;
+  height: 610px;
+}
+
+/* ===== Callout Overlay System (Anchored to Regions) ===== */
+.has-callout { position: relative; }
+.callout-box {
+  position: absolute;
+  inset: 2px;
+  border: 2px dashed var(--err-red);
+  border-radius: 8px;
+  background: rgba(255, 92, 92, 0.055);
+  z-index: 35;
+  cursor: pointer;
+  transition: all 0.16s ease;
+  pointer-events: auto;
+}
+.callout-box.amber {
+  border-color: var(--warn-amber);
+  background: rgba(245, 166, 35, 0.055);
+}
+.callout-box:hover {
+  background: rgba(255, 92, 92, 0.14);
+  box-shadow: 0 0 0 2px rgba(255, 92, 92, 0.25);
+}
+.callout-box.amber:hover {
+  background: rgba(245, 166, 35, 0.14);
+  box-shadow: 0 0 0 2px rgba(245, 166, 35, 0.25);
+}
+.callout-box.active {
+  border-style: solid;
+  border-width: 2px;
+  background: rgba(255, 92, 92, 0.16);
+  box-shadow: 0 0 22px rgba(255, 92, 92, 0.32);
+  z-index: 42;
+}
+.callout-box.amber.active {
+  background: rgba(245, 166, 35, 0.16);
+  box-shadow: 0 0 22px rgba(245, 166, 35, 0.32);
+}
+.callout-tag {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--err-red);
+  color: #000;
+  font-weight: 700;
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  box-shadow: 0 3px 10px rgba(0,0,0,0.65);
+  white-space: nowrap;
+  max-width: calc(100% - 8px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.callout-box.amber .callout-tag { background: var(--warn-amber); }
+.callout-tag.pos-tr { left: auto; right: 4px; }
+.callout-tag.pos-bl { top: auto; bottom: 4px; }
+.callout-tag.pos-br { top: auto; bottom: 4px; left: auto; right: 4px; }
+
+.hide-callouts .callout-box,
+.hide-callouts .clip-line-720 { display: none !important; }
+
+/* X-Ray Chrome vs Content Overlay */
+.xray-tag { display: none; }
+.show-xray .xray-chrome {
+  position: relative;
+}
+.show-xray .xray-chrome::after {
+  content: attr(data-xray);
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 92, 92, 0.22),
+    rgba(255, 92, 92, 0.22) 8px,
+    rgba(255, 92, 92, 0.08) 8px,
+    rgba(255, 92, 92, 0.08) 16px
+  );
+  border: 1px solid rgba(255, 92, 92, 0.65);
+  color: #ffdfdf;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-shadow: 0 1px 4px #000;
+  z-index: 30;
+  pointer-events: none;
+}
+.show-xray .xray-content {
+  position: relative;
+}
+.show-xray .xray-content::after {
+  content: attr(data-xray);
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: rgba(53, 208, 165, 0.22);
+  border: 1px solid rgba(53, 208, 165, 0.7);
+  color: var(--ok-green);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  z-index: 28;
+  pointer-events: none;
+}
+
+/* 720p Clipping Line */
+.clip-line-720 {
+  position: absolute;
+  left: 64px;
+  right: 0;
+  bottom: 0;
+  height: 112px;
+  border-top: 2px dashed var(--err-red);
+  background: linear-gradient(180deg, rgba(255,92,92,0.22) 0%, rgba(255,92,92,0.08) 100%);
+  z-index: 38;
+  pointer-events: auto;
+  cursor: pointer;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: 6px 12px;
+}
+.clip-line-720.hidden-clip { display: none; }
+
+/* ===== OLD HandPulse v0.9.32 Mockup Components ===== */
+.old-titlebar {
+  height: 36px;
+  flex-shrink: 0;
+  background: #060607;
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.win-dots { display: flex; gap: 10px; color: var(--text-muted); font-size: 12px; }
+.win-dots span { width: 22px; height: 22px; display: grid; place-items: center; border-radius: 4px; }
+.win-dots span:hover { background: rgba(255,255,255,0.08); color: var(--text-primary); }
+
+.old-transport {
+  height: 58px;
+  flex-shrink: 0;
+  background: #0a0a0b;
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  overflow: hidden;
+  font-size: 11px;
+}
+.old-pill {
+  padding: 3px 8px;
+  border-radius: 99px;
+  background: var(--bg-panel-2);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.old-pill.ok { border-color: rgba(53,208,165,0.35); color: var(--ok-green); background: var(--ok-green-dim); }
+.old-pill.warn { border-color: rgba(245,166,35,0.35); color: var(--warn-amber); background: var(--warn-amber-dim); }
+.old-range-mini {
+  display: inline-flex;
+  background: #000;
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+}
+.old-range-mini span {
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+.old-range-mini span.act { background: var(--bg-panel-3); color: var(--text-primary); }
+.old-counters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  border-left: 1px solid var(--border-hairline);
+  border-right: 1px solid var(--border-hairline);
+  padding: 0 8px;
+  white-space: nowrap;
+}
+.old-btn-mini {
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel-2);
+  color: var(--text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.old-banner {
+  height: 48px;
+  flex-shrink: 0;
+  background: rgba(245, 166, 35, 0.11);
+  border-bottom: 1px solid rgba(245, 166, 35, 0.32);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 14px;
+  font-size: 11.5px;
+  color: #ffd27d;
+}
+.old-banner-btn {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(245,166,35,0.5);
+  background: rgba(245,166,35,0.18);
+  color: #ffe3ad;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.old-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  position: relative;
+}
+.old-rail {
+  width: 60px;
+  flex-shrink: 0;
+  background: #080809;
+  border-right: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 10px 0;
+  gap: 6px;
+}
+.old-rail-ico {
+  width: 38px;
+  height: 36px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+  position: relative;
+  border: 1px solid transparent;
+}
+.old-rail-ico.active {
+  background: var(--accent-blue-dim);
+  color: var(--accent-blue);
+  border-color: var(--accent-blue-border);
+}
+.old-rail-ico.ghost {
+  opacity: 0.38;
+  border: 1px dashed rgba(255,92,92,0.55);
+}
+
+.old-workspace {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: #000;
+  overflow: hidden;
+  position: relative;
+}
+.old-ghead {
+  padding: 16px 20px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+.old-ghead h1 {
+  font-size: 36px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.12;
+  color: var(--text-primary);
+}
+.old-ghead p {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.old-content {
+  flex: 1;
+  min-height: 0;
+  padding: 14px 18px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.old-inspector {
+  width: 270px;
+  flex-shrink: 0;
+  background: #0a0a0b;
+  border-left: 1px solid var(--border-hairline);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+}
+.app-window.size-1100 .old-inspector {
+  display: none;
+}
+.narrow-lost-badge {
+  display: none;
+  position: absolute;
+  right: 10px;
+  top: 10px;
+  z-index: 44;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: rgba(255,92,92,0.92);
+  color: #000;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  box-shadow: 0 4px 14px rgba(0,0,0,0.6);
+}
+.app-window.size-1100 .narrow-lost-badge { display: block; }
+.hide-callouts .narrow-lost-badge { display: none !important; }
+
+.insp-card {
+  background: var(--bg-panel-2);
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  padding: 10px 11px;
+}
+.insp-title {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  margin-bottom: 7px;
+  display: flex;
+  justify-content: space-between;
+}
+.insp-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  padding: 3px 0;
+  border-bottom: 1px solid rgba(255,255,255,0.04);
+}
+.insp-row:last-child { border-bottom: none; }
+.insp-k { color: var(--text-muted); }
+.insp-v { font-family: var(--font-mono); color: var(--text-primary); }
+.insp-v.err { color: var(--err-red); }
+.insp-v.warn { color: var(--warn-amber); }
+
+.old-livetape {
+  height: 44px;
+  flex-shrink: 0;
+  background: #09090b;
+  border-top: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+}
+.tape-chip {
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--bg-panel-2);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+/* ===== Diagnostic Panel (Right side of Mode 1) ===== */
+.diag-panel {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  position: sticky;
+  top: 74px;
+}
+.diag-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border-hairline);
+  padding-bottom: 10px;
+}
+.diag-header h2 { font-size: 13.5px; font-weight: 600; }
+.issue-pills {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+}
+.issue-pill-btn {
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel-2);
+  color: var(--text-muted);
+  border-radius: 6px;
+  padding: 5px 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  text-align: center;
+}
+.issue-pill-btn:hover { border-color: var(--border-strong); color: var(--text-primary); }
+.issue-pill-btn.active {
+  background: var(--err-red-dim);
+  border-color: rgba(255,92,92,0.55);
+  color: #ffb3b3;
+  font-weight: 700;
+}
+.issue-pill-btn.amber.active {
+  background: var(--warn-amber-dim);
+  border-color: rgba(245,166,35,0.55);
+  color: #ffd58a;
+}
+
+.diag-card {
+  background: var(--bg-panel-2);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  padding: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.diag-badge-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.sev-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  padding: 2px 7px;
+  border-radius: 5px;
+}
+.sev-p0 { background: var(--err-red-dim); color: var(--err-red); border: 1px solid rgba(255,92,92,0.35); }
+.sev-p1 { background: var(--warn-amber-dim); color: var(--warn-amber); border: 1px solid rgba(245,166,35,0.35); }
+.src-badge {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--accent-blue);
+  background: var(--accent-blue-dim);
+  padding: 2px 7px;
+  border-radius: 5px;
+}
+.diag-title { font-size: 14px; font-weight: 600; line-height: 1.35; }
+.diag-sec-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+.diag-text { font-size: 12.2px; color: var(--text-secondary); line-height: 1.55; }
+.diag-list { padding-left: 16px; font-size: 12px; color: var(--text-secondary); display: flex; flex-direction: column; gap: 4px; }
+.gain-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.gain-chip {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--ok-green);
+  background: var(--ok-green-dim);
+  border: 1px solid rgba(53,208,165,0.3);
+  padding: 3px 8px;
+  border-radius: 5px;
+}
+.btn-primary {
+  border: none;
+  background: var(--accent-blue);
+  color: #000;
+  font-weight: 600;
+  font-size: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: filter 0.15s ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.btn-primary:hover { filter: brightness(1.1); }
+.btn-ghost {
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel-3);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.btn-ghost:hover { border-color: var(--border-strong); background: rgba(255,255,255,0.08); }
+
+/* ===== Mode 2: Diagnostic & Solution Matrix ===== */
+.matrix-grid-top {
+  display: grid;
+  grid-template-columns: 1.1fr 1fr;
+  gap: 16px;
+  margin-bottom: 18px;
+}
+@media (max-width: 1080px) { .matrix-grid-top { grid-template-columns: 1fr; } }
+
+.section-card {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  padding: 18px 20px;
+}
+.section-card h2 {
+  font-size: 15px;
+  font-weight: 600;
+  margin-bottom: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.section-sub { font-size: 12px; color: var(--text-muted); margin-bottom: 16px; }
+
+.budget-block { margin-bottom: 14px; }
+.budget-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+.budget-bar {
+  height: 24px;
+  border-radius: 6px;
+  background: var(--bg-void);
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
+  display: flex;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.bar-seg {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  overflow: hidden;
+  padding: 0 4px;
+}
+.bar-red { background: rgba(255,92,92,0.32); color: #ffb5b5; border-right: 1px solid rgba(0,0,0,0.5); }
+.bar-amber { background: rgba(245,166,35,0.30); color: #ffd992; border-right: 1px solid rgba(0,0,0,0.5); }
+.bar-green { background: rgba(53,208,165,0.26); color: #8af0d2; }
+.bar-blue { background: rgba(41,151,255,0.28); color: #9cd1ff; border-right: 1px solid rgba(0,0,0,0.5); }
+
+.ia-flow {
+  display: grid;
+  grid-template-columns: 1fr 44px 1.25fr;
+  gap: 8px;
+  align-items: center;
+}
+.ia-col { display: flex; flex-direction: column; gap: 6px; }
+.ia-node {
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--bg-panel-2);
+  border: 1px solid var(--border-hairline);
+  font-size: 11.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.ia-node.old-ghost { border-style: dashed; border-color: rgba(255,92,92,0.45); color: #ffb3b3; }
+.ia-node.new-node { border-color: rgba(41,151,255,0.38); background: rgba(41,151,255,0.08); }
+.ia-node.new-set { border-color: rgba(53,208,165,0.35); background: rgba(53,208,165,0.08); margin-top: 6px; }
+.ia-sub { font-size: 10.5px; color: var(--text-muted); font-family: var(--font-mono); }
+
+.map-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 980px) { .map-grid { grid-template-columns: 1fr; } }
+.map-card {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color 0.16s ease;
+}
+.map-card:hover { border-color: var(--accent-blue-border); }
+.map-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.map-num {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--err-red-dim);
+  color: var(--err-red);
+}
+.map-cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.map-box {
+  background: var(--bg-panel-2);
+  border: 1px solid var(--border-hairline);
+  border-radius: 7px;
+  padding: 9px 10px;
+  font-size: 11.8px;
+}
+.map-box.prob { border-left: 2px solid var(--err-red); }
+.map-box.sol { border-left: 2px solid var(--ok-green); }
+.map-actions { display: flex; gap: 8px; justify-content: flex-end; }
+
+/* ===== Mode 3: REDESIGNED HandPulse Prototype ===== */
+.new-topbar {
+  height: 48px;
+  flex-shrink: 0;
+  background: #08080a;
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 14px;
+  gap: 12px;
+  position: relative;
+  z-index: 40;
+}
+.new-tb-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 170px;
+}
+.new-brand-dot {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, #2997ff, #35d0a5);
+  display: grid;
+  place-items: center;
+  color: #000;
+  font-weight: 800;
+  font-size: 11px;
+}
+.new-page-title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.new-page-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  border-left: 1px solid var(--border-hairline);
+  padding-left: 9px;
+}
+
+.new-range-group {
+  display: inline-flex;
+  background: #000;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+.new-range-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.new-range-btn:hover { color: var(--text-primary); }
+.new-range-btn.active {
+  background: var(--bg-panel-3);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.12);
+}
+
+.new-tb-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.capture-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: 99px;
+  border: 1px solid rgba(53,208,165,0.4);
+  background: var(--ok-green-dim);
+  color: var(--ok-green);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.capture-pill-btn:hover { filter: brightness(1.12); }
+.capture-pill-btn.paused {
+  border-color: rgba(245,166,35,0.45);
+  background: var(--warn-amber-dim);
+  color: var(--warn-amber);
+}
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel-2);
+  color: var(--text-secondary);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.icon-btn:hover { color: var(--text-primary); border-color: var(--border-strong); }
+
+/* Capture & Privacy Unified Popover */
+.capture-popover {
+  position: absolute;
+  top: 46px;
+  right: 92px;
+  width: 300px;
+  background: #121215;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 14px;
+  box-shadow: 0 20px 50px rgba(0,0,0,0.85);
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+.pop-divider { height: 1px; background: var(--border-hairline); }
+
+/* Switch Toggle */
+.hp-switch {
+  width: 34px;
+  height: 19px;
+  border-radius: 99px;
+  background: rgba(255,255,255,0.16);
+  position: relative;
+  cursor: pointer;
+  border: none;
+  transition: background 0.18s ease;
+  flex-shrink: 0;
+}
+.hp-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.18s ease;
+}
+.hp-switch.on { background: var(--accent-blue); }
+.hp-switch.on::after { transform: translateX(15px); }
+.hp-switch.on-green { background: var(--ok-green); }
+.hp-switch.on-green::after { transform: translateX(15px); }
+
+/* Redesigned Body & Grouped 72px Rail */
+.new-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  position: relative;
+  overflow: hidden;
+}
+.new-rail {
+  width: 72px;
+  flex-shrink: 0;
+  background: #08080a;
+  border-right: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 10px 6px;
+}
+.new-rail-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.new-rail-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 9px;
+  padding: 8px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.new-rail-btn:hover { background: rgba(255,255,255,0.05); color: var(--text-primary); }
+.new-rail-btn.active {
+  background: var(--accent-blue-dim);
+  border-color: var(--accent-blue-border);
+  color: var(--accent-blue);
+}
+.new-rail-btn span { font-size: 10.5px; font-weight: 500; }
+
+.new-workspace {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  background: #000;
+  overflow-y: auto;
+  padding: 16px 20px 22px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* Sub-tabs inside workspaces */
+.subtab-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.subtabs {
+  display: inline-flex;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  padding: 3px;
+  gap: 3px;
+}
+.subtab-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 5px 13px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.subtab-btn:hover { color: var(--text-primary); }
+.subtab-btn.active {
+  background: var(--bg-panel-3);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.12);
+}
+
+/* Generic Dark-Hall Cards inside App */
+.hp-card {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: 11px;
+  padding: 14px 16px;
+}
+.hp-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+.hp-card-title { font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
+.hp-card-meta { font-size: 11px; color: var(--text-muted); font-family: var(--font-mono); }
+
+.kpi-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.kpi-box {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  padding: 13px 15px;
+}
+.kpi-label { font-size: 11.5px; color: var(--text-muted); }
+.kpi-val {
+  font-size: 24px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  margin-top: 4px;
+  letter-spacing: -0.02em;
+}
+.kpi-sub { font-size: 11px; color: var(--text-muted); margin-top: 3px; }
+
+/* Keyboard Heatmap Grid */
+.kb-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  user-select: none;
+}
+.kb-row {
+  display: flex;
+  gap: 4px;
+}
+.kb-key {
+  height: 36px;
+  min-width: 0;
+  flex: 1;
+  border-radius: 6px;
+  border: 1px solid rgba(255,255,255,0.1);
+  background: #141417;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.1s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+  padding: 2px;
+  position: relative;
+}
+.kb-key:hover {
+  border-color: rgba(255,255,255,0.38);
+  transform: translateY(-1px);
+  z-index: 2;
+}
+.kb-key.selected {
+  border-color: #fff;
+  box-shadow: 0 0 0 2px var(--accent-blue);
+  z-index: 3;
+}
+.kb-key .k-cnt { font-size: 8.5px; opacity: 0.72; margin-top: 1px; }
+.kb-key.heat-1 { background: #132235; border-color: rgba(41,151,255,0.28); color: #b8dcff; }
+.kb-key.heat-2 { background: #163b63; border-color: rgba(41,151,255,0.52); color: #e2f1ff; }
+.kb-key.heat-3 { background: #1e62a8; border-color: rgba(41,151,255,0.8); color: #fff; }
+.kb-key.heat-4 { background: #2997ff; border-color: #82c4ff; color: #000; font-weight: 700; }
+.kb-key.heat-5 { background: #35d0a5; border-color: #8cf2d5; color: #000; font-weight: 700; }
+.kb-key.compact { height: 28px; font-size: 9.5px; }
+.kb-key.compact .k-cnt { display: none; }
+
+/* Slide-out 280px Key Detail Drawer */
+.key-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 280px;
+  background: rgba(14, 14, 17, 0.97);
+  backdrop-filter: blur(12px);
+  border-left: 1px solid var(--border-strong);
+  box-shadow: -16px 0 42px rgba(0,0,0,0.72);
+  padding: 16px;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transform: translateX(100%);
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.key-drawer.open { transform: translateX(0); }
+
+/* ScreenGrid 4x3 */
+.screen-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  grid-template-rows: repeat(3, 1fr);
+  gap: 6px;
+  aspect-ratio: 16 / 9;
+}
+.sg-cell {
+  border-radius: 7px;
+  border: 1px solid rgba(255,255,255,0.08);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.sg-cell:hover { border-color: rgba(255,255,255,0.35); transform: scale(1.02); }
+.sg-cell.active { border-color: #fff; box-shadow: 0 0 0 2px var(--accent-blue); }
+
+/* Soft info banner */
+.soft-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 13px;
+  border-radius: 8px;
+  background: var(--warn-amber-dim);
+  border: 1px solid rgba(245,166,35,0.36);
+  color: #ffd58a;
+  font-size: 12px;
+}
+
+/* Data Table */
+.hp-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.hp-table th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--text-muted);
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-hairline);
+  font-size: 11px;
+}
+.hp-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid rgba(255,255,255,0.04);
+  color: var(--text-secondary);
+}
+.hp-table tr:hover td { background: rgba(255,255,255,0.03); }
+
+/* Apps 2-Col */
+.apps-split {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 14px;
+  flex: 1;
+  min-height: 0;
+}
+.app-list-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.app-list-item:hover { background: rgba(255,255,255,0.04); }
+.app-list-item.active {
+  background: var(--accent-blue-dim);
+  border-color: var(--accent-blue-border);
+}
+
+/* Mode 4: Side-by-Side Compare */
+.delta-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+@media (max-width: 900px) { .delta-strip { grid-template-columns: repeat(2, 1fr); } }
+.delta-card {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+.delta-label { font-size: 11.5px; color: var(--text-muted); }
+.delta-val {
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.delta-old { color: var(--err-red); text-decoration: line-through; opacity: 0.78; font-size: 13px; }
+.delta-new { color: var(--ok-green); }
+
+.compare-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+@media (max-width: 1180px) { .compare-split { grid-template-columns: 1fr; } }
+.compare-pane {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.compare-pane.before { border-color: rgba(255,92,92,0.3); }
+.compare-pane.after { border-color: rgba(53,208,165,0.35); }
+.compare-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.compare-frame {
+  height: 540px;
+  border-radius: 9px;
+  border: 1px solid rgba(255,255,255,0.12);
+  background: #000;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+/* Toast Notification */
+.toast {
+  position: fixed;
+  bottom: 22px;
+  left: 50%;
+  transform: translateX(-50%) translateY(20px);
+  background: #18181c;
+  border: 1px solid var(--accent-blue-border);
+  color: var(--text-primary);
+  padding: 9px 16px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  box-shadow: 0 14px 36px rgba(0,0,0,0.75);
+  z-index: 200;
+  opacity: 0;
+  pointer-events: none;
+  transition: all 0.2s ease;
+}
+.toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+/* Trajectory Canvas */
+.traj-canvas-box {
+  position: relative;
+  background: radial-gradient(circle at 50% 50%, #0d1118 0%, #050507 100%);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  overflow: hidden;
+  height: 360px;
+}
+.traj-canvas-box canvas { width: 100%; height: 100%; display: block; }
+
+/* Gamepad Interactive SVG */
+.gp-btn { cursor: pointer; transition: all 0.12s ease; }
+.gp-btn:hover { filter: brightness(1.35); }
+.gp-btn.pressed { fill: #2997ff !important; stroke: #82c4ff !important; }
+</style>
+</head>
+<body>
+
+<!-- ===== TOP STUDIO HEADER ===== -->
+<header class="studio-header">
+  <div class="studio-brand">
+    <div class="studio-logo">HP</div>
+    <div class="studio-title">HandPulse HCI / UI 审视与重构交互演示</div>
+    <span class="studio-badge">v0.9.32 Audit</span>
+  </div>
+
+  <nav class="studio-nav" id="studioNav">
+    <button class="studio-nav-btn active" data-mode="audit">
+      <span class="studio-nav-num">1</span>现状问题标注
+    </button>
+    <button class="studio-nav-btn" data-mode="matrix">
+      <span class="studio-nav-num">2</span>问题 → 方案矩阵
+    </button>
+    <button class="studio-nav-btn" data-mode="redesign">
+      <span class="studio-nav-num">3</span>修改后交互原型
+    </button>
+    <button class="studio-nav-btn" data-mode="compare">
+      <span class="studio-nav-num">4</span>同屏前后对比
+    </button>
+  </nav>
+
+  <div class="studio-meta">
+    <span class="studio-kpi-pill">有效内容区 69% → 94%</span>
+  </div>
+</header>
+
+<main class="studio-main">
+
+  <!-- ===================================================================== -->
+  <!-- MODE 1: CURRENT UI WITH INTERACTIVE CALLOUT BOXES                     -->
+  <!-- ===================================================================== -->
+  <section id="mode-audit">
+    <div class="ctrl-bar">
+      <div class="ctrl-group">
+        <span class="ctrl-label">典型问题页面：</span>
+        <div class="seg-group" id="oldScreenSeg">
+          <button class="seg-btn active" data-old-screen="mouse">鼠标页（5×复读+裁切）</button>
+          <button class="seg-btn" data-old-screen="keyboard">键盘页（3×重复+M4死控件）</button>
+          <button class="seg-btn" data-old-screen="trajectory">轨迹页（无开关+遥测侧栏）</button>
+          <button class="seg-btn" data-old-screen="data">数据浏览页（错位LiveTape+假查询）</button>
+        </div>
+      </div>
+
+      <div class="ctrl-group">
+        <button class="toggle-chip on-red" id="toggleCalloutsBtn"><span class="dot"></span>显示问题框标注 (#1–#8)</button>
+        <button class="toggle-chip" id="toggleXrayBtn"><span class="dot"></span>框架占用 X-Ray 透视</button>
+        <button class="toggle-chip on-amber" id="toggleOldBannerBtn"><span class="dot"></span>告警横幅 (+56px)</button>
+        <div class="seg-group" id="oldSizeSeg">
+          <button class="seg-btn active" data-size="1440">1440×900 默认</button>
+          <button class="seg-btn" data-size="1100">1100×720 最小窗口</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="audit-layout">
+      <!-- Left: Simulated Existing HandPulse v0.9.32 Desktop Shell -->
+      <div class="window-stage">
+        <div class="stage-ruler">
+          <span id="oldWindowDesc">当前模拟：<strong>HandPulse v0.9.32 现状桌面壳</strong>（点击任意红/琥珀色虚线框 `#1`–`#8` 查看诊断与修复方案）</span>
+          <div class="stage-ruler-metrics" id="oldRulerMetrics">
+            <span class="ruler-tag bad">框架占位 38%</span>
+            <span class="ruler-tag warn">有效内容区 62%</span>
+            <span class="ruler-tag bad">纵向 Chrome 284px</span>
+          </div>
+        </div>
+
+        <div class="app-window" id="oldAppWindow">
+          <!-- Narrow screen warning when Inspector vanishes -->
+          <div class="narrow-lost-badge" onclick="selectIssue(6)" style="cursor:pointer;">
+            #4/#6 1100px 下 300px Inspector 直接消失且无抽屉入口！
+          </div>
+
+          <!-- 38px TitleBar + 64px Transport wrapped for #1 callout -->
+          <div class="has-callout" id="oldTopChromeWrap">
+            <div class="old-titlebar xray-chrome" data-xray="TitleBar 38px（大面积空白）">
+              <div style="display:flex;align-items:center;gap:7px;">
+                <span style="width:8px;height:8px;border-radius:50%;background:#2997ff;display:inline-block;"></span>
+                <span style="color:#c7c7cc;font-weight:500;">HandPulse</span>
+                <span style="color:#636366;font-family:var(--font-mono);font-size:10.5px;">v0.9.32</span>
+              </div>
+              <div class="win-dots"><span>─</span><span>□</span><span>×</span></div>
+            </div>
+
+            <div class="old-transport xray-chrome" data-xray="Transport 64px（10 项堆砌 + 重复暂停）">
+              <span class="old-pill ok"><span class="dot"></span>采集中 · 完整</span>
+              <span class="mono" style="color:#8e8e93;">2026-12-12</span>
+              <div class="old-range-mini">
+                <span>本次</span><span class="act">今日</span><span>24H</span><span>7天</span><span>30天</span>
+              </div>
+              <div class="old-counters">
+                <span>按键 <strong style="color:#f5f5f7;">4,218</strong></span>
+                <span>点击 <strong style="color:#2997ff;">498</strong></span>
+                <span>滚轮 <strong style="color:#f5f5f7;">312</strong></span>
+              </div>
+              <span class="mono" style="color:#636366;margin-left:auto;">16:42:18</span>
+              <span class="old-btn-mini">分享</span>
+              <span class="old-btn-mini" style="border-color:rgba(245,166,35,0.4);color:#f5a623;">暂停</span>
+            </div>
+
+            <div class="callout-box" data-issue="1" onclick="selectIssue(1)">
+              <span class="callout-tag">#1 双层顶栏 102px + 10项堆砌 &amp; 重复暂停</span>
+            </div>
+          </div>
+
+          <!-- Optional 56px CaptureStatusBanner -->
+          <div class="old-banner has-callout xray-chrome" id="oldStatusBanner" data-xray="CaptureStatusBanner 56px（误导性按钮）">
+            <div>⚠ 采集权限提示：部分低权限进程按键可能无法捕获（点击右侧前往排查）</div>
+            <button class="old-banner-btn" onclick="showToast('现状 Bug：此按钮文案写「开机自启设置」，与采集权限提示不符！')">开机自启设置</button>
+            <div class="callout-box amber" data-issue="1" onclick="selectIssue(1)">
+              <span class="callout-tag pos-tr">#1 56px 横幅 + 误导文案「开机自启设置」</span>
+            </div>
+          </div>
+
+          <!-- Body: 64px Rail + Workspace + 300px Permanent Inspector -->
+          <div class="old-body">
+            <!-- 64px Icon-only 8-item Rail -->
+            <div class="old-rail has-callout xray-chrome" data-xray="Rail 64px">
+              <div class="old-rail-ico" title="概览(无标签)">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12l2-2m0 0l7-7 7 7M5 10v10h14V10"/></svg>
+              </div>
+              <div class="old-rail-ico" id="oldRail-keyboard" title="键盘(无标签)">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 15h10"/></svg>
+              </div>
+              <div class="old-rail-ico active" id="oldRail-mouse" title="鼠标(无标签)">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 7v4"/></svg>
+              </div>
+              <div class="old-rail-ico" id="oldRail-trajectory" title="轨迹(无标签)">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 17c4-8 6 2 10-6s5-4 8-6"/></svg>
+              </div>
+              <div class="old-rail-ico" title="手柄(无标签)">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="7" width="20" height="11" rx="4"/><path d="M6 12h4M8 10v4M16 11h.01M18 13h.01"/></svg>
+              </div>
+              <div class="old-rail-ico ghost" title="应用（关闭前台记录时直接从导航消失！）">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+              </div>
+              <div class="old-rail-ico" id="oldRail-data" title="数据(无标签)">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/></svg>
+              </div>
+              <div class="old-rail-ico" title="设置(无标签)" style="margin-top:auto;">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+              </div>
+              <div class="callout-box amber" data-issue="3" onclick="selectIssue(3)">
+                <span class="callout-tag" style="writing-mode:horizontal-tb;left:2px;top:4px;font-size:10px;padding:2px 5px;">#3</span>
+              </div>
+            </div>
+
+            <!-- Main Workspace (Dynamic by Selected Old Screen) -->
+            <div class="old-workspace" id="oldWorkspaceHost"></div>
+
+            <!-- 300px Permanent Inspector (Dynamic by Selected Old Screen) -->
+            <aside class="old-inspector has-callout xray-chrome" id="oldInspectorHost" data-xray="常驻 Inspector 300px（侵占横向空间）"></aside>
+
+            <!-- 720p Clipping Overlay (visible in 1100x720 or when Mouse screen active) -->
+            <div class="clip-line-720 hidden-clip" id="oldClipLine" onclick="selectIssue(6)">
+              <span class="callout-tag" style="position:static;">#6 1100×720 最小窗口裁切红线（底部 155px 溢出不可见）</span>
+              <span class="mono" style="font-size:11px;color:#ffb5b5;">overflow: hidden 导致底层卡片/按钮被截断</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: Interactive Diagnostic & Solution Card Panel -->
+      <aside class="diag-panel">
+        <div class="diag-header">
+          <h2>问题诊断与对应方案</h2>
+          <span class="mono" style="font-size:11px;color:var(--text-muted);">共 8 项核心缺陷</span>
+        </div>
+
+        <div class="issue-pills" id="issuePills"></div>
+
+        <div class="diag-card" id="diagCardHost"></div>
+
+        <div style="font-size:11.5px;color:var(--text-muted);line-height:1.5;padding:0 2px;">
+          提示：点击左侧画面中的任意编号虚线框，或点击上方 <span class="mono">#1–#8</span> 编号，将自动定位到最典型的现状屏幕并高亮对应区域。
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- MODE 2: DIAGNOSTIC & SOLUTION MATRIX                                  -->
+  <!-- ===================================================================== -->
+  <section id="mode-matrix" class="hidden">
+    <div class="matrix-grid-top">
+      <!-- Viewport Space Budget Card -->
+      <div class="section-card">
+        <h2>
+          <span>视口空间释放量化对比</span>
+          <span class="gain-chip">有效内容区 69% → 94% (+25pt)</span>
+        </h2>
+        <div class="section-sub">通过合并双顶栏、取消 46px 超大页头与移除常驻 300px Inspector，把空间还给热力图与趋势数据</div>
+
+        <div class="budget-block">
+          <div class="budget-head">
+            <span><strong>纵向框架占用</strong>（900px 高度基准，不含告警横幅）</span>
+            <span class="mono" style="color:var(--ok-green);">释放 ~135px ~ 180px</span>
+          </div>
+          <div class="budget-bar" style="margin-bottom:6px;">
+            <div class="bar-seg bar-red" style="width:11.5%;" title="TitleBar 38 + Transport 64">双顶栏 102px</div>
+            <div class="bar-seg bar-amber" style="width:14%;" title="g-head 126px">大页头 126px</div>
+            <div class="bar-seg bar-green" style="width:74.5%;">现状内容区 672px（720p 下仅剩 492px 且裁切）</div>
+          </div>
+          <div class="budget-bar">
+            <div class="bar-seg bar-blue" style="width:5.5%;">48px</div>
+            <div class="bar-seg bar-green" style="width:94.5%;">重构后：单层融合顶栏 48px → 有效纵向空间 852px (+180px)</div>
+          </div>
+        </div>
+
+        <div class="budget-block" style="margin-bottom:0;">
+          <div class="budget-head">
+            <span><strong>横向有效宽度</strong>（1440px 宽度基准）</span>
+            <span class="mono" style="color:var(--ok-green);">释放 +292px / 300px Inspector</span>
+          </div>
+          <div class="budget-bar" style="margin-bottom:6px;">
+            <div class="bar-seg bar-amber" style="width:5%;">64</div>
+            <div class="bar-seg bar-green" style="width:74%;">现状工作区 1076px（常被四栏挤压）</div>
+            <div class="bar-seg bar-red" style="width:21%;">常驻 Inspector 300px</div>
+          </div>
+          <div class="budget-bar">
+            <div class="bar-seg bar-blue" style="width:5.5%;">72</div>
+            <div class="bar-seg bar-green" style="width:94.5%;">重构后：带标签 Rail 72px → 100% 弹性主画布 1368px（按需滑出 280px 抽屉）</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Information Architecture Convergence Diagram -->
+      <div class="section-card">
+        <h2>
+          <span>信息架构收敛：8 项平铺 → 5 主工作区 + 1 设置</span>
+          <span class="gain-chip">消除孤岛与消失术</span>
+        </h2>
+        <div class="section-sub">按「操作对象与心智模型」归类，合并强相关路由并取消条件隐藏导航</div>
+
+        <div class="ia-flow">
+          <div class="ia-col">
+            <div class="ia-node"><span>Stats（统计）</span><span class="ia-sub">旧 #1</span></div>
+            <div class="ia-node"><span>Data（数据浏览）</span><span class="ia-sub">旧 #7</span></div>
+            <div class="ia-node"><span>Keyboard（键盘）</span><span class="ia-sub">旧 #2</span></div>
+            <div class="ia-node"><span>Mouse（鼠标）</span><span class="ia-sub">旧 #3</span></div>
+            <div class="ia-node"><span>Trajectory（轨迹）</span><span class="ia-sub">旧 #4</span></div>
+            <div class="ia-node old-ghost"><span>Apps（关即消失）</span><span class="ia-sub">旧 #6</span></div>
+            <div class="ia-node"><span>Gamepad（手柄）</span><span class="ia-sub">旧 #5</span></div>
+            <div class="ia-node"><span>Settings（长页）</span><span class="ia-sub">旧 #8</span></div>
+          </div>
+
+          <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;color:var(--accent-blue);font-family:var(--font-mono);font-size:15px;">
+            <span>⟶</span><span>⟶</span><span>⟶</span><span>⟶</span><span>⟶</span>
+          </div>
+
+          <div class="ia-col">
+            <div class="ia-node new-node">
+              <div><strong>1. 概览</strong><div class="ia-sub">趋势图表 | 历史明细（合并 Data）</div></div>
+            </div>
+            <div class="ia-node new-node">
+              <div><strong>2. 键盘</strong><div class="ia-sub">100% 热力图 + 280px 按需单键抽屉</div></div>
+            </div>
+            <div class="ia-node new-node">
+              <div><strong>3. 鼠标</strong><div class="ia-sub">热力与按键 | 移动轨迹（内联开关）</div></div>
+            </div>
+            <div class="ia-node new-node">
+              <div><strong>4. 应用</strong><div class="ia-sub">常驻可见 · 2 栏（键鼠概览 | 操作习惯）</div></div>
+            </div>
+            <div class="ia-node new-node">
+              <div><strong>5. 手柄</strong><div class="ia-sub">实时测试 | 历史按键</div></div>
+            </div>
+            <div class="ia-node new-set">
+              <div><strong>底部 · 设置</strong><div class="ia-sub">4 分段 Tab + 吸收底层工程遥测</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 8-to-8 Mapping Grid -->
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+      <h2 style="font-size:15px;font-weight:600;">8 大核心问题 → 8 大重构方案（1-to-1 映射）</h2>
+      <span style="font-size:12px;color:var(--text-muted);">点击任意卡片可直接跳转定位现状框选或体验修改后原型</span>
+    </div>
+    <div class="map-grid" id="matrixCardsHost"></div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- MODE 3: FULLY INTERACTIVE REDESIGNED PROTOTYPE                        -->
+  <!-- ===================================================================== -->
+  <section id="mode-redesign" class="hidden">
+    <div class="ctrl-bar">
+      <div class="ctrl-group">
+        <span class="studio-kpi-pill" style="font-size:11.5px;">✓ 全功能可交互原型</span>
+        <span style="font-size:12px;color:var(--text-secondary);">试试：点击顶栏「采集状态胶囊」、点击键盘任意按键滑出抽屉、操作轨迹开关与回放、切换 1100×720 验证零裁切</span>
+      </div>
+      <div class="ctrl-group">
+        <span class="ctrl-label">窗口尺寸模拟：</span>
+        <div class="seg-group" id="newSizeSeg">
+          <button class="seg-btn active" data-size="1440">1440×900 默认</button>
+          <button class="seg-btn" data-size="1100">1100×720 最小窗口（零裁切）</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="window-stage">
+      <div class="stage-ruler">
+        <span>重构方案预览：<strong>HandPulse Redesigned</strong>（单层 48px 融合顶栏 · 72px 分组标签导航 · 5+1 工作区 · 0px 裁切）</span>
+        <div class="stage-ruler-metrics" id="newRulerMetrics">
+          <span class="ruler-tag ok">框架占位 11%</span>
+          <span class="ruler-tag ok">有效内容区 89%–94%</span>
+          <span class="ruler-tag ok">同屏数据复读 1×</span>
+        </div>
+      </div>
+
+      <div class="app-window proto-full" id="newAppWindow">
+        <!-- 48px Single Unified Topbar -->
+        <div class="new-topbar">
+          <div class="new-tb-left">
+            <div class="new-brand-dot">HP</div>
+            <span class="new-page-title" id="newPageTitle">鼠标</span>
+            <span class="new-page-sub" id="newPageSub">热力与按键</span>
+          </div>
+
+          <!-- Unified Range Selector (Auto-hides on Gamepad & Settings!) -->
+          <div class="new-range-group" id="newRangeGroup">
+            <button class="new-range-btn" data-range="session">本次</button>
+            <button class="new-range-btn active" data-range="today">今日</button>
+            <button class="new-range-btn" data-range="24h">24H</button>
+            <button class="new-range-btn" data-range="7d">7天</button>
+            <button class="new-range-btn" data-range="30d">30天</button>
+          </div>
+
+          <div class="new-tb-right">
+            <button class="capture-pill-btn" id="capturePillBtn">
+              <span class="dot"></span>
+              <span id="capturePillText">采集中 · 完整</span>
+              <span style="font-size:10px;opacity:0.75;">▾</span>
+            </button>
+            <button class="icon-btn" title="生成数据分享卡" onclick="showToast('已生成当前视图 Dark-Hall 分享卡片（PNG 已复制）')">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.59 13.51l6.83 3.98M15.41 6.51l-6.82 3.98"/></svg>
+            </button>
+            <div class="win-dots"><span>─</span><span>□</span><span>×</span></div>
+          </div>
+
+          <!-- Unified Capture & Privacy Popover -->
+          <div class="capture-popover hidden" id="capturePopover">
+            <div class="pop-row">
+              <div>
+                <div style="font-weight:600;font-size:12.5px;">采集与隐私状态</div>
+                <div style="font-size:11px;color:var(--text-muted);" id="popStatusDesc">底层钩子运行正常 · 本地 SQLite 加密存储</div>
+              </div>
+              <button class="btn-primary" style="padding:5px 10px;font-size:11.5px;" id="popPauseBtn">暂停采集</button>
+            </div>
+            <div class="pop-divider"></div>
+            <div class="pop-row">
+              <span style="color:var(--text-secondary);">采集模式</span>
+              <div class="seg-group" id="popModeSeg">
+                <button class="seg-btn" data-capmode="standard">普通</button>
+                <button class="seg-btn active-blue" data-capmode="full">完整</button>
+              </div>
+            </div>
+            <div class="pop-row">
+              <div>
+                <div>记录前台应用</div>
+                <div style="font-size:10.5px;color:var(--text-muted);">关闭后仍保留「应用」导航与历史</div>
+              </div>
+              <button class="hp-switch on-green" id="popAppToggle"></button>
+            </div>
+            <div class="pop-row">
+              <div>
+                <div>记录鼠标轨迹</div>
+                <div style="font-size:10.5px;color:var(--text-muted);">与轨迹页顶部开关实时联动</div>
+              </div>
+              <button class="hp-switch on-green" id="popTrajToggle"></button>
+            </div>
+            <div class="pop-divider"></div>
+            <div class="pop-row">
+              <span style="font-size:11px;color:var(--text-muted);">数据保留期：<strong style="color:var(--text-secondary);">90 天</strong></span>
+              <button class="btn-ghost" style="padding:4px 9px;font-size:11px;" onclick="resetSession()">重置本次会话</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Body: Grouped Labeled 72px Rail + Elastic Workspace + Slide-out Drawer -->
+        <div class="new-body">
+          <nav class="new-rail" id="newRail">
+            <div class="new-rail-group">
+              <button class="new-rail-btn" data-page="overview">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 13.5l5-5 4 4 9-9"/><path d="M3 20h18"/></svg>
+                <span>概览</span>
+              </button>
+              <button class="new-rail-btn" data-page="keyboard">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 15h10"/></svg>
+                <span>键盘</span>
+              </button>
+              <button class="new-rail-btn active" data-page="mouse">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 7v4"/></svg>
+                <span>鼠标</span>
+              </button>
+              <button class="new-rail-btn" data-page="apps">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+                <span>应用</span>
+              </button>
+              <button class="new-rail-btn" data-page="gamepad">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="7" width="20" height="11" rx="4"/><path d="M6 12h4M8 10v4M16 11h.01M18 13h.01"/></svg>
+                <span>手柄</span>
+              </button>
+            </div>
+
+            <div class="new-rail-group" style="border-top:1px solid var(--border-hairline);padding-top:8px;">
+              <button class="new-rail-btn" data-page="settings">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+                <span>设置</span>
+              </button>
+            </div>
+          </nav>
+
+          <!-- Main Elastic Workspace -->
+          <div class="new-workspace" id="newWorkspaceHost"></div>
+
+          <!-- On-demand 280px Keyboard Key Detail Slide-Out Drawer -->
+          <aside class="key-drawer" id="keyDetailDrawer"></aside>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- MODE 4: SIDE-BY-SIDE BEFORE / AFTER COMPARE                           -->
+  <!-- ===================================================================== -->
+  <section id="mode-compare" class="hidden">
+    <div class="delta-strip">
+      <div class="delta-card">
+        <div class="delta-label">非内容框架占比（Chrome）</div>
+        <div class="delta-val"><span class="delta-old">38%</span><span>→</span><span class="delta-new">11%</span></div>
+      </div>
+      <div class="delta-card">
+        <div class="delta-label">同屏指标复读次数</div>
+        <div class="delta-val"><span class="delta-old">5×</span><span>→</span><span class="delta-new">1×</span></div>
+      </div>
+      <div class="delta-card">
+        <div class="delta-label">一级导航结构</div>
+        <div class="delta-val"><span class="delta-old">8 项平铺</span><span>→</span><span class="delta-new">5+1 分组</span></div>
+      </div>
+      <div class="delta-card">
+        <div class="delta-label">1100×720 最小窗底部裁切</div>
+        <div class="delta-val"><span class="delta-old">155px</span><span>→</span><span class="delta-new">0px</span></div>
+      </div>
+    </div>
+
+    <div class="ctrl-bar">
+      <div class="ctrl-group">
+        <span class="ctrl-label">同步对比页面：</span>
+        <div class="seg-group" id="compareSeg">
+          <button class="seg-btn active" data-cmp="mouse">鼠标页</button>
+          <button class="seg-btn" data-cmp="keyboard">键盘页</button>
+          <button class="seg-btn" data-cmp="trajectory">轨迹页</button>
+          <button class="seg-btn" data-cmp="data">数据与概览</button>
+        </div>
+      </div>
+      <div class="ctrl-group">
+        <button class="btn-ghost" onclick="jumpToRedesignedFromCompare()">在全尺寸原型中交互体验此页 →</button>
+      </div>
+    </div>
+
+    <div class="compare-split">
+      <div class="compare-pane before">
+        <div class="compare-head">
+          <span style="color:#ff9b9b;">改造前 · HandPulse v0.9.32 现状</span>
+          <span class="ruler-tag bad" id="cmpBeforeTag">双顶栏 + 大页头 + 300px Inspector</span>
+        </div>
+        <div class="compare-frame" id="cmpBeforeHost"></div>
+      </div>
+
+      <div class="compare-pane after">
+        <div class="compare-head">
+          <span style="color:var(--ok-green);">改造后 · 重构设计方案</span>
+          <span class="ruler-tag ok" id="cmpAfterTag">单层 48px 顶栏 + 0 复读 + 弹性主区</span>
+        </div>
+        <div class="compare-frame" id="cmpAfterHost"></div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<div class="toast" id="toastEl"></div>
+
+<script>
+// =========================================================================
+// 1. DIAGNOSTIC DATA (8 Core Issues <-> 8 Solutions)
+// =========================================================================
+const ISSUES = [
+  {
+    id: 1,
+    sev: 'P0 架构级',
+    sevClass: 'sev-p0',
+    amber: false,
+    screen: 'mouse',
+    targetPage: 'mouse',
+    targetSub: 'heatmap',
+    openPopover: true,
+    src: 'TitleBar.tsx · Transport.tsx · CaptureStatusBanner.tsx',
+    title: '双层臃肿顶栏 (102px) + 10 项堆砌与误导横幅',
+    why: [
+      '38px TitleBar 大面积留白 + 64px Transport 塞入 10 个控件（状态、静态日期、时间胶囊、3 个全局计数器、静态时钟、分享、重复暂停），视觉噪音极高。',
+      '触发 56px 采集横幅时，顶部静态占用飙升至 158px；横幅按钮却误标为「开机自启设置」，与权限排查语义脱节。',
+      '全局计数器与各页面内卡片重复，且“暂停”在状态胶囊和右侧按钮重复出现。'
+    ],
+    fix: '融合为单层 48px 顶栏：左侧品牌+当前页名，居中统一时间范围切换（在无关页自动隐藏），右侧收敛为「采集与隐私状态」统一 Popover 胶囊（一站式暂停/切换模式/快速开关应用与轨迹/重置会话）+ 分享 + 窗口控制。',
+    gains: ['纵向净释 ~54px (含横幅 110px)', '顶栏控件 10 → 4 组', '消除重复暂停与误导文案']
+  },
+  {
+    id: 2,
+    sev: 'P0 架构级',
+    sevClass: 'sev-p0',
+    amber: false,
+    screen: 'mouse',
+    targetPage: 'mouse',
+    targetSub: 'heatmap',
+    src: 'global.css (.g-head h1) · MousePage.tsx',
+    title: '46px 超大页头 g-head (126px) 抢占首屏',
+    why: [
+      '每个页面顶部强制渲染 126px 高的 46px 巨型标题（如「今天点了 498 次…」），把核心热力图/图表往下硬推。',
+      '副标题还把左/右/中/侧键数字再复述一遍，沦为纯装饰性占地块。'
+    ],
+    fix: '移除 126px 巨型 g-head，将当前页面名称无缝融入 48px 融合顶栏左侧，页面顶部仅保留紧凑的子页签栏（约 34px）。',
+    gains: ['首屏额外释放 ~90px', '核心画布直接置顶呈现']
+  },
+  {
+    id: 3,
+    sev: 'P1 导航级',
+    sevClass: 'sev-p1',
+    amber: true,
+    screen: 'mouse',
+    targetPage: 'apps',
+    targetSub: 'overview',
+    src: 'Rail.tsx · AppShell.tsx',
+    title: '64px 纯图标无标签 Rail（8 项平铺 + Apps 消失术）',
+    why: [
+      '8 个一级入口平铺且无文字标签，轨迹/数据/概览/应用图标辨识成本高，首次用户需逐个 hover 试错。',
+      '更严重：当用户关闭前台应用记录时，「应用」图标直接从导航栏消失，导致用户找不到已有历史数据，也不知去哪重新开启。'
+    ],
+    fix: '收敛为 72px 带短文字标签的分组导航：顶部 5 大主工作区（概览 / 键盘 / 鼠标 / 应用 / 手柄）+ 底部固定「设置」。应用页永不消失，关闭采集时仅展示柔和提示条并保留历史查阅。',
+    gains: ['一级入口 8 → 5+1', '零猜测文字标签', '彻底消除导航消失术']
+  },
+  {
+    id: 4,
+    sev: 'P0 架构级',
+    sevClass: 'sev-p0',
+    amber: false,
+    screen: 'trajectory',
+    targetPage: 'settings',
+    targetSub: 'diag',
+    src: 'Inspector.tsx · KeyboardPage.tsx · TrajectoryPage.tsx',
+    title: '300px 常驻 Inspector（工程遥测 & Mock 泄漏）',
+    why: [
+      '右侧 300px 侧栏在所有页面强行常驻，在 1440px 屏幕上直接吃掉 21% 横向宽度。',
+      '内容充斥开发期残留与无关工程遥测：键盘页显示 mock「A 键」、状态项写「开机自启: M4」、环比出现「NaN%」、轨迹与数据页塞满「采样间隔 100ms / P95 / Schema v4」。'
+    ],
+    fix: '彻底移除全局常驻 300px Inspector：键盘单键详情改为点击按键时滑出的 280px 按需抽屉；鼠标按键归位 MouseSvg；底层采样/延迟/Schema 遥测迁移至「设置 → 诊断与关于」。',
+    gains: ['横向释放 +300px', '清理全部 Mock / NaN 泄漏', '遥测归位诊断页']
+  },
+  {
+    id: 5,
+    sev: 'P0 信息密度',
+    sevClass: 'sev-p0',
+    amber: false,
+    screen: 'mouse',
+    targetPage: 'mouse',
+    targetSub: 'heatmap',
+    src: 'MousePage.tsx · KeyboardPage.tsx · StatsPage.tsx',
+    title: '同屏 4–5× 数据复读（视觉臃肿根源）',
+    why: [
+      '鼠标页上「点击 498 / 左键 392」在 Transport、g-head、8 行 MetricList、MouseSvg 与 Inspector 中重复出现高达 5 次！',
+      '键盘页已有 104 键热力图 + Top 10 列表，底部又硬塞一条重复的 Top 8 高频键胶囊条。'
+    ],
+    fix: '建立「单一事实视觉位」原则：鼠标页由 MouseSvg 直接标注 5 键次数，右侧只留 3 个宏观卡片（总点击 / 滚轮 / 距离与峰值速度）；键盘页删除底部重复 Top 8 胶囊，主画布 100% 聚焦热力图。',
+    gains: ['同屏复读 5× → 1×', '卡片数量减半，扫读更快']
+  },
+  {
+    id: 6,
+    sev: 'P0 响应式',
+    sevClass: 'sev-p0',
+    amber: false,
+    screen: 'mouse',
+    targetPage: 'keyboard',
+    targetSub: 'main',
+    forceSize1100: true,
+    src: 'AppShell.css · MousePage.tsx · Inspector.tsx',
+    title: '1100×720 最小窗口底部裁切 155px 且丢失 Inspector',
+    why: [
+      '双顶栏(102px) + 横幅(56px) + 大页头(126px) 吃掉 284px 后，720p 窗口仅剩 436px 高度，固定栅格溢出被裁切 ~155px。',
+      '在 1100px 宽度下，300px Inspector 直接被媒体查询 display:none 隐藏，且未提供任何抽屉触发入口，用户彻底无法查看单键详情。'
+    ],
+    fix: '48px 单顶栏释放 ~135px+ 纵向空间，主工作区支持自然纵向滚动实现 0px 裁切；单键详情采用浮层滑出抽屉（280px），在 1100×720 下依然完整可用。',
+    gains: ['720p 裁切 155px → 0px', '窄屏单键详情 100% 可达']
+  },
+  {
+    id: 7,
+    sev: 'P1 交互缺陷',
+    sevClass: 'sev-p1',
+    amber: true,
+    screen: 'keyboard',
+    targetPage: 'mouse',
+    targetSub: 'trajectory',
+    src: 'KeyboardPage.tsx · TrajectoryPage.tsx · DataPage.tsx',
+    title: '死控件、假查询与「关开关藏历史」反模式',
+    why: [
+      '键盘页裸露禁用的「导出 CSV [M4]」死按钮，数据页存在点击无效的占位「查询」按钮。',
+      '轨迹页没有内联开关与清除按钮；一旦关闭轨迹记录，整个画布被「未开启轨迹记录」空态遮挡，连已采集的历史轨迹也被藏起来。'
+    ],
+    fix: '清理全部 M4 占位死控件与假按钮；轨迹页合并为「鼠标 → 移动轨迹」子页签，画布顶部直接内置开关、清除、1×/2×/4× 倍速与回放控制；关闭开关后仍保留历史画布并提示柔和信息条。',
+    gains: ['0 死控件 / 0 假按钮', '轨迹 1 步内联开关与回放', '关开关不丢历史视图']
+  },
+  {
+    id: 8,
+    sev: 'P1 语境错位',
+    sevClass: 'sev-p1',
+    amber: true,
+    screen: 'data',
+    targetPage: 'overview',
+    targetSub: 'history',
+    src: 'DataPage.tsx · LiveTape.tsx',
+    title: '错位 50px LiveTape 与时间语境自相矛盾',
+    why: [
+      'DataPage 定位是「历史明细检索」，底部却常驻 50px 的实时按键跑马灯 LiveTape，既干扰浏览又抢占表格行数。',
+      '顶栏选中「今日」，页内却同时出现「自定义范围」与「今日动作」两个矛盾标签，用户不知当前表格究竟筛选的是哪段时间。'
+    ],
+    fix: '将 DataPage 合并入「概览 → 历史明细」子页签，移除错位 LiveTape，筛选范围与顶栏时间胶囊单一联动，提供真实刷新按钮与清晰事件表格。',
+    gains: ['表格额外多显 2–3 行', '时间范围单一真源无冲突']
+  }
+];
+
+// =========================================================================
+// 2. DATA SETS FOR REDESIGNED PROTOTYPE (Reacts to Range Selection)
+// =========================================================================
+const RANGE_MULT = {
+  session: { label: '本次会话', mult: 0.28, hours: '1h 18m', peakWpm: 76 },
+  today:   { label: '今日',     mult: 1.00, hours: '5h 42m', peakWpm: 94 },
+  '24h':   { label: '近 24 小时', mult: 1.35, hours: '7h 15m', peakWpm: 98 },
+  '7d':    { label: '近 7 天',  mult: 6.40, hours: '38h 10m', peakWpm: 112 },
+  '30d':   { label: '近 30 天', mult: 24.8, hours: '152h 40m', peakWpm: 118 }
+};
+
+const KB_ROWS = [
+  [
+    { k:'Esc', w:1.1, c:42 }, { k:'1', c:95 }, { k:'2', c:118 }, { k:'3', c:84 }, { k:'4', c:76 },
+    { k:'5', c:62 }, { k:'6', c:44 }, { k:'7', c:51 }, { k:'8', c:68 }, { k:'9', c:74 },
+    { k:'0', c:105 }, { k:'-', c:88 }, { k:'=', c:59 }, { k:'Bksp', w:2.0, c:342 }
+  ],
+  [
+    { k:'Tab', w:1.5, c:148 }, { k:'Q', c:64 }, { k:'W', c:218 }, { k:'E', c:384 }, { k:'R', c:276 },
+    { k:'T', c:312 }, { k:'Y', c:142 }, { k:'U', c:198 }, { k:'I', c:294 }, { k:'O', c:246 },
+    { k:'P', c:165 }, { k:'[', c:62 }, { k:']', c:60 }, { k:'\\', w:1.5, c:28 }
+  ],
+  [
+    { k:'Caps', w:1.8, c:34 }, { k:'A', c:328 }, { k:'S', c:356 }, { k:'D', c:286 }, { k:'F', c:214 },
+    { k:'G', c:164 }, { k:'H', c:188 }, { k:'J', c:112 }, { k:'K', c:126 }, { k:'L', c:204 },
+    { k:';', c:92 }, { k:"'", c:78 }, { k:'Enter', w:2.2, c:318 }
+  ],
+  [
+    { k:'Shift', w:2.3, c:296 }, { k:'Z', c:82 }, { k:'X', c:94 }, { k:'C', c:268 }, { k:'V', c:212 },
+    { k:'B', c:104 }, { k:'N', c:248 }, { k:'M', c:176 }, { k:',', c:138 }, { k:'.', c:162 },
+    { k:'/', c:116 }, { k:'RShift', w:2.7, c:68 }
+  ],
+  [
+    { k:'Ctrl', w:1.4, c:310 }, { k:'Win', w:1.2, c:36 }, { k:'Alt', w:1.2, c:118 },
+    { k:'Space', w:6.4, c:612 }, { k:'RAlt', w:1.2, c:24 }, { k:'Fn', w:1.2, c:18 }, { k:'RCtrl', w:1.4, c:42 }
+  ]
+];
+
+const SCREEN_CELLS = [
+  { id:'A1', name:'左上导航区', clicks:24, left:21, right:3, app:'Chrome' },
+  { id:'B1', name:'顶部标签栏', clicks:46, left:41, right:5, app:'Chrome' },
+  { id:'C1', name:'顶栏工具区', clicks:38, left:34, right:4, app:'VS Code' },
+  { id:'D1', name:'右上窗控区', clicks:19, left:18, right:1, app:'System' },
+  { id:'A2', name:'左侧文件树', clicks:62, left:51, right:11, app:'VS Code' },
+  { id:'B2', name:'核心编辑区·左', clicks:118, left:96, right:22, app:'VS Code' },
+  { id:'C2', name:'核心编辑区·右', clicks:84, left:68, right:16, app:'Figma' },
+  { id:'D2', name:'右侧属性栏', clicks:31, left:26, right:5, app:'Figma' },
+  { id:'A3', name:'左下状态区', clicks:14, left:12, right:2, app:'Terminal' },
+  { id:'B3', name:'底部终端区', clicks:29, left:22, right:7, app:'Terminal' },
+  { id:'C3', name:'底栏预览区', clicks:21, left:16, right:5, app:'Chrome' },
+  { id:'D3', name:'右下托盘区', clicks:12, left:10, right:2, app:'WeChat' }
+];
+
+const APPS_DATA = [
+  { id:'vscode', name:'VS Code', proc:'Code.exe', keys:2140, clicks:196, scroll:142, time:'2h 34m', live:true,
+    combos:[['Ctrl+S',84],['Ctrl+P',52],['Ctrl+Shift+F',31],['Alt+↑/↓',28]],
+    rhythm:[25,45,88,92,70,84,96,60] },
+  { id:'chrome', name:'Google Chrome', proc:'chrome.exe', keys:842, clicks:164, scroll:118, time:'1h 26m', live:false,
+    combos:[['Ctrl+T',44],['Ctrl+W',39],['Ctrl+L',26],['Ctrl+Tab',21]],
+    rhythm:[40,55,62,48,72,66,54,40] },
+  { id:'figma', name:'Figma Desktop', proc:'Figma.exe', keys:510, clicks:88, scroll:38, time:'54m', live:false,
+    combos:[['Space+Drag',64],['Ctrl+D',35],['Shift+A',24],['Alt+Drag',19]],
+    rhythm:[10,20,35,85,90,60,25,15] },
+  { id:'terminal', name:'Windows Terminal', proc:'wt.exe', keys:498, clicks:24, scroll:9, time:'28m', live:false,
+    combos:[['Ctrl+C',38],['Ctrl+R',22],['Tab',95],['↑ 历史',61]],
+    rhythm:[15,30,45,40,38,75,52,30] },
+  { id:'wechat', name:'微信', proc:'WeChat.exe', keys:228, clicks:26, scroll:5, time:'20m', live:false,
+    combos:[['Enter',78],['Alt+A',19],['Ctrl+V',14],['Esc',12]],
+    rhythm:[12,18,22,15,30,28,44,20] }
+];
+
+const HISTORY_EVENTS = [
+  { time:'16:42:17', type:'键盘', detail:'Ctrl + S（保存文件）', app:'VS Code', dur:'84ms' },
+  { time:'16:42:14', type:'鼠标', detail:'左键点击 (642, 418) · B2', app:'VS Code', dur:'62ms' },
+  { time:'16:42:11', type:'滚轮', detail:'向下滚动 4 格', app:'Google Chrome', dur:'—' },
+  { time:'16:42:08', type:'键盘', detail:'Space × 6 · 连续输入', app:'VS Code', dur:'51ms' },
+  { time:'16:41:59', type:'鼠标', detail:'右键菜单 (812, 390) · C2', app:'Figma Desktop', dur:'74ms' },
+  { time:'16:41:52', type:'键盘', detail:'Ctrl + P（快速打开）', app:'VS Code', dur:'91ms' },
+  { time:'16:41:46', type:'鼠标', detail:'侧键后退 · XButton1', app:'Google Chrome', dur:'48ms' },
+  { time:'16:41:38', type:'键盘', detail:'Enter（执行命令）', app:'Windows Terminal', dur:'67ms' }
+];
+
+// =========================================================================
+// 3. GLOBAL UI STATE
+// =========================================================================
+const state = {
+  mode: 'audit',
+  // Mode 1 (Audit)
+  oldScreen: 'mouse',
+  selectedIssue: 1,
+  showCallouts: true,
+  showXray: false,
+  showOldBanner: true,
+  oldSize: '1440',
+  // Mode 3 (Redesigned)
+  newSize: '1440',
+  newPage: 'mouse',
+  newRange: 'today',
+  subTabs: {
+    overview: 'trends',
+    mouse: 'heatmap',
+    apps: 'overview',
+    gamepad: 'live',
+    settings: 'capture'
+  },
+  popoverOpen: false,
+  paused: false,
+  captureMode: 'full',
+  recordApps: true,
+  recordTraj: true,
+  selectedKey: null,
+  selectedCell: 'B2',
+  selectedApp: 'vscode',
+  historyFilter: 'all',
+  historyQuery: '',
+  gamepadLayout: 'xbox',
+  pressedGpBtn: null,
+  // Trajectory Playback
+  trajPlaying: true,
+  trajSpeed: 1,
+  trajProgress: 0.65,
+  trajCleared: false,
+  // Mode 4 (Compare)
+  compareScene: 'mouse'
+};
+
+// =========================================================================
+// 4. UTILITIES
+// =========================================================================
+let toastTimer = null;
+function showToast(msg) {
+  const el = document.getElementById('toastEl');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+function fmtNum(n) {
+  return Math.round(n).toLocaleString('zh-CN');
+}
+
+function getHeatClass(count) {
+  if (count >= 350) return 'heat-5';
+  if (count >= 250) return 'heat-4';
+  if (count >= 160) return 'heat-3';
+  if (count >= 80)  return 'heat-2';
+  if (count >= 35)  return 'heat-1';
+  return '';
+}
+
+function buildMouseSvg(left, right, mid, side, compact) {
+  const h = compact ? 156 : 210;
+  return `
+  <svg viewBox="0 0 240 220" width="100%" height="${h}" style="display:block;max-width:250px;margin:0 auto;">
+    <defs>
+      <linearGradient id="mBody" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#1b1c22"/>
+        <stop offset="100%" stop-color="#0d0d10"/>
+      </linearGradient>
+    </defs>
+    <!-- Mouse Shell -->
+    <rect x="64" y="16" width="112" height="184" rx="52" fill="url(#mBody)" stroke="rgba(255,255,255,0.18)" stroke-width="1.5"/>
+    <!-- Left Button -->
+    <path d="M120 16 L120 96 L64 96 L64 68 C64 38 86 16 120 16 Z" fill="rgba(41,151,255,0.28)" stroke="#2997ff" stroke-width="1.4"/>
+    <!-- Right Button -->
+    <path d="M120 16 C154 16 176 38 176 68 L176 96 L120 96 Z" fill="rgba(53,208,165,0.16)" stroke="rgba(53,208,165,0.65)" stroke-width="1.2"/>
+    <!-- Scroll Wheel -->
+    <rect x="113" y="42" width="14" height="32" rx="7" fill="#101014" stroke="#f5a623" stroke-width="1.5"/>
+    <!-- Side Buttons -->
+    <rect x="58" y="108" width="6" height="22" rx="3" fill="#2997ff"/>
+    <rect x="58" y="136" width="6" height="20" rx="3" fill="rgba(41,151,255,0.55)"/>
+    <!-- Direct Labels -->
+    <text x="92" y="64" text-anchor="middle" fill="#f5f5f7" font-size="13" font-weight="700" font-family="JetBrains Mono">${fmtNum(left)}</text>
+    <text x="92" y="79" text-anchor="middle" fill="#82c4ff" font-size="9.5">左键</text>
+    <text x="148" y="64" text-anchor="middle" fill="#f5f5f7" font-size="12" font-weight="600" font-family="JetBrains Mono">${fmtNum(right)}</text>
+    <text x="148" y="79" text-anchor="middle" fill="#35d0a5" font-size="9.5">右键</text>
+    <!-- Callout lines for Mid & Side -->
+    <line x1="120" y1="36" x2="120" y2="9" stroke="#f5a623" stroke-width="1" stroke-dasharray="2,2"/>
+    <text x="195" y="45" fill="#f5a623" font-size="10.5" font-family="JetBrains Mono">中键 ${fmtNum(mid)}</text>
+    <line x1="127" y1="52" x2="189" y2="42" stroke="rgba(245,166,35,0.5)" stroke-width="1"/>
+    <text x="4" y="134" fill="#82c4ff" font-size="10.5" font-family="JetBrains Mono">侧键 ${fmtNum(side)}</text>
+    <line x1="56" y1="128" x2="46" y2="128" stroke="rgba(41,151,255,0.6)" stroke-width="1"/>
+    <text x="120" y="156" text-anchor="middle" fill="#636366" font-size="10" font-family="JetBrains Mono">HandPulse Sensor</text>
+  </svg>`;
+}
+
+// =========================================================================
+// 5. MODE SWITCHING
+// =========================================================================
+function setMode(mode) {
+  state.mode = mode;
+  ['audit', 'matrix', 'redesign', 'compare'].forEach(m => {
+    document.getElementById('mode-' + m).classList.toggle('hidden', m !== mode);
+  });
+  document.querySelectorAll('#studioNav .studio-nav-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.mode === mode);
+  });
+  if (mode === 'audit') renderAudit();
+  if (mode === 'matrix') renderMatrix();
+  if (mode === 'redesign') renderRedesigned();
+  if (mode === 'compare') renderCompare();
+}
+
+document.getElementById('studioNav').addEventListener('click', e => {
+  const btn = e.target.closest('.studio-nav-btn');
+  if (btn) setMode(btn.dataset.mode);
+});
+
+// =========================================================================
+// 6. MODE 1: CURRENT EXISTING UI + INTERACTIVE CALLOUTS
+// =========================================================================
+function renderOldWorkspace(screen, isCompact) {
+  if (screen === 'mouse') {
+    const cellsHtml = SCREEN_CELLS.map(c => {
+      const alpha = Math.min(0.85, 0.1 + c.clicks / 135);
+      return `<div class="sg-cell" style="background:rgba(41,151,255,${alpha.toFixed(2)});font-size:10px;">
+        <span style="color:#fff;font-weight:600;">${c.clicks}</span>
+        <span style="color:rgba(255,255,255,0.65);font-size:8.5px;">${c.id}</span>
+      </div>`;
+    }).join('');
+    return `
+      <div class="old-ghead has-callout xray-chrome" data-xray="g-head 126px（46px 巨型标题复读）">
+        <h1>今天点了 498 次</h1>
+        <p>左键 392 · 右键 74 · 中键 18 · 侧键 14 · 滚轮 312 · 移动 142.6m（与顶栏和侧栏重复）</p>
+        <div class="callout-box" data-issue="2" onclick="selectIssue(2)">
+          <span class="callout-tag pos-tr">#2 46px 超大页头 126px + 再次复读统计</span>
+        </div>
+      </div>
+      <div class="old-content xray-content" data-xray="有效内容区（720p 下被裁切）">
+        <div style="display:grid;grid-template-columns:1.15fr 1fr 0.9fr;gap:10px;min-height:0;">
+          <div class="hp-card" style="padding:10px;">
+            <div class="hp-card-head" style="margin-bottom:6px;"><span class="hp-card-title">屏幕点击热力 (4×3)</span></div>
+            <div class="screen-grid">${cellsHtml}</div>
+          </div>
+          <div class="hp-card has-callout" style="padding:10px;">
+            <div class="hp-card-head" style="margin-bottom:4px;"><span class="hp-card-title">MetricList（8行复读）</span></div>
+            <div class="insp-row"><span class="insp-k">左键点击</span><span class="insp-v">392</span></div>
+            <div class="insp-row"><span class="insp-k">右键点击</span><span class="insp-v">74</span></div>
+            <div class="insp-row"><span class="insp-k">中键点击</span><span class="insp-v">18</span></div>
+            <div class="insp-row"><span class="insp-k">侧键前进</span><span class="insp-v">9</span></div>
+            <div class="insp-row"><span class="insp-k">侧键后退</span><span class="insp-v">5</span></div>
+            <div class="insp-row"><span class="insp-k">滚轮总计</span><span class="insp-v">312</span></div>
+            <div class="insp-row"><span class="insp-k">移动距离</span><span class="insp-v">142.6 m</span></div>
+            <div class="insp-row"><span class="insp-k">峰值速度</span><span class="insp-v">2,840 px/s</span></div>
+            <div class="callout-box" data-issue="5" onclick="selectIssue(5)">
+              <span class="callout-tag">#5 同屏 5× 复读区</span>
+            </div>
+          </div>
+          <div class="hp-card" style="padding:8px;display:flex;flex-direction:column;justify-content:center;">
+            <div class="hp-card-title" style="margin-bottom:2px;font-size:11.5px;">MouseSvg（第4次）</div>
+            ${buildMouseSvg(392, 74, 18, 14, true)}
+          </div>
+        </div>
+        <div class="hp-card" style="padding:10px 12px;color:var(--text-muted);font-size:11.5px;">
+          底部附加统计卡片（在 1100×720 窗口下被硬裁切 155px 无法滚动触达）· 点击节奏每小时分布 · 移动加速度统计
+        </div>
+      </div>`;
+  }
+
+  if (screen === 'keyboard') {
+    const kbHtml = KB_ROWS.map(row => `<div class="kb-row">${row.map(item =>
+      `<div class="kb-key compact ${getHeatClass(item.c)}" style="flex:${item.w||1};">${item.k}</div>`
+    ).join('')}</div>`).join('');
+    return `
+      <div class="old-ghead has-callout xray-chrome" data-xray="g-head 126px">
+        <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:10px;">
+          <div>
+            <h1>今天敲了 4,218 次</h1>
+            <p>最常按键 Space (612) · E (384) · S (356)</p>
+          </div>
+          <div class="has-callout" style="padding:4px;">
+            <button disabled style="padding:6px 12px;border-radius:6px;border:1px dashed rgba(255,255,255,0.2);background:#151518;color:#636366;font-size:11.5px;cursor:not-allowed;">导出 CSV [M4]</button>
+            <div class="callout-box amber" data-issue="7" onclick="selectIssue(7)" style="inset:-4px;">
+              <span class="callout-tag pos-tr">#7 M4 死按钮</span>
+            </div>
+          </div>
+        </div>
+        <div class="callout-box" data-issue="2" onclick="selectIssue(2)" style="right:150px;">
+          <span class="callout-tag">#2 超大页头</span>
+        </div>
+      </div>
+      <div class="old-content xray-content" data-xray="有效内容区">
+        <div class="hp-card" style="padding:10px;">
+          <div class="hp-card-head" style="margin-bottom:7px;"><span class="hp-card-title">104 键热力图（被 300px 侧栏挤压变窄）</span></div>
+          <div class="kb-wrap">${kbHtml}</div>
+        </div>
+        <div class="hp-card has-callout" style="padding:10px;">
+          <div class="hp-card-head" style="margin-bottom:6px;"><span class="hp-card-title">Top 10 高频键列表 + 底部冗余 Top 8 胶囊（三重重复）</span></div>
+          <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:6px;font-family:var(--font-mono);font-size:11px;margin-bottom:8px;">
+            <div class="old-pill">1. Space 612</div><div class="old-pill">2. E 384</div><div class="old-pill">3. S 356</div><div class="old-pill">4. Bksp 342</div><div class="old-pill">5. A 328</div>
+          </div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--border-hairline);">
+            <span style="font-size:10.5px;color:#8e8e93;margin-right:4px;">高频 Top 8：</span>
+            <span class="tape-chip">Space</span><span class="tape-chip">E</span><span class="tape-chip">S</span><span class="tape-chip">Bksp</span><span class="tape-chip">A</span><span class="tape-chip">Enter</span><span class="tape-chip">T</span><span class="tape-chip">Ctrl</span>
+          </div>
+          <div class="callout-box" data-issue="5" onclick="selectIssue(5)">
+            <span class="callout-tag pos-tr">#5 热力图 / Top10 / Top8 三重重复</span>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  if (screen === 'trajectory') {
+    return `
+      <div class="old-ghead has-callout xray-chrome" data-xray="g-head 126px">
+        <h1>鼠标移动轨迹</h1>
+        <p>采样记录已关闭 · 本页无内联开关与清除入口</p>
+        <div class="callout-box" data-issue="2" onclick="selectIssue(2)">
+          <span class="callout-tag pos-tr">#2 126px 空白页头</span>
+        </div>
+      </div>
+      <div class="old-content xray-content" data-xray="有效内容区（被阻塞）">
+        <div class="hp-card has-callout" style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;">
+          <div style="width:44px;height:44px;border-radius:12px;background:var(--bg-panel-3);display:grid;place-items:center;color:var(--warn-amber);font-size:20px;">⊘</div>
+          <div style="font-size:15px;font-weight:600;">未开启鼠标轨迹记录</div>
+          <div style="font-size:12px;color:var(--text-muted);max-width:340px;">
+            即使数据库中已有 18,420 个历史轨迹点，关闭开关后页面也会直接藏匿历史画布，且此处无法一键开启或清除。
+          </div>
+          <button class="btn-ghost" onclick="showToast('现状痛点：必须离开当前页去「设置」深处找开关！')">前往设置中开启…</button>
+          <div class="callout-box amber" data-issue="7" onclick="selectIssue(7)">
+            <span class="callout-tag">#7 无内联开关/清除 + 关开关藏历史反模式</span>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  // data screen
+  return `
+    <div class="old-ghead has-callout xray-chrome" data-xray="g-head 126px">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <h1>数据浏览</h1>
+        <span class="old-pill warn">自定义范围</span>
+        <span class="old-pill">今日动作</span>
+      </div>
+      <p>筛选与顶栏「今日」语境互相冲突</p>
+      <div class="callout-box amber" data-issue="8" onclick="selectIssue(8)">
+        <span class="callout-tag pos-tr">#8 「自定义范围」vs「今日动作」语境矛盾</span>
+      </div>
+    </div>
+    <div class="old-content xray-content" data-xray="有效内容区">
+      <div class="hp-card has-callout" style="padding:9px 12px;display:flex;align-items:center;gap:8px;">
+        <span class="old-pill">类型: 全部</span>
+        <span class="old-pill">应用: 全部</span>
+        <input readonly value="搜索键位或事件..." style="flex:1;background:#000;border:1px solid var(--border-hairline);border-radius:6px;padding:4px 8px;font-size:11.5px;color:#636366;"/>
+        <button class="btn-primary" style="padding:5px 12px;font-size:11.5px;" onclick="showToast('现状痛点：这是一个假「查询」按钮，条件变更已自动触发！')">查询</button>
+        <div class="callout-box amber" data-issue="7" onclick="selectIssue(7)">
+          <span class="callout-tag pos-tr">#7 占位假「查询」按钮</span>
+        </div>
+      </div>
+      <div class="hp-card" style="flex:1;padding:8px 10px;overflow:hidden;">
+        <table class="hp-table">
+          <thead><tr><th>时间</th><th>类型</th><th>动作</th><th>前台应用</th></tr></thead>
+          <tbody>
+            ${HISTORY_EVENTS.slice(0,5).map(ev => `<tr><td class="mono">${ev.time}</td><td>${ev.type}</td><td>${ev.detail}</td><td>${ev.app}</td></tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="old-livetape has-callout xray-chrome" data-xray="错位 LiveTape 50px">
+      <span style="color:var(--ok-green);font-weight:600;">● LIVE</span>
+      <span class="tape-chip">Space 16:42:17</span>
+      <span class="tape-chip">Ctrl+S 16:42:16</span>
+      <span class="tape-chip">LMB (642,418)</span>
+      <span class="tape-chip">Wheel -4</span>
+      <div class="callout-box" data-issue="8" onclick="selectIssue(8)">
+        <span class="callout-tag pos-tr">#8 历史明细页错放 50px 实时 LiveTape</span>
+      </div>
+    </div>`;
+}
+
+function renderOldInspector(screen) {
+  let content = '';
+  if (screen === 'mouse') {
+    content = `
+      <div class="insp-card">
+        <div class="insp-title"><span>按键细分（第5次复读）</span><span style="color:var(--err-red);">5×</span></div>
+        <div class="insp-row"><span class="insp-k">左键点击</span><span class="insp-v">392</span></div>
+        <div class="insp-row"><span class="insp-k">右键点击</span><span class="insp-v">74</span></div>
+        <div class="insp-row"><span class="insp-k">中键点击</span><span class="insp-v">18</span></div>
+        <div class="insp-row"><span class="insp-k">滚轮总计</span><span class="insp-v">312</span></div>
+        <div class="insp-row"><span class="insp-k">移动距离</span><span class="insp-v">142.6 m</span></div>
+      </div>
+      <div class="insp-card">
+        <div class="insp-title"><span>工程遥测 &amp; Mock 泄漏</span></div>
+        <div class="insp-row"><span class="insp-k">昨日环比</span><span class="insp-v err">NaN%</span></div>
+        <div class="insp-row"><span class="insp-k">开机自启</span><span class="insp-v warn">M4 待实现</span></div>
+        <div class="insp-row"><span class="insp-k">采样间隔</span><span class="insp-v">100 ms</span></div>
+      </div>`;
+  } else if (screen === 'keyboard') {
+    content = `
+      <div class="insp-card">
+        <div class="insp-title"><span>单键检查器（Mock 泄漏）</span></div>
+        <div style="font-size:22px;font-weight:700;font-family:var(--font-mono);color:var(--warn-amber);margin-bottom:6px;">A 键 <span style="font-size:11px;font-weight:400;">(静态占位)</span></div>
+        <div class="insp-row"><span class="insp-k">平均按住</span><span class="insp-v">78 ms</span></div>
+        <div class="insp-row"><span class="insp-k">占比环比</span><span class="insp-v err">NaN%</span></div>
+        <div class="insp-row"><span class="insp-k">开机自启</span><span class="insp-v warn">M4</span></div>
+      </div>
+      <div class="insp-card">
+        <div class="insp-title"><span>底层遥测</span></div>
+        <div class="insp-row"><span class="insp-k">Hook P95</span><span class="insp-v">1.8 ms</span></div>
+        <div class="insp-row"><span class="insp-k">Schema</span><span class="insp-v">v4</span></div>
+      </div>`;
+  } else {
+    content = `
+      <div class="insp-card">
+        <div class="insp-title"><span>与当前任务无关的底层遥测</span></div>
+        <div class="insp-row"><span class="insp-k">采样间隔</span><span class="insp-v">100 ms</span></div>
+        <div class="insp-row"><span class="insp-k">事件 P95 延迟</span><span class="insp-v">1.8 ms</span></div>
+        <div class="insp-row"><span class="insp-k">DB Schema</span><span class="insp-v">v4 (WAL)</span></div>
+        <div class="insp-row"><span class="insp-k">写入队列</span><span class="insp-v">0 / 4096</span></div>
+        <div class="insp-row"><span class="insp-k">开机自启</span><span class="insp-v warn">M4</span></div>
+        <div class="insp-row"><span class="insp-k">统计同比</span><span class="insp-v err">NaN%</span></div>
+      </div>`;
+  }
+  return content + `
+    <div class="callout-box" data-issue="4" onclick="selectIssue(4)">
+      <span class="callout-tag">#4 300px 常驻 Inspector + Mock/遥测泄漏</span>
+    </div>`;
+}
+
+function renderAudit() {
+  const win = document.getElementById('oldAppWindow');
+  win.classList.toggle('hide-callouts', !state.showCallouts);
+  win.classList.toggle('show-xray', state.showXray);
+  win.classList.toggle('size-1100', state.oldSize === '1100');
+
+  document.getElementById('oldStatusBanner').classList.toggle('hidden', !state.showOldBanner);
+
+  // Update Rail active icon
+  document.querySelectorAll('.old-rail-ico').forEach(el => el.classList.remove('active'));
+  const activeRail = document.getElementById('oldRail-' + state.oldScreen);
+  if (activeRail) activeRail.classList.add('active');
+
+  // Render workspace & inspector
+  document.getElementById('oldWorkspaceHost').innerHTML = renderOldWorkspace(state.oldScreen, false);
+  document.getElementById('oldInspectorHost').innerHTML = renderOldInspector(state.oldScreen);
+
+  // Show 720p clip line when 1100x720 OR mouse issue #6 is focused
+  const clipLine = document.getElementById('oldClipLine');
+  const showClip = (state.oldSize === '1100') || (state.oldScreen === 'mouse' && state.selectedIssue === 6);
+  clipLine.classList.toggle('hidden-clip', !showClip);
+
+  // Ruler metrics
+  const vChrome = 102 + (state.showOldBanner ? 56 : 0) + 126;
+  const totalH = state.oldSize === '1100' ? 720 : 900;
+  const chromePct = state.oldSize === '1100'
+    ? Math.round((vChrome / totalH) * 100 + 8)
+    : Math.round((vChrome / totalH) * 100 + 18);
+  const contentPct = Math.max(42, 100 - chromePct);
+  document.getElementById('oldRulerMetrics').innerHTML = `
+    <span class="ruler-tag bad">框架占位 ~${chromePct}%</span>
+    <span class="ruler-tag warn">有效内容区 ~${contentPct}%</span>
+    <span class="ruler-tag bad">纵向 Chrome ${vChrome}px</span>
+    ${state.oldSize === '1100' ? '<span class="ruler-tag bad">底部裁切 155px</span>' : ''}
+  `;
+
+  // Highlight active callout boxes
+  document.querySelectorAll('#oldAppWindow .callout-box').forEach(box => {
+    box.classList.toggle('active', Number(box.dataset.issue) === state.selectedIssue);
+  });
+
+  // Update screen segment active state
+  document.querySelectorAll('#oldScreenSeg .seg-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.oldScreen === state.oldScreen);
+  });
+  document.querySelectorAll('#oldSizeSeg .seg-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.size === state.oldSize);
+  });
+
+  renderDiagPanel();
+}
+
+function renderDiagPanel() {
+  const pillsHost = document.getElementById('issuePills');
+  pillsHost.innerHTML = ISSUES.map(iss => `
+    <button class="issue-pill-btn ${iss.amber ? 'amber' : ''} ${iss.id === state.selectedIssue ? 'active' : ''}"
+            onclick="selectIssue(${iss.id}, true)">#${iss.id}</button>
+  `).join('');
+
+  const iss = ISSUES.find(i => i.id === state.selectedIssue) || ISSUES[0];
+  document.getElementById('diagCardHost').innerHTML = `
+    <div class="diag-badge-row">
+      <span class="sev-badge ${iss.sevClass}">#${iss.id} · ${iss.sev}</span>
+      <span class="src-badge">${iss.src}</span>
+    </div>
+    <div class="diag-title">${iss.title}</div>
+    <div>
+      <div class="diag-sec-label">为什么臃肿 / 不合理</div>
+      <ul class="diag-list">${iss.why.map(w => `<li>${w}</li>`).join('')}</ul>
+    </div>
+    <div>
+      <div class="diag-sec-label">对应重构方案</div>
+      <div class="diag-text">${iss.fix}</div>
+    </div>
+    <div>
+      <div class="diag-sec-label">量化收益</div>
+      <div class="gain-chips">${iss.gains.map(g => `<span class="gain-chip">✓ ${g}</span>`).join('')}</div>
+    </div>
+    <button class="btn-primary" onclick="jumpToRedesignedIssue(${iss.id})">
+      在修改后原型中体验此修复 →
+    </button>
+  `;
+}
+
+function selectIssue(id, autoSwitchScreen) {
+  state.selectedIssue = id;
+  const iss = ISSUES.find(i => i.id === id);
+  if (iss && autoSwitchScreen) {
+    state.oldScreen = iss.screen;
+    if (iss.forceSize1100) state.oldSize = '1100';
+  } else if (iss && id === 6) {
+    state.oldSize = '1100';
+  }
+  renderAudit();
+}
+
+function jumpToRedesignedIssue(id) {
+  const iss = ISSUES.find(i => i.id === id);
+  if (!iss) return;
+  state.newPage = iss.targetPage;
+  if (iss.targetSub && state.subTabs[iss.targetPage] !== undefined) {
+    state.subTabs[iss.targetPage] = iss.targetSub;
+  }
+  state.popoverOpen = Boolean(iss.openPopover);
+  if (iss.forceSize1100) state.newSize = '1100';
+  if (id === 6) {
+    state.selectedKey = { k:'Space', c:612 };
+  }
+  setMode('redesign');
+  showToast(`已定位到重构方案：解决 #${id} ${iss.title.slice(0, 18)}…`);
+}
+
+// Mode 1 event listeners
+document.getElementById('oldScreenSeg').addEventListener('click', e => {
+  const btn = e.target.closest('.seg-btn');
+  if (!btn) return;
+  state.oldScreen = btn.dataset.oldScreen;
+  renderAudit();
+});
+document.getElementById('oldSizeSeg').addEventListener('click', e => {
+  const btn = e.target.closest('.seg-btn');
+  if (!btn) return;
+  state.oldSize = btn.dataset.size;
+  renderAudit();
+});
+document.getElementById('toggleCalloutsBtn').addEventListener('click', function() {
+  state.showCallouts = !state.showCallouts;
+  this.classList.toggle('on-red', state.showCallouts);
+  renderAudit();
+});
+document.getElementById('toggleXrayBtn').addEventListener('click', function() {
+  state.showXray = !state.showXray;
+  this.classList.toggle('on-blue', state.showXray);
+  renderAudit();
+});
+document.getElementById('toggleOldBannerBtn').addEventListener('click', function() {
+  state.showOldBanner = !state.showOldBanner;
+  this.classList.toggle('on-amber', state.showOldBanner);
+  renderAudit();
+});
+
+// =========================================================================
+// 7. MODE 2: DIAGNOSTIC & SOLUTION MATRIX
+// =========================================================================
+function renderMatrix() {
+  const host = document.getElementById('matrixCardsHost');
+  host.innerHTML = ISSUES.map(iss => `
+    <div class="map-card">
+      <div class="map-card-top">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="map-num">#${iss.id}</span>
+          <strong style="font-size:13px;">${iss.title}</strong>
+        </div>
+        <span class="sev-badge ${iss.sevClass}">${iss.sev}</span>
+      </div>
+      <div class="map-cols">
+        <div class="map-box prob">
+          <div style="font-size:10.5px;color:var(--err-red);font-weight:600;margin-bottom:3px;">现状问题</div>
+          <div style="color:var(--text-secondary);">${iss.why[0]}</div>
+        </div>
+        <div class="map-box sol">
+          <div style="font-size:10.5px;color:var(--ok-green);font-weight:600;margin-bottom:3px;">重构方案</div>
+          <div style="color:var(--text-secondary);">${iss.fix}</div>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <div class="gain-chips">${iss.gains.slice(0,2).map(g => `<span class="gain-chip">${g}</span>`).join('')}</div>
+        <div class="map-actions">
+          <button class="btn-ghost" onclick="jumpToAuditIssue(${iss.id})">定位现状框选 #${iss.id}</button>
+          <button class="btn-primary" style="padding:6px 10px;font-size:11.5px;" onclick="jumpToRedesignedIssue(${iss.id})">查看修改后效果 →</button>
+        </div>
+      </div>
+    </div>
+  `).join('');
+}
+
+function jumpToAuditIssue(id) {
+  const iss = ISSUES.find(i => i.id === id);
+  if (!iss) return;
+  state.selectedIssue = id;
+  state.oldScreen = iss.screen;
+  state.showCallouts = true;
+  if (iss.forceSize1100) state.oldSize = '1100';
+  setMode('audit');
+  showToast(`已高亮现状问题 #${id}`);
+}
+
+// =========================================================================
+// 8. MODE 3: FULLY INTERACTIVE REDESIGNED PROTOTYPE
+// =========================================================================
+const PAGE_META = {
+  overview: { title:'概览', subs:{ trends:'趋势图表', history:'历史明细' }, showRange:true },
+  keyboard: { title:'键盘', subs:{ main:'热力与单键洞察' }, showRange:true },
+  mouse:    { title:'鼠标', subs:{ heatmap:'热力与按键', trajectory:'移动轨迹' }, showRange:true },
+  apps:     { title:'应用', subs:{ overview:'键鼠概览', habits:'操作习惯' }, showRange:true },
+  gamepad:  { title:'手柄', subs:{ live:'实时测试', history:'历史按键' }, showRange:false },
+  settings: { title:'设置', subs:{ capture:'采集与隐私', storage:'存储与数据', general:'常规与更新', diag:'诊断与关于' }, showRange:false }
+};
+
+function renderRedesigned() {
+  const win = document.getElementById('newAppWindow');
+  win.classList.toggle('size-1100', state.newSize === '1100');
+  document.querySelectorAll('#newSizeSeg .seg-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.size === state.newSize);
+  });
+
+  // Topbar meta & range visibility
+  const meta = PAGE_META[state.newPage];
+  document.getElementById('newPageTitle').textContent = meta.title;
+  const subKey = state.subTabs[state.newPage] || 'main';
+  document.getElementById('newPageSub').textContent = meta.subs[subKey] || '';
+  document.getElementById('newRangeGroup').classList.toggle('hidden', !meta.showRange);
+
+  document.querySelectorAll('#newRangeGroup .new-range-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.range === state.newRange);
+  });
+
+  // Rail active state
+  document.querySelectorAll('#newRail .new-rail-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.page === state.newPage);
+  });
+
+  // Capture Pill & Popover state
+  const pill = document.getElementById('capturePillBtn');
+  pill.classList.toggle('paused', state.paused);
+  document.getElementById('capturePillText').textContent = state.paused
+    ? '已暂停采集'
+    : `采集中 · ${state.captureMode === 'full' ? '完整' : '普通'}`;
+  document.getElementById('popPauseBtn').textContent = state.paused ? '恢复采集' : '暂停采集';
+  document.getElementById('popStatusDesc').textContent = state.paused
+    ? '采集已暂停 · 历史数据仍可完整查看'
+    : '底层钩子运行正常 · 本地 SQLite 存储';
+  document.getElementById('capturePopover').classList.toggle('hidden', !state.popoverOpen);
+  document.querySelectorAll('#popModeSeg .seg-btn').forEach(b => {
+    b.classList.toggle('active-blue', b.dataset.capmode === state.captureMode);
+  });
+  document.getElementById('popAppToggle').classList.toggle('on-green', state.recordApps);
+  document.getElementById('popTrajToggle').classList.toggle('on-green', state.recordTraj);
+
+  // Render active workspace
+  const host = document.getElementById('newWorkspaceHost');
+  const rm = RANGE_MULT[state.newRange];
+
+  if (state.newPage === 'overview') host.innerHTML = renderNewOverview(rm);
+  else if (state.newPage === 'keyboard') host.innerHTML = renderNewKeyboard(rm);
+  else if (state.newPage === 'mouse') host.innerHTML = renderNewMouse(rm);
+  else if (state.newPage === 'apps') host.innerHTML = renderNewApps(rm);
+  else if (state.newPage === 'gamepad') host.innerHTML = renderNewGamepad();
+  else if (state.newPage === 'settings') host.innerHTML = renderNewSettings();
+
+  // Key Detail Drawer (only relevant on keyboard page)
+  renderKeyDrawer(rm);
+
+  // Start / sync trajectory canvas animation if on Mouse -> Trajectory
+  if (state.newPage === 'mouse' && state.subTabs.mouse === 'trajectory') {
+    initTrajectoryCanvas();
+  }
+}
+
+function renderNewOverview(rm) {
+  const sub = state.subTabs.overview;
+  const subBar = `
+    <div class="subtab-bar">
+      <div class="subtabs">
+        <button class="subtab-btn ${sub==='trends'?'active':''}" onclick="setSubTab('overview','trends')">趋势图表</button>
+        <button class="subtab-btn ${sub==='history'?'active':''}" onclick="setSubTab('overview','history')">历史明细（原 DataPage）</button>
+      </div>
+      <span class="hp-card-meta">时间范围：${rm.label}（单一真源同步）</span>
+    </div>`;
+
+  if (sub === 'trends') {
+    const kTotal = Math.round(4218 * rm.mult);
+    const cTotal = Math.round(498 * rm.mult);
+    return subBar + `
+      <div class="kpi-row-3">
+        <div class="kpi-box">
+          <div class="kpi-label">键盘敲击（${rm.label}）</div>
+          <div class="kpi-val" style="color:var(--text-primary);">${fmtNum(kTotal)}</div>
+          <div class="kpi-sub">峰值速率 ${rm.peakWpm} WPM · 无复读干扰</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-label">鼠标点击（${rm.label}）</div>
+          <div class="kpi-val" style="color:var(--accent-blue);">${fmtNum(cTotal)}</div>
+          <div class="kpi-sub">滚轮 ${fmtNum(312 * rm.mult)} · 距离 ${(142.6 * rm.mult).toFixed(1)} m</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-label">活跃输入时长</div>
+          <div class="kpi-val" style="color:var(--ok-green);">${rm.hours}</div>
+          <div class="kpi-sub">专注效率高于近 7 日均值 +12%</div>
+        </div>
+      </div>
+
+      <div class="hp-card">
+        <div class="hp-card-head">
+          <span class="hp-card-title">输入活跃趋势（按键 + 点击合并折线 · 去除了旧版 4× 峰值复读）</span>
+          <span class="hp-card-meta">09:00 — 18:00</span>
+        </div>
+        <svg viewBox="0 0 720 175" width="100%" height="175" style="display:block;">
+          <defs>
+            <linearGradient id="trendArea" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="rgba(41,151,255,0.34)"/>
+              <stop offset="100%" stop-color="rgba(41,151,255,0)"/>
+            </linearGradient>
+          </defs>
+          <line x1="20" y1="35" x2="700" y2="35" stroke="rgba(255,255,255,0.06)"/>
+          <line x1="20" y1="85" x2="700" y2="85" stroke="rgba(255,255,255,0.06)"/>
+          <line x1="20" y1="135" x2="700" y2="135" stroke="rgba(255,255,255,0.08)"/>
+          <path d="M20 135 L95 102 L170 68 L245 78 L320 42 L395 58 L470 30 L545 52 L620 44 L700 80 L700 145 L20 145 Z" fill="url(#trendArea)"/>
+          <path d="M20 135 L95 102 L170 68 L245 78 L320 42 L395 58 L470 30 L545 52 L620 44 L700 80" fill="none" stroke="#2997ff" stroke-width="2.4" stroke-linejoin="round"/>
+          <path d="M20 140 L95 124 L170 112 L245 118 L320 98 L395 108 L470 92 L545 104 L620 96 L700 116" fill="none" stroke="#35d0a5" stroke-width="1.8" stroke-dasharray="4,3"/>
+          <circle cx="470" cy="30" r="4.5" fill="#2997ff" stroke="#fff" stroke-width="1.5"/>
+          <text x="470" y="19" text-anchor="middle" fill="#82c4ff" font-size="10.5" font-family="JetBrains Mono">峰值 15:00</text>
+          <text x="20" y="164" fill="#636366" font-size="10" font-family="JetBrains Mono">09:00</text>
+          <text x="170" y="164" fill="#636366" font-size="10" font-family="JetBrains Mono">11:00</text>
+          <text x="320" y="164" fill="#636366" font-size="10" font-family="JetBrains Mono">13:00</text>
+          <text x="470" y="164" fill="#636366" font-size="10" font-family="JetBrains Mono">15:00</text>
+          <text x="670" y="164" fill="#636366" font-size="10" font-family="JetBrains Mono">18:00</text>
+        </svg>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+        <div class="hp-card">
+          <div class="hp-card-head"><span class="hp-card-title">输入通道占比</span><span class="hp-card-meta">键盘 89.4% · 鼠标 10.6%</span></div>
+          <div class="budget-bar" style="height:20px;margin-bottom:10px;">
+            <div class="bar-seg bar-blue" style="width:89%;">键盘 89%</div>
+            <div class="bar-seg bar-green" style="width:11%;">鼠标</div>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-muted);">原概览页中重复的「应用排行小表」已归位至独立「应用」工作区，减少冗余。</div>
+        </div>
+        <div class="hp-card">
+          <div class="hp-card-head"><span class="hp-card-title">高频时段分布</span><span class="hp-card-meta">下午 14:00–17:00 最活跃</span></div>
+          <div style="display:flex;align-items:flex-end;gap:8px;height:52px;padding-top:6px;">
+            ${[24,38,65,58,30,72,95,82,44].map((h,i) => `
+              <div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;">
+                <div style="width:100%;height:${Math.round(h*0.44)}px;border-radius:4px 4px 2px 2px;background:${h>80?'#2997ff':'rgba(41,151,255,0.32)'};"></div>
+              </div>`).join('')}
+          </div>
+        </div>
+      </div>`;
+  }
+
+  // Overview -> History Detail (Replaced DataPage, NO LiveTape, NO fake query button!)
+  const filtered = HISTORY_EVENTS.filter(ev => {
+    const matchType = state.historyFilter === 'all' || ev.type === state.historyFilter;
+    const q = state.historyQuery.trim().toLowerCase();
+    const matchQ = !q || ev.detail.toLowerCase().includes(q) || ev.app.toLowerCase().includes(q);
+    return matchType && matchQ;
+  });
+
+  return subBar + `
+    <div class="hp-card" style="padding:11px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:6px;">
+        <div class="seg-group">
+          ${[['all','全部'],['键盘','键盘'],['鼠标','鼠标'],['滚轮','滚轮']].map(([k,lbl]) =>
+            `<button class="seg-btn ${state.historyFilter===k?'active':''}" onclick="setHistoryFilter('${k}')">${lbl}</button>`
+          ).join('')}
+        </div>
+        <input id="historySearchInput" value="${state.historyQuery.replace(/"/g, '&quot;')}" oninput="setHistoryQuery(this.value)" placeholder="实时筛选动作或应用..."
+               style="background:#000;border:1px solid var(--border-hairline);border-radius:7px;padding:5px 10px;font-size:12px;width:200px;outline:none;"/>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="hp-card-meta">已移除错位 LiveTape 与假「查询」按钮</span>
+        <button class="btn-ghost" onclick="showToast('已刷新「${rm.label}」历史明细（${filtered.length} 条匹配）')">↻ 刷新</button>
+      </div>
+    </div>
+    <div class="hp-card" style="flex:1;padding:10px 14px;">
+      <table class="hp-table">
+        <thead><tr><th>时间</th><th>通道</th><th>事件详情</th><th>前台应用</th><th>按住时长</th></tr></thead>
+        <tbody id="historyTableBody">
+          ${renderHistoryRows(filtered)}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+function renderHistoryRows(filtered) {
+  return filtered.length ? filtered.map(ev => `
+    <tr>
+      <td class="mono">${ev.time}</td>
+      <td><span class="old-pill" style="padding:1px 7px;font-size:10.5px;">${ev.type}</span></td>
+      <td style="color:var(--text-primary);">${ev.detail}</td>
+      <td>${ev.app}</td>
+      <td class="mono">${ev.dur}</td>
+    </tr>`).join('') : `<tr><td colspan="5" style="text-align:center;padding:24px;color:var(--text-muted);">无匹配事件</td></tr>`;
+}
+
+function renderNewKeyboard(rm) {
+  const totalKeys = Math.round(4218 * rm.mult);
+  const kbHtml = KB_ROWS.map((row, rIdx) => `
+    <div class="kb-row">
+      ${row.map((item, cIdx) => {
+        const cnt = Math.round(item.c * rm.mult);
+        const isSel = state.selectedKey && state.selectedKey.k === item.k;
+        return `<button class="kb-key ${getHeatClass(item.c)} ${isSel?'selected':''}" style="flex:${item.w||1};"
+                        onclick="openKeyDrawerByIndex(${rIdx}, ${cIdx})">
+                  <span>${item.k}</span>
+                  <span class="k-cnt">${fmtNum(cnt)}</span>
+                </button>`;
+      }).join('')}
+    </div>`).join('');
+
+  return `
+    <div class="subtab-bar">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span class="hp-card-title">100% 宽度交互式键盘热力图</span>
+        <span class="ruler-tag ok">点击任意按键 → 右侧滑出 280px 详情抽屉</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="hp-card-meta">无常驻侧栏挤压 · 无重复 Top 8 · 无 M4 死控件</span>
+        <button class="btn-ghost" onclick="showToast('已导出「${rm.label}」键盘统计 CSV')">导出 CSV</button>
+      </div>
+    </div>
+
+    <div class="hp-card" style="padding:16px;">
+      <div class="kb-wrap">${kbHtml}</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-top:12px;padding-top:10px;border-top:1px solid var(--border-hairline);font-size:11px;color:var(--text-muted);">
+        <span>热度图例：</span>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span>低</span>
+          <span style="width:18px;height:10px;border-radius:3px;background:#141417;border:1px solid rgba(255,255,255,0.12);"></span>
+          <span style="width:18px;height:10px;border-radius:3px;background:#132235;"></span>
+          <span style="width:18px;height:10px;border-radius:3px;background:#163b63;"></span>
+          <span style="width:18px;height:10px;border-radius:3px;background:#1e62a8;"></span>
+          <span style="width:18px;height:10px;border-radius:3px;background:#2997ff;"></span>
+          <span style="width:18px;height:10px;border-radius:3px;background:#35d0a5;"></span>
+          <span>极高</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="kpi-row-3">
+      <div class="kpi-box">
+        <div class="kpi-label">总击键次数（${rm.label}）</div>
+        <div class="kpi-val">${fmtNum(totalKeys)}</div>
+        <div class="kpi-sub">退格修正率 8.1%</div>
+      </div>
+      <div class="kpi-box">
+        <div class="kpi-label">峰值输入速度</div>
+        <div class="kpi-val" style="color:var(--accent-blue);">${rm.peakWpm} <span style="font-size:13px;font-weight:500;">WPM</span></div>
+        <div class="kpi-sub">平均单键按住 72 ms</div>
+      </div>
+      <div class="kpi-box">
+        <div class="kpi-label">组合键占比</div>
+        <div class="kpi-val" style="color:var(--ok-green);">14.8%</div>
+        <div class="kpi-sub">最常组合：Ctrl+S · Ctrl+C · Ctrl+P</div>
+      </div>
+    </div>`;
+}
+
+function renderKeyDrawer(rm) {
+  const drawer = document.getElementById('keyDetailDrawer');
+  const shouldOpen = state.newPage === 'keyboard' && state.selectedKey !== null;
+  drawer.classList.toggle('open', shouldOpen);
+  if (!shouldOpen) return;
+
+  const k = state.selectedKey;
+  const cnt = Math.round(k.c * rm.mult);
+  const share = ((k.c / 4218) * 100).toFixed(1);
+  const avgHold = 52 + (k.k.charCodeAt(0) % 45);
+  const maxHold = avgHold + 110 + (k.c % 180);
+
+  drawer.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--border-hairline);padding-bottom:10px;">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span style="padding:4px 10px;border-radius:7px;background:var(--accent-blue-dim);border:1px solid var(--accent-blue-border);color:var(--accent-blue);font-family:var(--font-mono);font-weight:700;font-size:15px;">${k.k}</span>
+        <div>
+          <div style="font-size:13px;font-weight:600;">单键详情抽屉</div>
+          <div style="font-size:10.5px;color:var(--text-muted);">按需滑出 · 1100px 窄屏无遮挡</div>
+        </div>
+      </div>
+      <button class="icon-btn" onclick="closeKeyDrawer()" title="关闭抽屉">✕</button>
+    </div>
+
+    <div class="insp-card">
+      <div class="insp-title"><span>${rm.label}真实统计（零 Mock）</span></div>
+      <div class="insp-row"><span class="insp-k">按键次数</span><span class="insp-v" style="color:var(--accent-blue);font-weight:700;">${fmtNum(cnt)}</span></div>
+      <div class="insp-row"><span class="insp-k">占总击键比例</span><span class="insp-v">${share}%</span></div>
+      <div class="insp-row"><span class="insp-k">平均按住时长</span><span class="insp-v">${avgHold} ms</span></div>
+      <div class="insp-row"><span class="insp-k">最长按住时长</span><span class="insp-v">${maxHold} ms</span></div>
+      <div class="insp-row"><span class="insp-k">首次按下</span><span class="insp-v">09:14:22</span></div>
+      <div class="insp-row"><span class="insp-k">最近按下</span><span class="insp-v">16:42:17</span></div>
+    </div>
+
+    <div class="insp-card">
+      <div class="insp-title"><span>常见搭配组合</span></div>
+      <div class="insp-row"><span class="insp-k">Ctrl + ${k.k}</span><span class="insp-v">${fmtNum(Math.max(4, Math.round(cnt*0.14)))} 次</span></div>
+      <div class="insp-row"><span class="insp-k">Shift + ${k.k}</span><span class="insp-v">${fmtNum(Math.max(2, Math.round(cnt*0.09)))} 次</span></div>
+    </div>
+
+    <div style="margin-top:auto;font-size:11px;color:var(--text-muted);line-height:1.5;">
+      设计说明：替代旧版 300px 常驻 Inspector，平时释放 100% 宽度给键盘热力图，点击任意键即刻查看。
+    </div>
+  `;
+}
+
+function renderNewMouse(rm) {
+  const sub = state.subTabs.mouse;
+  const subBar = `
+    <div class="subtab-bar">
+      <div class="subtabs">
+        <button class="subtab-btn ${sub==='heatmap'?'active':''}" onclick="setSubTab('mouse','heatmap')">热力与按键</button>
+        <button class="subtab-btn ${sub==='trajectory'?'active':''}" onclick="setSubTab('mouse','trajectory')">移动轨迹（合并原轨迹页）</button>
+      </div>
+      <span class="hp-card-meta">${sub==='heatmap' ? '5× 复读降为 1× · 零裁切' : '内联开关与倍速回放 · 关开关不藏历史'}</span>
+    </div>`;
+
+  if (sub === 'heatmap') {
+    const left = Math.round(392 * rm.mult);
+    const right = Math.round(74 * rm.mult);
+    const mid = Math.round(18 * rm.mult);
+    const side = Math.round(14 * rm.mult);
+    const total = left + right + mid + side;
+    const cell = SCREEN_CELLS.find(c => c.id === state.selectedCell) || SCREEN_CELLS[5];
+    const cellClicks = Math.round(cell.clicks * rm.mult);
+    const cellShare = ((cell.clicks / 498) * 100).toFixed(1);
+
+    const cellsHtml = SCREEN_CELLS.map(c => {
+      const alpha = Math.min(0.86, 0.1 + c.clicks / 132);
+      const isAct = c.id === state.selectedCell;
+      return `<div class="sg-cell ${isAct?'active':''}" style="background:rgba(41,151,255,${alpha.toFixed(2)});"
+                   onclick="selectScreenCell('${c.id}')">
+        <span style="color:#fff;font-weight:700;font-size:13px;">${fmtNum(c.clicks * rm.mult)}</span>
+        <span style="color:rgba(255,255,255,0.72);font-size:10px;">${c.id} · ${c.name.slice(0,4)}</span>
+      </div>`;
+    }).join('');
+
+    return subBar + `
+      <div style="display:grid;grid-template-columns:1.25fr 1fr;gap:14px;align-items:start;">
+        <div class="hp-card" style="display:flex;flex-direction:column;gap:10px;">
+          <div class="hp-card-head" style="margin-bottom:0;">
+            <span class="hp-card-title">屏幕点击空间热力（4×3 · 点击任意格查看内联详情）</span>
+            <span class="hp-card-meta">2560 × 1440</span>
+          </div>
+          <div class="screen-grid">${cellsHtml}</div>
+          <!-- Inline Cell Detail Strip -->
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:8px 11px;border-radius:8px;background:var(--bg-panel-2);border:1px solid var(--accent-blue-border);font-size:12px;">
+            <div>
+              <strong style="color:var(--accent-blue);font-family:var(--font-mono);">${cell.id}</strong>
+              <span style="margin-left:6px;font-weight:600;">${cell.name}</span>
+            </div>
+            <div class="mono" style="font-size:11.5px;color:var(--text-secondary);">
+              点击 <strong style="color:#fff;">${fmtNum(cellClicks)}</strong> (${cellShare}%) · 左 ${fmtNum(cell.left*rm.mult)} / 右 ${fmtNum(cell.right*rm.mult)} · 高频应用 ${cell.app}
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          <div class="hp-card" style="padding:12px 14px;">
+            <div class="hp-card-head" style="margin-bottom:4px;">
+              <span class="hp-card-title">按键分布（MouseSvg 唯一展示位）</span>
+              <span class="ruler-tag ok">去除了 8 行复读表</span>
+            </div>
+            ${buildMouseSvg(left, right, mid, side, false)}
+          </div>
+
+          <div class="kpi-row-3">
+            <div class="kpi-box" style="padding:10px 12px;">
+              <div class="kpi-label">总点击</div>
+              <div class="kpi-val" style="font-size:19px;color:var(--accent-blue);">${fmtNum(total)}</div>
+              <div class="kpi-sub">左键占比 78.7%</div>
+            </div>
+            <div class="kpi-box" style="padding:10px 12px;">
+              <div class="kpi-label">滚轮总计</div>
+              <div class="kpi-val" style="font-size:19px;">${fmtNum(312 * rm.mult)}</div>
+              <div class="kpi-sub">向下 64% / 向上 36%</div>
+            </div>
+            <div class="kpi-box" style="padding:10px 12px;">
+              <div class="kpi-label">移动距离</div>
+              <div class="kpi-val" style="font-size:19px;color:var(--ok-green);">${(142.6 * rm.mult).toFixed(1)}m</div>
+              <div class="kpi-sub">峰值 2,840 px/s</div>
+            </div>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  // Mouse -> Trajectory (Inline toggle, clear, speed 1x/2x/4x, playback, keeps history when OFF!)
+  return subBar + `
+    ${!state.recordTraj ? `
+      <div class="soft-banner">
+        <span>⏸ 轨迹记录已暂停 · <strong>仍保留并可回放已有历史轨迹</strong>，新的鼠标移动不会被写入数据库</span>
+        <button class="btn-ghost" style="border-color:rgba(245,166,35,0.5);color:#ffd58a;" onclick="toggleTrajRecord()">重新开启记录</button>
+      </div>` : ''}
+
+    <div class="hp-card" style="padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:12px;">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button class="hp-switch ${state.recordTraj?'on-green':''}" onclick="toggleTrajRecord()"></button>
+          <span style="font-size:12px;font-weight:500;">记录鼠标轨迹</span>
+        </div>
+        <button class="btn-ghost" onclick="clearTrajectory()">清除轨迹</button>
+      </div>
+
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button class="btn-primary" style="padding:5px 12px;" onclick="toggleTrajPlay()">
+          ${state.trajPlaying ? '⏸ 暂停回放' : '▶ 播放轨迹'}
+        </button>
+        <div class="seg-group">
+          ${[1,2,4].map(sp => `<button class="seg-btn ${state.trajSpeed===sp?'active-blue':''}" onclick="setTrajSpeed(${sp})">${sp}×</button>`).join('')}
+        </div>
+        <input id="trajScrubber" type="range" min="0.05" max="1" step="0.01" value="${state.trajProgress}"
+               oninput="scrubTraj(this.value)" style="width:120px;accent-color:#2997ff;"/>
+      </div>
+    </div>
+
+    <div class="traj-canvas-box">
+      <canvas id="trajCanvas"></canvas>
+      <div style="position:absolute;top:10px;left:12px;display:flex;gap:8px;pointer-events:none;">
+        <span class="ruler-tag ${state.recordTraj?'ok':'warn'}">${state.recordTraj ? '● 实时采集中' : '⏸ 历史只读回放'}</span>
+        <span class="ruler-tag">路径点：${state.trajCleared ? '0' : '1,840'}</span>
+        <span class="ruler-tag">倍速：${state.trajSpeed}×</span>
+      </div>
+      ${state.trajCleared ? `
+        <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;background:rgba(0,0,0,0.6);">
+          <div style="color:var(--text-secondary);font-size:13px;">轨迹画布已清空</div>
+          <button class="btn-ghost" onclick="restoreTrajectory()">恢复示例轨迹数据</button>
+        </div>` : ''}
+    </div>`;
+}
+
+function renderNewApps(rm) {
+  const sub = state.subTabs.apps;
+  const app = APPS_DATA.find(a => a.id === state.selectedApp) || APPS_DATA[0];
+
+  return `
+    ${!state.recordApps ? `
+      <div class="soft-banner">
+        <span>ℹ 前台应用采集已关闭 · 「应用」入口始终保持可见，当前展示历史归档记录</span>
+        <button class="btn-ghost" style="border-color:rgba(245,166,35,0.5);color:#ffd58a;" onclick="toggleAppRecord()">重新开启</button>
+      </div>` : ''}
+
+    <div class="apps-split">
+      <!-- Left 220px App List -->
+      <div class="hp-card" style="padding:10px;display:flex;flex-direction:column;gap:6px;">
+        <div style="padding:7px 9px;border-radius:7px;background:var(--ok-green-dim);border:1px solid rgba(53,208,165,0.3);font-size:11px;color:var(--ok-green);display:flex;align-items:center;justify-content:space-between;">
+          <span>● 当前前台</span>
+          <strong class="mono">VS Code</strong>
+        </div>
+        ${APPS_DATA.map(a => `
+          <div class="app-list-item ${a.id===state.selectedApp?'active':''}" onclick="selectApp('${a.id}')">
+            <div>
+              <div style="font-size:12.5px;font-weight:600;color:var(--text-primary);">${a.name}</div>
+              <div style="font-size:10.5px;color:var(--text-muted);font-family:var(--font-mono);">${a.proc}</div>
+            </div>
+            <span class="mono" style="font-size:11px;color:var(--text-secondary);">${fmtNum(a.keys * rm.mult)}</span>
+          </div>`).join('')}
+      </div>
+
+      <!-- Right Detail Pane (Clean, No 300px Inspector!) -->
+      <div style="display:flex;flex-direction:column;gap:12px;">
+        <div class="subtab-bar">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <strong style="font-size:16px;">${app.name}</strong>
+            <span class="hp-card-meta">${app.proc} · 活跃 ${app.time}</span>
+          </div>
+          <div class="subtabs">
+            <button class="subtab-btn ${sub==='overview'?'active':''}" onclick="setSubTab('apps','overview')">键鼠概览</button>
+            <button class="subtab-btn ${sub==='habits'?'active':''}" onclick="setSubTab('apps','habits')">操作习惯</button>
+          </div>
+        </div>
+
+        ${sub === 'overview' ? `
+          <div class="kpi-row-3">
+            <div class="kpi-box">
+              <div class="kpi-label">应用内击键</div>
+              <div class="kpi-val">${fmtNum(app.keys * rm.mult)}</div>
+              <div class="kpi-sub">占总击键 ${Math.round((app.keys/4218)*100)}%</div>
+            </div>
+            <div class="kpi-box">
+              <div class="kpi-label">应用内点击</div>
+              <div class="kpi-val" style="color:var(--accent-blue);">${fmtNum(app.clicks * rm.mult)}</div>
+              <div class="kpi-sub">滚轮 ${fmtNum(app.scroll * rm.mult)} 次</div>
+            </div>
+            <div class="kpi-box">
+              <div class="kpi-label">键鼠比例</div>
+              <div class="kpi-val" style="color:var(--ok-green);">${(app.keys / Math.max(1, app.clicks)).toFixed(1)} : 1</div>
+              <div class="kpi-sub">${app.keys / app.clicks > 8 ? '重度键盘流' : '键鼠均衡型'}</div>
+            </div>
+          </div>
+          <div class="hp-card">
+            <div class="hp-card-head"><span class="hp-card-title">${app.name} 分时活跃节奏</span><span class="hp-card-meta">宽松两栏布局 · 告别旧版四栏挤压</span></div>
+            <div style="display:flex;align-items:flex-end;gap:10px;height:110px;padding-top:10px;">
+              ${app.rhythm.map((v,idx) => `
+                <div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:5px;">
+                  <div style="width:100%;height:${v}px;border-radius:5px 5px 2px 2px;background:${v>80?'#2997ff':'rgba(41,151,255,0.34)'};"></div>
+                  <span class="mono" style="font-size:10px;color:var(--text-muted);">${9+idx}:00</span>
+                </div>`).join('')}
+            </div>
+          </div>
+        ` : `
+          <div class="hp-card">
+            <div class="hp-card-head"><span class="hp-card-title">${app.name} 高频快捷键习惯</span><span class="hp-card-meta">${rm.label}</span></div>
+            <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:10px;">
+              ${app.combos.map(([combo, c]) => `
+                <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:8px;background:var(--bg-panel-2);border:1px solid var(--border-hairline);">
+                  <span class="mono" style="color:var(--accent-blue);font-weight:600;">${combo}</span>
+                  <span class="mono" style="color:var(--text-primary);">${fmtNum(c * rm.mult)} 次</span>
+                </div>`).join('')}
+            </div>
+          </div>
+        `}
+      </div>
+    </div>`;
+}
+
+function renderNewGamepad() {
+  const sub = state.subTabs.gamepad;
+  const labels = {
+    xbox:   { a:'A', b:'B', x:'X', y:'Y', name:'Xbox Wireless Controller' },
+    ps:     { a:'✕', b:'○', x:'□', y:'△', name:'DualSense Controller' },
+    switch: { a:'B', b:'A', x:'Y', y:'X', name:'Switch Pro Controller' }
+  }[state.gamepadLayout];
+
+  const subBar = `
+    <div class="subtab-bar">
+      <div class="subtabs">
+        <button class="subtab-btn ${sub==='live'?'active':''}" onclick="setSubTab('gamepad','live')">实时测试</button>
+        <button class="subtab-btn ${sub==='history'?'active':''}" onclick="setSubTab('gamepad','history')">历史按键</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="hp-card-meta">顶栏时间范围已自动隐藏（实时页面不放假胶囊）</span>
+        <div class="seg-group">
+          ${[['xbox','Xbox'],['ps','PS'],['switch','Switch']].map(([k,l]) =>
+            `<button class="seg-btn ${state.gamepadLayout===k?'active-blue':''}" onclick="setGpLayout('${k}')">${l}</button>`
+          ).join('')}
+        </div>
+      </div>
+    </div>`;
+
+  if (sub === 'live') {
+    const p = state.pressedGpBtn;
+    return subBar + `
+      <div class="hp-card" style="display:flex;flex-direction:column;align-items:center;gap:10px;padding:18px;">
+        <div style="width:100%;display:flex;justify-content:space-between;align-items:center;">
+          <span class="hp-card-title">${labels.name}（点击手柄按键可实时点亮测试）</span>
+          <span class="ruler-tag ok">已连接 · XInput #0</span>
+        </div>
+        <svg viewBox="0 0 420 215" width="420" height="215" style="max-width:100%;">
+          <!-- Body -->
+          <path d="M115 48 C145 36 275 36 305 48 C345 64 368 128 352 172 C342 198 310 198 292 170 L270 142 L150 142 L128 170 C110 198 78 198 68 172 C52 128 75 64 115 48 Z"
+                fill="#121216" stroke="rgba(255,255,255,0.22)" stroke-width="2"/>
+          <!-- Bumpers -->
+          <rect x="92" y="24" width="62" height="14" rx="7" fill="#1c1c22" stroke="rgba(255,255,255,0.25)" class="gp-btn ${p==='LB'?'pressed':''}" onclick="pressGp('LB')"/>
+          <rect x="266" y="24" width="62" height="14" rx="7" fill="#1c1c22" stroke="rgba(255,255,255,0.25)" class="gp-btn ${p==='RB'?'pressed':''}" onclick="pressGp('RB')"/>
+          <!-- Left Stick -->
+          <circle cx="132" cy="96" r="22" fill="#09090b" stroke="rgba(255,255,255,0.2)" stroke-width="1.5"/>
+          <circle cx="132" cy="96" r="13" fill="#23232a" stroke="#2997ff" stroke-width="1.5" class="gp-btn ${p==='LS'?'pressed':''}" onclick="pressGp('LS')"/>
+          <!-- Right Stick -->
+          <circle cx="256" cy="120" r="20" fill="#09090b" stroke="rgba(255,255,255,0.2)" stroke-width="1.5"/>
+          <circle cx="256" cy="120" r="12" fill="#23232a" stroke="rgba(255,255,255,0.35)" class="gp-btn ${p==='RS'?'pressed':''}" onclick="pressGp('RS')"/>
+          <!-- D-Pad -->
+          <rect x="158" y="106" width="12" height="32" rx="3" fill="#1f1f26" class="gp-btn ${p==='DPAD'?'pressed':''}" onclick="pressGp('DPAD')"/>
+          <rect x="148" y="116" width="32" height="12" rx="3" fill="#1f1f26" class="gp-btn ${p==='DPAD'?'pressed':''}" onclick="pressGp('DPAD')"/>
+          <!-- Face Buttons -->
+          <g class="gp-btn" onclick="pressGp('${labels.y}')">
+            <circle cx="294" cy="70" r="12" fill="${p===labels.y?'#2997ff':'#1f1f26'}" stroke="#f5a623" stroke-width="1.5"/>
+            <text x="294" y="74" text-anchor="middle" fill="#fff" font-size="11" font-weight="700">${labels.y}</text>
+          </g>
+          <g class="gp-btn" onclick="pressGp('${labels.b}')">
+            <circle cx="318" cy="92" r="12" fill="${p===labels.b?'#2997ff':'#1f1f26'}" stroke="#ff5c5c" stroke-width="1.5"/>
+            <text x="318" y="96" text-anchor="middle" fill="#fff" font-size="11" font-weight="700">${labels.b}</text>
+          </g>
+          <g class="gp-btn" onclick="pressGp('${labels.a}')">
+            <circle cx="294" cy="114" r="12" fill="${p===labels.a?'#2997ff':'#1f1f26'}" stroke="#35d0a5" stroke-width="1.5"/>
+            <text x="294" y="118" text-anchor="middle" fill="#fff" font-size="11" font-weight="700">${labels.a}</text>
+          </g>
+          <g class="gp-btn" onclick="pressGp('${labels.x}')">
+            <circle cx="270" cy="92" r="12" fill="${p===labels.x?'#2997ff':'#1f1f26'}" stroke="#2997ff" stroke-width="1.5"/>
+            <text x="270" y="96" text-anchor="middle" fill="#fff" font-size="11" font-weight="700">${labels.x}</text>
+          </g>
+        </svg>
+        <div class="kpi-row-3" style="width:100%;">
+          <div class="kpi-box" style="padding:9px 12px;"><div class="kpi-label">最近触发按键</div><div class="kpi-val" style="font-size:17px;color:var(--accent-blue);">${p || '等待按下…'}</div></div>
+          <div class="kpi-box" style="padding:9px 12px;"><div class="kpi-label">左摇杆死区 / 偏移</div><div class="kpi-val" style="font-size:17px;">0.00, 0.00</div></div>
+          <div class="kpi-box" style="padding:9px 12px;"><div class="kpi-label">LT / RT 线性扳机</div><div class="kpi-val" style="font-size:17px;">0% / 0%</div></div>
+        </div>
+      </div>`;
+  }
+
+  return subBar + `
+    <div class="hp-card">
+      <div class="hp-card-head"><span class="hp-card-title">手柄历史按键统计（吸收原独立历史片段）</span><span class="hp-card-meta">本周累计 1,284 次按键</span></div>
+      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;">
+        ${[[labels.a, 412],[labels.b, 268],['RB', 214],['RT', 196],[labels.x, 128],[labels.y, 94],['LB', 88],['LT', 64]].map(([k,v]) => `
+          <div class="kpi-box" style="padding:10px 12px;">
+            <div class="kpi-label">按键 ${k}</div>
+            <div class="kpi-val" style="font-size:18px;">${v}</div>
+          </div>`).join('')}
+      </div>
+    </div>`;
+}
+
+function renderNewSettings() {
+  const sub = state.subTabs.settings;
+  const subBar = `
+    <div class="subtab-bar">
+      <div class="subtabs">
+        <button class="subtab-btn ${sub==='capture'?'active':''}" onclick="setSubTab('settings','capture')">采集与隐私</button>
+        <button class="subtab-btn ${sub==='storage'?'active':''}" onclick="setSubTab('settings','storage')">存储与数据</button>
+        <button class="subtab-btn ${sub==='general'?'active':''}" onclick="setSubTab('settings','general')">常规与更新</button>
+        <button class="subtab-btn ${sub==='diag'?'active':''}" onclick="setSubTab('settings','diag')">诊断与关于</button>
+      </div>
+      <span class="hp-card-meta">4 分段 Tab 替代超长单页滚动</span>
+    </div>`;
+
+  if (sub === 'capture') {
+    return subBar + `
+      <div class="hp-card" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="pop-row">
+          <div><strong>记录前台应用窗口</strong><div style="font-size:11.5px;color:var(--text-muted);">按进程统计键鼠分布（关闭后不隐藏「应用」导航）</div></div>
+          <button class="hp-switch ${state.recordApps?'on-green':''}" onclick="toggleAppRecord()"></button>
+        </div>
+        <div class="pop-divider"></div>
+        <div class="pop-row">
+          <div><strong>记录鼠标移动轨迹</strong><div style="font-size:11.5px;color:var(--text-muted);">采样光标路径，支持在「鼠标 → 移动轨迹」中倍速回放</div></div>
+          <button class="hp-switch ${state.recordTraj?'on-green':''}" onclick="toggleTrajRecord()"></button>
+        </div>
+        <div class="pop-divider"></div>
+        <div class="pop-row">
+          <div><strong>隐私敏感应用黑名单</strong><div style="font-size:11.5px;color:var(--text-muted);">密码管理器、银行客户端自动暂停按键明细记录</div></div>
+          <span class="old-pill">KeePass · 1Password · Bitwarden</span>
+        </div>
+      </div>`;
+  }
+
+  if (sub === 'storage') {
+    return subBar + `
+      <div class="hp-card" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="pop-row">
+          <div><strong>本地数据保留周期</strong><div style="font-size:11.5px;color:var(--text-muted);">自动清理过期明细以保持 SQLite 高性能</div></div>
+          <div class="seg-group"><button class="seg-btn">30 天</button><button class="seg-btn active-blue">90 天</button><button class="seg-btn">365 天</button></div>
+        </div>
+        <div class="pop-divider"></div>
+        <div class="pop-row">
+          <div><strong>数据库占用体积</strong><div style="font-size:11.5px;color:var(--text-muted);">本地路径：%APPDATA%/HandPulse/handpulse.db</div></div>
+          <span class="mono" style="color:var(--ok-green);">14.2 MB (WAL)</span>
+        </div>
+        <div class="pop-divider"></div>
+        <div class="pop-row">
+          <div><strong>数据导出与备份</strong><div style="font-size:11.5px;color:var(--text-muted);">支持导出标准 JSON / CSV，不再使用 M4 死按钮</div></div>
+          <button class="btn-ghost" onclick="showToast('已触发完整数据导出（handpulse-export.json）')">导出全部数据</button>
+        </div>
+      </div>`;
+  }
+
+  if (sub === 'general') {
+    return subBar + `
+      <div class="hp-card" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="pop-row">
+          <div><strong>开机自动启动</strong><div style="font-size:11.5px;color:var(--text-muted);">静默启动至系统托盘（已替换旧版 Inspector 中的「M4」占位）</div></div>
+          <button class="hp-switch on" onclick="this.classList.toggle('on');showToast('已切换开机自启设置')"></button>
+        </div>
+        <div class="pop-divider"></div>
+        <div class="pop-row">
+          <div><strong>关闭窗口时最小化到托盘</strong><div style="font-size:11.5px;color:var(--text-muted);">保持后台轻量采集</div></div>
+          <button class="hp-switch on" onclick="this.classList.toggle('on')"></button>
+        </div>
+      </div>`;
+  }
+
+  // Settings -> Diagnostics & About (Absorbs old permanent Inspector telemetry + dynamic version)
+  return subBar + `
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+      <div class="hp-card">
+        <div class="hp-card-head"><span class="hp-card-title">底层采集遥测（从原常驻 Inspector 归位）</span><span class="ruler-tag ok">健康</span></div>
+        <div class="insp-row"><span class="insp-k">采样间隔</span><span class="insp-v">100 ms</span></div>
+        <div class="insp-row"><span class="insp-k">事件处理 P95 延迟</span><span class="insp-v" style="color:var(--ok-green);">1.8 ms</span></div>
+        <div class="insp-row"><span class="insp-k">SQLite Schema 版本</span><span class="insp-v">v4 (WAL 模式)</span></div>
+        <div class="insp-row"><span class="insp-k">异步写入队列</span><span class="insp-v">0 / 4096</span></div>
+        <div class="insp-row"><span class="insp-k">全局钩子状态</span><span class="insp-v" style="color:var(--ok-green);">WH_KEYBOARD_LL + WH_MOUSE_LL</span></div>
+      </div>
+      <div class="hp-card">
+        <div class="hp-card-head"><span class="hp-card-title">关于 HandPulse</span><span class="studio-badge">v0.9.32</span></div>
+        <div class="insp-row"><span class="insp-k">当前版本号（动态读取）</span><span class="insp-v">0.9.32</span></div>
+        <div class="insp-row"><span class="insp-k">运行环境</span><span class="insp-v">Tauri v2 · Rust Core</span></div>
+        <div class="insp-row"><span class="insp-k">数据隐私承诺</span><span class="insp-v" style="color:var(--ok-green);">100% 本地离线</span></div>
+        <div style="margin-top:12px;">
+          <button class="btn-ghost" onclick="showToast('当前已是最新版本 HandPulse v0.9.32')">检查更新</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+// =========================================================================
+// 9. INTERACTIVE HANDLERS FOR MODE 3
+// =========================================================================
+function setSubTab(page, sub) {
+  state.subTabs[page] = sub;
+  renderRedesigned();
+}
+function openKeyDrawerByIndex(rIdx, cIdx) {
+  const item = KB_ROWS[rIdx] && KB_ROWS[rIdx][cIdx];
+  if (!item) return;
+  state.selectedKey = { k: item.k, c: item.c };
+  renderRedesigned();
+}
+function closeKeyDrawer() {
+  state.selectedKey = null;
+  renderRedesigned();
+}
+function selectScreenCell(id) {
+  state.selectedCell = id;
+  renderRedesigned();
+}
+function selectApp(id) {
+  state.selectedApp = id;
+  renderRedesigned();
+}
+function setHistoryFilter(f) {
+  state.historyFilter = f;
+  renderRedesigned();
+}
+function setHistoryQuery(q) {
+  state.historyQuery = q;
+  const tbody = document.getElementById('historyTableBody');
+  if (tbody) {
+    const filtered = HISTORY_EVENTS.filter(ev => {
+      const matchType = state.historyFilter === 'all' || ev.type === state.historyFilter;
+      const needle = state.historyQuery.trim().toLowerCase();
+      return matchType && (!needle || ev.detail.toLowerCase().includes(needle) || ev.app.toLowerCase().includes(needle));
+    });
+    tbody.innerHTML = renderHistoryRows(filtered);
+  } else {
+    renderRedesigned();
+  }
+}
+function setGpLayout(l) {
+  state.gamepadLayout = l;
+  renderRedesigned();
+}
+function pressGp(btn) {
+  state.pressedGpBtn = btn;
+  renderRedesigned();
+}
+function toggleAppRecord() {
+  state.recordApps = !state.recordApps;
+  showToast(state.recordApps ? '已开启前台应用记录' : '已暂停前台应用记录（导航仍保持可见）');
+  renderRedesigned();
+}
+function toggleTrajRecord() {
+  state.recordTraj = !state.recordTraj;
+  showToast(state.recordTraj ? '已开启鼠标轨迹记录' : '已暂停轨迹记录（历史轨迹依然保留可回放）');
+  renderRedesigned();
+}
+function resetSession() {
+  state.popoverOpen = false;
+  showToast('已重置「本次会话」统计计数');
+  renderRedesigned();
+}
+function toggleTrajPlay() {
+  state.trajPlaying = !state.trajPlaying;
+  renderRedesigned();
+}
+function setTrajSpeed(sp) {
+  state.trajSpeed = sp;
+  renderRedesigned();
+}
+function scrubTraj(val) {
+  state.trajProgress = parseFloat(val);
+  drawTrajectoryFrame();
+}
+function clearTrajectory() {
+  state.trajCleared = true;
+  state.trajPlaying = false;
+  showToast('已清空当前鼠标轨迹');
+  renderRedesigned();
+}
+function restoreTrajectory() {
+  state.trajCleared = false;
+  state.trajPlaying = true;
+  renderRedesigned();
+}
+
+// Wire up Mode 3 fixed controls
+document.getElementById('newRail').addEventListener('click', e => {
+  const btn = e.target.closest('.new-rail-btn');
+  if (!btn) return;
+  state.newPage = btn.dataset.page;
+  state.popoverOpen = false;
+  renderRedesigned();
+});
+document.getElementById('newRangeGroup').addEventListener('click', e => {
+  const btn = e.target.closest('.new-range-btn');
+  if (!btn) return;
+  state.newRange = btn.dataset.range;
+  renderRedesigned();
+});
+document.getElementById('newSizeSeg').addEventListener('click', e => {
+  const btn = e.target.closest('.seg-btn');
+  if (!btn) return;
+  state.newSize = btn.dataset.size;
+  renderRedesigned();
+});
+document.getElementById('capturePillBtn').addEventListener('click', e => {
+  e.stopPropagation();
+  state.popoverOpen = !state.popoverOpen;
+  renderRedesigned();
+});
+document.getElementById('popPauseBtn').addEventListener('click', () => {
+  state.paused = !state.paused;
+  showToast(state.paused ? '已暂停数据采集' : '已恢复数据采集');
+  renderRedesigned();
+});
+document.getElementById('popModeSeg').addEventListener('click', e => {
+  const btn = e.target.closest('.seg-btn');
+  if (!btn) return;
+  state.captureMode = btn.dataset.capmode;
+  showToast(`已切换为「${state.captureMode === 'full' ? '完整' : '普通'}」采集模式`);
+  renderRedesigned();
+});
+document.getElementById('popAppToggle').addEventListener('click', toggleAppRecord);
+document.getElementById('popTrajToggle').addEventListener('click', toggleTrajRecord);
+document.addEventListener('click', e => {
+  if (state.popoverOpen && !e.target.closest('#capturePopover') && !e.target.closest('#capturePillBtn')) {
+    state.popoverOpen = false;
+    document.getElementById('capturePopover').classList.add('hidden');
+  }
+});
+
+// =========================================================================
+// 10. REAL ANIMATED MOUSE TRAJECTORY CANVAS
+// =========================================================================
+const TRAJ_POINTS = (() => {
+  const pts = [];
+  const total = 180;
+  for (let i = 0; i < total; i++) {
+    const t = i / (total - 1);
+    const x = 0.08 + 0.84 * (0.5 + 0.42 * Math.sin(t * Math.PI * 3.1) * Math.cos(t * 1.4) + 0.08 * Math.sin(t * 17));
+    const y = 0.14 + 0.72 * (0.5 + 0.38 * Math.cos(t * Math.PI * 2.4 + 0.5) + 0.09 * Math.cos(t * 13));
+    const click = (i % 27 === 12) ? (i % 54 === 12 ? 'left' : 'right') : null;
+    pts.push({ x, y, click });
+  }
+  return pts;
+})();
+
+let trajRafId = null;
+function initTrajectoryCanvas() {
+  if (trajRafId) cancelAnimationFrame(trajRafId);
+  const loop = () => {
+    if (state.mode === 'redesign' && state.newPage === 'mouse' && state.subTabs.mouse === 'trajectory') {
+      if (state.trajPlaying && !state.trajCleared) {
+        state.trajProgress += 0.0028 * state.trajSpeed;
+        if (state.trajProgress > 1) state.trajProgress = 0.06;
+        const scrubber = document.getElementById('trajScrubber');
+        if (scrubber) scrubber.value = state.trajProgress.toFixed(2);
+      }
+      drawTrajectoryFrame();
+      trajRafId = requestAnimationFrame(loop);
+    } else {
+      trajRafId = null;
+    }
+  };
+  trajRafId = requestAnimationFrame(loop);
+}
+
+function drawTrajectoryFrame() {
+  const canvas = document.getElementById('trajCanvas');
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width === 0 || rect.height === 0) return;
+  const dpr = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  const w = rect.width, h = rect.height;
+  ctx.clearRect(0, 0, w, h);
+
+  // Subtle screen grid
+  ctx.strokeStyle = 'rgba(255,255,255,0.045)';
+  ctx.lineWidth = 1;
+  for (let gx = 1; gx < 4; gx++) {
+    ctx.beginPath(); ctx.moveTo((w/4)*gx, 0); ctx.lineTo((w/4)*gx, h); ctx.stroke();
+  }
+  for (let gy = 1; gy < 3; gy++) {
+    ctx.beginPath(); ctx.moveTo(0, (h/3)*gy); ctx.lineTo(w, (h/3)*gy); ctx.stroke();
+  }
+
+  if (state.trajCleared) { ctx.restore(); return; }
+
+  const count = Math.max(2, Math.floor(TRAJ_POINTS.length * state.trajProgress));
+  for (let i = 1; i < count; i++) {
+    const p0 = TRAJ_POINTS[i - 1], p1 = TRAJ_POINTS[i];
+    const age = i / count;
+    ctx.beginPath();
+    ctx.moveTo(p0.x * w, p0.y * h);
+    ctx.lineTo(p1.x * w, p1.y * h);
+    ctx.strokeStyle = state.recordTraj
+      ? `rgba(41, 151, 255, ${(0.12 + age * 0.82).toFixed(2)})`
+      : `rgba(245, 166, 35, ${(0.12 + age * 0.72).toFixed(2)})`;
+    ctx.lineWidth = 1.2 + age * 2.2;
+    ctx.stroke();
+
+    if (p1.click) {
+      ctx.beginPath();
+      ctx.arc(p1.x * w, p1.y * h, p1.click === 'left' ? 5.5 : 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = p1.click === 'left' ? 'rgba(53,208,165,0.85)' : 'rgba(245,166,35,0.85)';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(p1.x * w, p1.y * h, 11, 0, Math.PI * 2);
+      ctx.strokeStyle = p1.click === 'left' ? 'rgba(53,208,165,0.32)' : 'rgba(245,166,35,0.32)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+  }
+
+  // Head cursor glow
+  const head = TRAJ_POINTS[count - 1];
+  ctx.beginPath();
+  ctx.arc(head.x * w, head.y * h, 5, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = '#2997ff';
+  ctx.shadowBlur = 14;
+  ctx.fill();
+  ctx.restore();
+}
+
+// =========================================================================
+// 11. MODE 4: SIDE-BY-SIDE BEFORE / AFTER COMPARE
+// =========================================================================
+const COMPARE_META = {
+  mouse: {
+    beforeTag: '5× 数据复读 · 300px Inspector · 720p 裁切',
+    afterTag: '1× 信息呈现 · MouseSvg 标注 · 0 裁切',
+    targetPage: 'mouse', targetSub: 'heatmap'
+  },
+  keyboard: {
+    beforeTag: '热力图/Top10/Top8 三重重复 · M4 死按钮',
+    afterTag: '100% 宽度热力图 · 按需 280px 单键抽屉',
+    targetPage: 'keyboard', targetSub: 'main'
+  },
+  trajectory: {
+    beforeTag: '关开关直接藏历史 · 无内联开关 · 遥测侧栏',
+    afterTag: '归入鼠标子页签 · 内联开关回放 · 保留历史',
+    targetPage: 'mouse', targetSub: 'trajectory'
+  },
+  data: {
+    beforeTag: '50px 错位 LiveTape · 假查询按钮 · 语境矛盾',
+    afterTag: '合并入概览→历史明细 · 真实刷新 · 统一范围',
+    targetPage: 'overview', targetSub: 'history'
+  }
+};
+
+function renderCompare() {
+  const sc = state.compareScene;
+  const meta = COMPARE_META[sc];
+  document.getElementById('cmpBeforeTag').textContent = meta.beforeTag;
+  document.getElementById('cmpAfterTag').textContent = meta.afterTag;
+  document.querySelectorAll('#compareSeg .seg-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.cmp === sc);
+  });
+
+  // Left: Compact Before snapshot
+  document.getElementById('cmpBeforeHost').innerHTML = `
+    <div style="height:26px;background:#060607;border-bottom:1px solid var(--border-hairline);display:flex;align-items:center;justify-content:space-between;padding:0 10px;font-size:10px;color:#8e8e93;">
+      <span>HandPulse v0.9.32（双层顶栏 102px）</span><span>─ □ ×</span>
+    </div>
+    <div style="height:40px;background:#0a0a0b;border-bottom:1px solid var(--border-hairline);display:flex;align-items:center;gap:6px;padding:0 10px;font-size:10px;overflow:hidden;">
+      <span class="old-pill ok">● 采集中</span>
+      <span class="old-pill">今日</span>
+      <span class="mono" style="color:#c7c7cc;">按键 4,218 · 点击 498</span>
+      <span class="old-btn-mini" style="margin-left:auto;color:#f5a623;">暂停</span>
+    </div>
+    <div style="flex:1;display:flex;min-height:0;overflow:hidden;">
+      <div style="width:42px;background:#080809;border-right:1px solid var(--border-hairline);display:flex;flex-direction:column;align-items:center;padding:8px 0;gap:8px;font-size:9px;color:#636366;">
+        <span>○</span><span>○</span><span style="color:#2997ff;">●</span><span>○</span><span>○</span><span style="color:#ff5c5c;">?</span><span>○</span><span style="margin-top:auto;">⚙</span>
+      </div>
+      <div style="flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden;">
+        ${renderOldWorkspace(sc, true).replace(/callout-box/g, 'callout-box hidden')}
+      </div>
+      <div style="width:168px;background:#0a0a0b;border-left:1px solid var(--border-hairline);padding:8px;overflow:hidden;font-size:10px;">
+        <div style="color:var(--err-red);font-family:var(--font-mono);margin-bottom:6px;">常驻 Inspector</div>
+        <div class="insp-row"><span class="insp-k">复读/遥测</span><span class="insp-v err">占位</span></div>
+        <div class="insp-row"><span class="insp-k">开机自启</span><span class="insp-v warn">M4</span></div>
+        <div class="insp-row"><span class="insp-k">环比</span><span class="insp-v err">NaN%</span></div>
+        <div class="insp-row"><span class="insp-k">采样</span><span class="insp-v">100ms</span></div>
+      </div>
+    </div>`;
+
+  // Right: Compact After snapshot
+  const rm = RANGE_MULT.today;
+  let afterBody = '';
+  if (sc === 'mouse') {
+    afterBody = `
+      <div class="subtab-bar" style="margin-bottom:8px;">
+        <div class="subtabs"><span class="subtab-btn active">热力与按键</span><span class="subtab-btn">移动轨迹</span></div>
+        <span class="ruler-tag ok">5× → 1×</span>
+      </div>
+      <div style="display:grid;grid-template-columns:1.15fr 1fr;gap:10px;">
+        <div class="hp-card" style="padding:10px;">
+          <div class="screen-grid">${SCREEN_CELLS.map(c => `<div class="sg-cell" style="background:rgba(41,151,255,${Math.min(0.85,0.1+c.clicks/135).toFixed(2)});font-size:10px;color:#fff;">${c.clicks}</div>`).join('')}</div>
+          <div style="margin-top:8px;padding:5px 8px;border-radius:6px;background:var(--bg-panel-2);border:1px solid var(--accent-blue-border);font-size:10.5px;">B2 核心编辑区 · 点击 118 (23.7%)</div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <div class="hp-card" style="padding:8px;">${buildMouseSvg(392,74,18,14,true)}</div>
+          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;">
+            <div class="kpi-box" style="padding:7px;"><div class="kpi-label" style="font-size:10px;">总点击</div><div class="mono" style="font-size:14px;font-weight:700;color:#2997ff;">498</div></div>
+            <div class="kpi-box" style="padding:7px;"><div class="kpi-label" style="font-size:10px;">滚轮</div><div class="mono" style="font-size:14px;font-weight:700;">312</div></div>
+            <div class="kpi-box" style="padding:7px;"><div class="kpi-label" style="font-size:10px;">距离</div><div class="mono" style="font-size:14px;font-weight:700;color:#35d0a5;">142m</div></div>
+          </div>
+        </div>
+      </div>`;
+  } else if (sc === 'keyboard') {
+    afterBody = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <span style="font-size:12px;font-weight:600;">100% 宽敞键盘热力图</span>
+        <span class="ruler-tag ok">按需滑出 280px 单键抽屉</span>
+      </div>
+      <div class="hp-card" style="padding:10px;margin-bottom:10px;">
+        <div class="kb-wrap">${KB_ROWS.map(r => `<div class="kb-row">${r.map(i => `<div class="kb-key compact ${getHeatClass(i.c)}" style="flex:${i.w||1};">${i.k}</div>`).join('')}</div>`).join('')}</div>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;">
+        <div class="kpi-box" style="padding:9px;"><div class="kpi-label">总击键</div><div class="mono" style="font-size:16px;font-weight:700;">4,218</div></div>
+        <div class="kpi-box" style="padding:9px;"><div class="kpi-label">峰值 WPM</div><div class="mono" style="font-size:16px;font-weight:700;color:#2997ff;">94</div></div>
+        <div class="kpi-box" style="padding:9px;"><div class="kpi-label">组合键占比</div><div class="mono" style="font-size:16px;font-weight:700;color:#35d0a5;">14.8%</div></div>
+      </div>`;
+  } else if (sc === 'trajectory') {
+    afterBody = `
+      <div class="subtab-bar" style="margin-bottom:8px;">
+        <div class="subtabs"><span class="subtab-btn">热力与按键</span><span class="subtab-btn active">移动轨迹</span></div>
+        <span class="ruler-tag ok">内联开关 + 倍速回放</span>
+      </div>
+      <div class="soft-banner" style="padding:6px 10px;font-size:11px;margin-bottom:8px;">
+        <span>⏸ 轨迹暂停时依然保留历史画布可回放</span>
+      </div>
+      <div class="hp-card" style="padding:8px 10px;display:flex;justify-content:space-between;font-size:11px;margin-bottom:8px;">
+        <span>[● 记录轨迹] [清除]</span><span style="color:var(--accent-blue);">[▶ 播放] [1× 2× 4×]</span>
+      </div>
+      <div style="flex:1;border-radius:9px;border:1px solid var(--border-hairline);background:radial-gradient(circle,#0d1320,#050507);display:grid;place-items:center;padding:12px;">
+        <svg viewBox="0 0 360 150" width="100%" height="150">
+          <path d="M24 120 Q90 20 155 82 T290 48 T340 105" fill="none" stroke="#2997ff" stroke-width="2.5"/>
+          <circle cx="155" cy="82" r="5" fill="#35d0a5"/><circle cx="290" cy="48" r="5" fill="#f5a623"/><circle cx="340" cy="105" r="4.5" fill="#fff"/>
+        </svg>
+      </div>`;
+  } else {
+    afterBody = `
+      <div class="subtab-bar" style="margin-bottom:8px;">
+        <div class="subtabs"><span class="subtab-btn">趋势图表</span><span class="subtab-btn active">历史明细</span></div>
+        <span class="ruler-tag ok">已移除错位 LiveTape</span>
+      </div>
+      <div class="hp-card" style="padding:8px 10px;display:flex;justify-content:space-between;margin-bottom:8px;font-size:11px;">
+        <span>[全部 | 键盘 | 鼠标] 实时搜索</span><span class="old-pill">↻ 真实刷新</span>
+      </div>
+      <div class="hp-card" style="padding:8px 10px;flex:1;">
+        <table class="hp-table" style="font-size:11px;">
+          <thead><tr><th>时间</th><th>通道</th><th>动作</th><th>应用</th></tr></thead>
+          <tbody>${HISTORY_EVENTS.slice(0,6).map(e => `<tr><td class="mono">${e.time}</td><td>${e.type}</td><td>${e.detail}</td><td>${e.app}</td></tr>`).join('')}</tbody>
+        </table>
+      </div>`;
+  }
+
+  document.getElementById('cmpAfterHost').innerHTML = `
+    <div style="height:40px;background:#08080a;border-bottom:1px solid var(--border-hairline);display:flex;align-items:center;justify-content:space-between;padding:0 12px;font-size:11px;">
+      <div style="display:flex;align-items:center;gap:7px;"><div class="new-brand-dot" style="width:18px;height:18px;font-size:9px;">HP</div><strong>${sc==='data'?'概览':sc==='keyboard'?'键盘':'鼠标'}</strong></div>
+      <div class="old-range-mini"><span>本次</span><span class="act">今日</span><span>7天</span></div>
+      <span class="old-pill ok" style="font-size:10px;">● 采集中 · 完整 ▾</span>
+    </div>
+    <div style="flex:1;display:flex;min-height:0;overflow:hidden;">
+      <div style="width:52px;background:#08080a;border-right:1px solid var(--border-hairline);display:flex;flex-direction:column;align-items:center;padding:8px 2px;gap:8px;font-size:9.5px;color:#8e8e93;">
+        <span style="${sc==='data'?'color:#2997ff;font-weight:700;':''}">概览</span>
+        <span style="${sc==='keyboard'?'color:#2997ff;font-weight:700;':''}">键盘</span>
+        <span style="${sc==='mouse'||sc==='trajectory'?'color:#2997ff;font-weight:700;':''}">鼠标</span>
+        <span>应用</span><span>手柄</span>
+        <span style="margin-top:auto;border-top:1px solid var(--border-hairline);padding-top:6px;">设置</span>
+      </div>
+      <div style="flex:1;padding:12px;display:flex;flex-direction:column;overflow:hidden;">
+        ${afterBody}
+      </div>
+    </div>`;
+}
+
+document.getElementById('compareSeg').addEventListener('click', e => {
+  const btn = e.target.closest('.seg-btn');
+  if (!btn) return;
+  state.compareScene = btn.dataset.cmp;
+  renderCompare();
+});
+
+function jumpToRedesignedFromCompare() {
+  const meta = COMPARE_META[state.compareScene];
+  state.newPage = meta.targetPage;
+  if (meta.targetSub && state.subTabs[meta.targetPage] !== undefined) {
+    state.subTabs[meta.targetPage] = meta.targetSub;
+  }
+  setMode('redesign');
+}
+
+// =========================================================================
+// 12. INITIAL BOOT
+// =========================================================================
+renderAudit();
+renderMatrix();
+</script>
+</body>
+</html>

@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 520" role="img" aria-label="Xbox controller clean-room draft">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b323c"/>
+      <stop offset="0.5" stop-color="#1b2027"/>
+      <stop offset="1" stop-color="#0d1014"/>
+    </linearGradient>
+    <linearGradient id="cap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#39424e"/>
+      <stop offset="1" stop-color="#171c22"/>
+    </linearGradient>
+    <radialGradient id="well" cx="50%" cy="42%" r="60%">
+      <stop offset="0" stop-color="#11151a"/>
+      <stop offset="1" stop-color="#07090c"/>
+    </radialGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#000" flood-opacity="0.7"/>
+    </filter>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="4" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <!-- shoulder triggers -->
+  <g opacity=".9">
+    <rect x="242" y="42" width="94" height="13" rx="6.5" fill="#11151a" stroke="#38414c"/>
+    <rect x="564" y="42" width="94" height="13" rx="6.5" fill="#11151a" stroke="#38414c"/>
+    <rect x="246" y="45" width="86" height="7" rx="3.5" fill="#2b6fb2" opacity=".55"/>
+    <rect x="568" y="45" width="86" height="7" rx="3.5" fill="#2b6fb2" opacity=".55"/>
+  </g>
+
+  <!-- shoulders -->
+  <g filter="url(#shadow)">
+    <path d="M238 64c0-13 8-22 20-22h64c12 0 20 9 20 22v26c0 10-6 16-16 16h-72c-10 0-16-6-16-16Z" fill="#20262e" stroke="#3b4551" stroke-width="2"/>
+    <path d="M558 64c0-13 8-22 20-22h64c12 0 20 9 20 22v26c0 10-6 16-16 16h-72c-10 0-16-6-16-16Z" fill="#20262e" stroke="#3b4551" stroke-width="2"/>
+    <text x="291" y="86" text-anchor="middle" font-family="Inter, sans-serif" font-size="14" fill="#9aa6b4">LB</text>
+    <text x="610" y="86" text-anchor="middle" font-family="Inter, sans-serif" font-size="14" fill="#9aa6b4">RB</text>
+  </g>
+
+  <!-- main body -->
+  <path d="M230 140c20-40 70-58 130-58h180c60 0 110 18 130 58l90 160c30 70 0 150-70 165-50 11-90-30-120-80l-35-55c-20-25-50-35-85-35s-65 10-85 35l-35 55c-30 50-70 91-120 80-70-15-100-95-70-165Z"
+        fill="url(#body)" stroke="#3a4450" stroke-width="2.4" filter="url(#shadow)"/>
+
+  <!-- subtle top highlight -->
+  <path d="M250 142c22-32 66-48 120-48h160c54 0 98 16 120 48" fill="none" stroke="#566270" stroke-width="1.3" opacity=".55"/>
+
+  <!-- seam / grips -->
+  <path d="M205 300c-18 70 4 130 54 146M695 300c18 70-4 130-54 146" fill="none" stroke="#0a0c0f" stroke-width="2" opacity=".55"/>
+
+  <!-- left stick -->
+  <g>
+    <circle cx="300" cy="248" r="62" fill="url(#well)" stroke="#35404b" stroke-width="2"/>
+    <circle cx="300" cy="248" r="50" fill="#151a20" stroke="#3f4a57" stroke-width="1.5"/>
+    <circle cx="300" cy="248" r="40" fill="url(#cap)" stroke="#566273" stroke-width="1.5"/>
+    <circle cx="300" cy="248" r="31" fill="#202832" stroke="#3b4652"/>
+    <circle cx="300" cy="248" r="10" fill="#2f3a46"/>
+    <path d="M282 228c8-6 22-8 32-3" fill="none" stroke="#738191" stroke-width="2" opacity=".45" stroke-linecap="round"/>
+  </g>
+  <text x="300" y="322" text-anchor="middle" font-family="Inter, sans-serif" font-size="11" fill="#77828f">左摇杆</text>
+
+  <!-- right stick -->
+  <g>
+    <circle cx="602" cy="330" r="62" fill="url(#well)" stroke="#35404b" stroke-width="2"/>
+    <circle cx="602" cy="330" r="50" fill="#151a20" stroke="#3f4a57" stroke-width="1.5"/>
+    <circle cx="602" cy="330" r="40" fill="url(#cap)" stroke="#566273" stroke-width="1.5"/>
+    <circle cx="602" cy="330" r="31" fill="#202832" stroke="#3b4652"/>
+    <circle cx="602" cy="330" r="10" fill="#2f3a46"/>
+    <path d="M584 310c8-6 22-8 32-3" fill="none" stroke="#738191" stroke-width="2" opacity=".45" stroke-linecap="round"/>
+  </g>
+  <text x="602" y="404" text-anchor="middle" font-family="Inter, sans-serif" font-size="11" fill="#77828f">右摇杆</text>
+
+  <!-- dpad -->
+  <g filter="url(#shadow)">
+    <path d="M367 286h24v24h24v24h-24v24h-24v-24h-24v-24h24Z" fill="#20262e" stroke="#47515d" stroke-width="2" stroke-linejoin="round"/>
+    <circle cx="379" cy="322" r="4" fill="#0d1014"/>
+  </g>
+
+  <!-- face buttons -->
+  <g font-family="Inter, sans-serif" font-size="14" font-weight="600">
+    <g>
+      <circle cx="660" cy="190" r="27" fill="#14181e" stroke="#c8a84e" stroke-width="2.5"/>
+      <text x="660" y="195" text-anchor="middle" fill="#d9ba62">Y</text>
+    </g>
+    <g>
+      <circle cx="626" cy="224" r="27" fill="#14181e" stroke="#4b8dd8" stroke-width="2.5"/>
+      <text x="626" y="229" text-anchor="middle" fill="#6ba7ee">X</text>
+    </g>
+    <g>
+      <circle cx="694" cy="224" r="27" fill="#14181e" stroke="#d85b5b" stroke-width="2.5"/>
+      <text x="694" y="229" text-anchor="middle" fill="#ec7373">B</text>
+    </g>
+    <g>
+      <circle cx="660" cy="258" r="27" fill="#14181e" stroke="#4fbf8f" stroke-width="2.5"/>
+      <text x="660" y="263" text-anchor="middle" fill="#68d5a5">A</text>
+    </g>
+  </g>
+
+  <!-- home -->
+  <g filter="url(#glow)">
+    <circle cx="450" cy="169" r="30" fill="#11151a" stroke="#3d4a58" stroke-width="2"/>
+    <circle cx="450" cy="169" r="18" fill="none" stroke="#76889b" stroke-width="1.5" opacity=".8"/>
+    <path d="M450 158l8 11-8 11-8-11Z" fill="#2997ff" opacity=".85"/>
+  </g>
+  <text x="450" y="215" text-anchor="middle" font-family="Inter, sans-serif" font-size="10" fill="#687482" letter-spacing="1.4">HOME</text>
+
+  <!-- back / start -->
+  <g>
+    <rect x="376" y="218" width="48" height="20" rx="10" fill="#171c22" stroke="#3b4652"/>
+    <rect x="476" y="218" width="48" height="20" rx="10" fill="#171c22" stroke="#3b4652"/>
+    <path d="M390 224h20M390 230h20" stroke="#788492" stroke-width="1.4" opacity=".8"/>
+    <path d="M490 224h20M490 230h20" stroke="#788492" stroke-width="1.4" opacity=".8"/>
+  </g>
+
+  <!-- tiny face labels -->
+  <g font-family="Inter, sans-serif" font-size="9" fill="#6f7b88" text-anchor="middle">
+    <text x="660" y="146">FACE</text>
+  </g>
+</svg>

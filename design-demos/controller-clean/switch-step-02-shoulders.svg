@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 250" width="400" height="250">
+  <!-- HandPulse · Switch Joy-Con 重画
+       Step 01：两只壳体（70×200，外圆角 r32，内侧直边）
+       Step 02：肩键 ZL / L（左）、ZR / R（右）
+                用 8px 圆头描边贴着壳体外缘画，等于给壳加了一圈“肩” -->
+  <path d="M75,57 C75,37 87,25 107,25 L145,25 L145,225 L107,225 C87,225 75,213 75,193 Z" fill="#0b6574"/>
+  <path d="M325,57 C325,37 313,25 293,25 L255,25 L255,225 L293,225 C313,225 325,213 325,193 Z" fill="#8d3933"/>
+
+  <g stroke="#3c434e" stroke-width="8" fill="none" stroke-linecap="round">
+    <path d="M70,64 C70,40 85,21 110,21"/>
+    <path d="M116,21 L141,21"/>
+    <path d="M330,64 C330,40 315,21 290,21"/>
+    <path d="M284,21 L259,21"/>
+  </g>
+</svg>

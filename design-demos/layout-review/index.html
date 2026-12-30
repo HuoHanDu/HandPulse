@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HandPulse 布局审查 · 线框稿</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 32px 48px;
+    background: #fff; color: #000;
+    font: 13px/1.45 "Cascadia Mono", "Consolas", monospace;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 38px 0 10px; }
+  h3 { font-size: 13px; margin: 18px 0 8px; }
+  p, li { max-width: 1180px; }
+  .meta { font-size: 12px; margin: 0 0 18px; }
+  .note { font-size: 11px; }
+  .cols { display: flex; gap: 18px; align-items: flex-start; }
+  .col { flex: 1; min-width: 0; }
+  .wire { border: 1px solid #000; padding: 5px; margin: 6px 0; }
+  .wire.dashed { border-style: dashed; }
+  .row { display: flex; gap: 6px; align-items: stretch; }
+  .row + .row { margin-top: 6px; }
+  .box { border: 1px solid #000; padding: 7px 8px; flex: 1; min-width: 0; }
+  .box.dashed { border-style: dashed; }
+  .box.tall { min-height: 96px; }
+  .box.canvas { min-height: 168px; }
+  .box.small { min-height: 44px; }
+  .box.center { display: flex; align-items: center; justify-content: center; text-align: center; }
+  .label { font-weight: 700; }
+  .sub { font-size: 10px; }
+  .stack > * + * { margin-top: 6px; }
+  .kpi { display: flex; gap: 6px; }
+  .kpi .box { min-height: 44px; }
+  .rail { flex: 0 0 58px; }
+  .main { flex: 1; min-width: 0; }
+  .insp { flex: 0 0 188px; }
+  .split-3 { flex: 3; }
+  .split-2 { flex: 2; }
+  .split-1 { flex: 1; }
+  .legend { display: flex; gap: 22px; flex-wrap: wrap; font-size: 12px; margin: 8px 0 0; }
+  .legend span::before { content: "▭ "; }
+  .tag { border: 1px solid #000; padding: 0 5px; font-size: 10px; }
+  .hr { border-top: 1px solid #000; margin: 26px 0; }
+  ul { margin: 6px 0 0 20px; padding: 0; }
+  li + li { margin-top: 4px; }
+  @media (max-width: 1000px) { .cols { flex-direction: column; } .insp { flex-basis: 140px; } }
+</style>
+</head>
+<body>
+
+<h1>HandPulse 布局审查 · 线框稿</h1>
+<p class="meta">黑白线框，仅表示区域与层级，不表示最终视觉。左侧是当前，右侧是建议。虚线框表示可折叠 / 按需出现。</p>
+<div class="legend">
+  <span>固定区域</span>
+  <span>虚线 = 可折叠</span>
+  <span>文字 = 功能区域</span>
+</div>
+
+<div class="hr"></div>
+
+<h2>0. 当前整体框架</h2>
+<div class="wire">
+  <div class="row">
+    <div class="box rail center">侧边导航<br><span class="sub">56px</span></div>
+    <div class="main stack">
+      <div class="box small">顶部栏：运行状态 · 日期 · 本次/今日/7天 · 总览数字 · 暂停</div>
+      <div class="box small">输入时间轴 / 实时脉冲</div>
+      <div class="row">
+        <div class="box tall" style="flex: 1;">
+          主内容区<br><br>
+          <span class="sub">实际可用宽度被右侧检查器持续占用</span>
+        </div>
+        <div class="box insp tall">检查器<br><span class="sub">固定 352px<br>键位详情 / 点击详情 / 采集状态</span></div>
+      </div>
+    </div>
+  </div>
+</div>
+<p class="note">现状：侧边导航 + 主内容 + 固定检查器三栏。检查器在任何页面都占宽，主内容在 1492px 有效宽度下只剩约 996px。</p>
+
+<div class="hr"></div>
+
+<h2>1. 键盘页</h2>
+<div class="cols">
+
+  <div class="col">
+    <h3>当前</h3>
+    <div class="wire stack">
+      <div class="box">页头：大标题「键盘使用」+ 一句摘要 <span class="sub">≈100px</span></div>
+      <div class="box canvas">
+        键盘热力面板
+        <div class="row" style="margin-top:6px">
+          <div class="box small">全部 / 仅热力 / 仅实时</div>
+          <div class="box small">104 / 87</div>
+          <div class="box small">今日 · 重置视图 · 导出 CSV</div>
+        </div>
+        <div class="box canvas" style="margin-top:6px">104 键热力图</div>
+      </div>
+      <div class="box tall">
+        底部 Top 10 / 操作习惯
+        <div class="row" style="margin-top:6px">
+          <div class="box small">Top 10</div>
+          <div class="box small">操作习惯</div>
+          <div class="box small">切换</div>
+        </div>
+        <div class="row" style="margin-top:6px">
+          <div class="box">Top 10 列表</div>
+          <div class="box">组合 / 间隔分布</div>
+        </div>
+      </div>
+      <div class="box small">热力等级图例 + 高频键 chips</div>
+    </div>
+    <div class="wire dashed">
+      <div class="box dashed" style="min-height:130px">
+        右侧检查器（当前常驻）<br>
+        选中键详情：次数、占比、按住时长、首次/最近、物理位置
+      </div>
+    </div>
+    <ul>
+      <li>页头占高，键盘、Top 10、图例纵向堆叠。</li>
+      <li>Top 10 与右侧“选中键详情”信息重复。</li>
+      <li>检查器常驻压缩键盘宽度，键盘页应让热力图最大。</li>
+    </ul>
+  </div>
+
+  <div class="col">
+    <h3>建议</h3>
+    <div class="wire stack">
+      <div class="box small">
+        <span class="label">紧凑页头</span>：键盘使用 · 今日 · 总按键 2,262 · 峰值键 Tab
+      </div>
+      <div class="row">
+        <div class="box canvas split-3">
+          键盘热力主画布
+          <div class="row" style="margin-top:6px">
+            <div class="box small">热力 / 实时</div>
+            <div class="box small">104 / 87</div>
+            <div class="box small">图例内联</div>
+          </div>
+          <div class="box canvas" style="margin-top:6px">104 键热力图（尽量大）</div>
+        </div>
+        <div class="box split-2">
+          右侧上下文面板
+          <div class="row" style="margin-top:6px">
+            <div class="box small">Top 10</div>
+            <div class="box small">操作习惯</div>
+          </div>
+          <div class="box tall" style="margin-top:6px">Top 10 列表 / 组合列表</div>
+          <div class="box dashed" style="margin-top:6px">选中键详情（按需展开）</div>
+        </div>
+      </div>
+      <div class="box small">底部只保留一行状态 / 热力图例</div>
+    </div>
+    <ul>
+      <li>主画布占主位，右侧只放一个上下文面板。</li>
+      <li>Top 10 和操作习惯共用右侧一块，不占整行高度。</li>
+      <li>选中键详情从常驻检查器改为面板内展开，不再压缩页面。</li>
+    </ul>
+  </div>
+
+</div>
+
+<div class="hr"></div>
+
+<h2>2. 鼠标页</h2>
+<div class="cols">
+
+  <div class="col">
+    <h3>当前</h3>
+    <div class="wire stack">
+      <div class="box">页头：大标题「鼠标使用」+ 摘要 <span class="sub">≈100px</span></div>
+      <div class="row">
+        <div class="box canvas split-3">屏幕点击 / 移动网格</div>
+        <div class="box split-2">指标：总点击、左键、右键、中键、侧键、滚轮、移动、峰值</div>
+      </div>
+      <div class="row">
+        <div class="box tall split-2">鼠标俯视示意 + 左右键 / 滚轮数字</div>
+        <div class="box tall split-3">点击热点 Top 6</div>
+      </div>
+    </div>
+    <div class="wire dashed">
+      <div class="box dashed" style="min-height:130px">
+        右侧检查器（当前常驻）<br>
+        点击构成、选中格、区域、占比、滚轮、移动距离
+      </div>
+    </div>
+    <ul>
+      <li>一屏同时出现网格、指标、鼠标图、热点、检查器，信息过载。</li>
+      <li>“点击构成”和鼠标图里的左右键数字重复。</li>
+      <li>没有主次：点击热区、移动、趋势都想同时展示。</li>
+    </ul>
+  </div>
+
+  <div class="col">
+    <h3>建议</h3>
+    <div class="wire stack">
+      <div class="box small"><span class="label">紧凑页头</span>：鼠标使用 · 今日 · 838 点击 · 0.3 km</div>
+      <div class="box small">视图切换：点击热区 / 移动轨迹 / 时间趋势</div>
+      <div class="row">
+        <div class="box canvas split-3">
+          主视图：屏幕网格
+          <div class="box small" style="margin-top:6px">点击 / 移动图层切换</div>
+          <div class="box canvas" style="margin-top:6px">网格或趋势图（当前标签决定）</div>
+        </div>
+        <div class="box split-2 stack">
+          <div class="box">关键指标：总点击 · 左右键 · 滚轮 · 移动 · 峰值</div>
+          <div class="box tall">Top 6 点击热点</div>
+          <div class="box dashed">选中格详情（按需展开）</div>
+        </div>
+      </div>
+      <div class="row">
+        <div class="box small split-2">鼠标俯视示意（点击分布）</div>
+        <div class="box small split-3">点击构成条（左/右/中/侧）</div>
+      </div>
+    </div>
+    <ul>
+      <li>主视图只显示一个维度，点击/移动/趋势用标签切换。</li>
+      <li>指标和热点移到右侧，鼠标图保留为辅助说明。</li>
+      <li>删除常驻检查器，把选中格详情做成右侧折叠块。</li>
+    </ul>
+  </div>
+
+</div>
+
+<div class="hr"></div>
+
+<h2>3. 前台应用页（建议同规则）</h2>
+<div class="cols">
+  <div class="col">
+    <h3>当前</h3>
+    <div class="wire">
+      <div class="row">
+        <div class="box" style="flex:0 0 170px">应用列表<br><span class="sub">Top 12 · 时长条</span></div>
+        <div class="box tall">
+          应用详情<br>
+          <div class="row" style="margin-top:6px">
+            <div class="box small">4 个指标</div>
+          </div>
+          <div class="box canvas" style="margin-top:6px">键盘热力</div>
+          <div class="row" style="margin-top:6px">
+            <div class="box">Top 10</div>
+            <div class="box">鼠标按键</div>
+          </div>
+          <div class="box" style="margin-top:6px">操作习惯</div>
+        </div>
+        <div class="box insp">检查器<br><span class="sub">常驻</span></div>
+      </div>
+    </div>
+  </div>
+  <div class="col">
+    <h3>建议</h3>
+    <div class="wire">
+      <div class="row">
+        <div class="box" style="flex:0 0 170px">应用列表<br><span class="sub">当前应用高亮 / 跟随</span></div>
+        <div class="box tall">
+          应用详情<br>
+          <div class="row" style="margin-top:6px">
+            <div class="box small">紧凑指标行</div>
+          </div>
+          <div class="row" style="margin-top:6px">
+            <div class="box canvas split-3">键盘热力</div>
+            <div class="box split-2">Top 10 / 操作习惯切换</div>
+          </div>
+          <div class="box dashed" style="margin-top:6px">鼠标 / 组合详情（按需展开）</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="hr"></div>
+
+<h2>4. 我建议优先改的三件事</h2>
+<ol>
+  <li><b>取消常驻检查器</b>：改为按需抽屉或页面内上下文面板。仅这一项就能把主内容宽度从约 996px 提升到约 1348px（以当前窗口为例）。</li>
+  <li><b>键盘页改成 3:2 工作区</b>：左侧键盘热力，右侧 Top 10 / 操作习惯；不再纵向堆叠 + 常驻检查器。</li>
+  <li><b>鼠标页改成“单主视图 + 标签”</b>：点击热区 / 移动 / 趋势只显示一个；指标、热点、选中格详情放右侧。</li>
+</ol>
+
+<p class="note">这只是线框，不代表最终视觉。实际落地时可以保留现有深色视觉，只调整信息层级和区域关系。</p>
+
+</body>
+</html>
