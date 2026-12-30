@@ -124,6 +124,24 @@ export function mergeDetail(base: AppDetail, live: LiveAppUsage | undefined): Ap
       return { x, y, v };
     });
   };
+  const mergeButtonGrid = (
+    baseCells: AppDetail['clickButtonGrid'],
+    liveCells: Array<[number, number[]]>
+  ) => {
+    const m = new Map<string, number[]>();
+    for (const c of baseCells || []) m.set(`${c.x},${c.y}`, [...c.counts]);
+    for (const [cell, counts] of liveCells || []) {
+      const x = cell % 32;
+      const y = Math.floor(cell / 32);
+      const k = `${x},${y}`;
+      const cur = m.get(k) ?? [0, 0, 0, 0, 0];
+      m.set(k, cur.map((n, i) => n + (counts[i] || 0)));
+    }
+    return Array.from(m.entries()).map(([k, counts]) => {
+      const [x, y] = k.split(',').map(Number);
+      return { x, y, counts };
+    });
+  };
   return {
     ...base,
     seconds,
@@ -142,6 +160,7 @@ export function mergeDetail(base: AppDetail, live: LiveAppUsage | undefined): Ap
     adFast,
     adTotal,
     clickGrid: mergeGrid(base.clickGrid, live.clickGrid),
+    clickButtonGrid: mergeButtonGrid(base.clickButtonGrid, live.clickButtonGrid),
     moveGrid: mergeGrid(base.moveGrid, live.moveGrid)
   };
 }

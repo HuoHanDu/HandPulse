@@ -94,7 +94,8 @@ cargo tree -p handpulse-capture-helper | Select-String "reqwest|tokio|hyper|rusq
   「清空全部数据」一并删除；log 不记录坐标；
 - **协议**：0.9.30 升 `PROTOCOL_VERSION=3`（新增 `Trace` / `SetTraceEnabled`）；
   0.9.33 因 `LiveFrame` 追加 `trace` 字段升到 `4`；Phase 1 新增 `AppsDiscovered` 与
-  `LiveAppUsage` 字段升到 `5` 并改管道前缀为 `handpulse-capture-v3-`，
+  `LiveAppUsage` 字段升到 `5` 并改管道前缀为 `handpulse-capture-v3-`；Phase 2 追加
+  `LiveAppUsage.click_button_grid` 升到 `6` 并改管道前缀为 `handpulse-capture-v4-`，
   主程序与 helper 必须同版本；
 - **限制**：全屏独占游戏锁光标时只能记录相对设备轨迹（POC 不落盘）；多显示器/DPI
   变化后回放按当前布局绘制，历史轨迹可能偏移。

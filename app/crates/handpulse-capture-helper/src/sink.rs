@@ -161,6 +161,47 @@ fn merge_counts<K: Eq + Hash + Copy>(base: Vec<(K, u32)>, extra: &[(K, u32)]) ->
     map.into_iter().collect()
 }
 
+fn merge_counts_u64(base: Vec<(u16, u64)>, extra: &[(u16, u64)]) -> Vec<(u16, u64)> {
+    if extra.is_empty() {
+        return base;
+    }
+    let mut map: HashMap<u16, u64> = base.into_iter().collect();
+    for (key, value) in extra {
+        let slot = map.entry(*key).or_insert(0);
+        *slot = slot.saturating_add(*value);
+    }
+    map.into_iter().collect()
+}
+
+fn merge_max_counts_u64(base: Vec<(u16, u64)>, extra: &[(u16, u64)]) -> Vec<(u16, u64)> {
+    if extra.is_empty() {
+        return base;
+    }
+    let mut map: HashMap<u16, u64> = base.into_iter().collect();
+    for (key, value) in extra {
+        let slot = map.entry(*key).or_insert(0);
+        *slot = (*slot).max(*value);
+    }
+    map.into_iter().collect()
+}
+
+fn merge_button_grids(
+    base: Vec<(u16, [u32; 5])>,
+    extra: &[(u16, [u32; 5])],
+) -> Vec<(u16, [u32; 5])> {
+    if extra.is_empty() {
+        return base;
+    }
+    let mut map: HashMap<u16, [u32; 5]> = base.into_iter().collect();
+    for (cell, counts) in extra {
+        let entry = map.entry(*cell).or_default();
+        for (i, count) in counts.iter().enumerate() {
+            entry[i] = entry[i].saturating_add(*count);
+        }
+    }
+    map.into_iter().collect()
+}
+
 fn merge_apps(
     base: Vec<(String, LiveAppUsage)>,
     extra: Vec<(String, LiveAppUsage)>,
@@ -176,16 +217,29 @@ fn merge_apps(
                 entry.keys = entry.keys.saturating_add(delta.keys);
                 entry.clicks = entry.clicks.saturating_add(delta.clicks);
                 entry.wheel = entry.wheel.saturating_add(delta.wheel);
+                entry.wheel_up = entry.wheel_up.saturating_add(delta.wheel_up);
+                entry.wheel_down = entry.wheel_down.saturating_add(delta.wheel_down);
                 entry.px += delta.px;
+                entry.peak_speed = entry.peak_speed.max(delta.peak_speed);
                 for i in 0..5 {
                     entry.buttons[i] = entry.buttons[i].saturating_add(delta.buttons[i]);
                 }
+                entry.hold_sum =
+                    merge_counts_u64(std::mem::take(&mut entry.hold_sum), &delta.hold_sum);
+                entry.hold_max =
+                    merge_max_counts_u64(std::mem::take(&mut entry.hold_max), &delta.hold_max);
                 entry.key_counts =
                     merge_counts(std::mem::take(&mut entry.key_counts), &delta.key_counts);
+                entry.pad_buttons =
+                    merge_counts(std::mem::take(&mut entry.pad_buttons), &delta.pad_buttons);
                 entry.pair = merge_counts(std::mem::take(&mut entry.pair), &delta.pair);
                 entry.pair_gap = merge_counts(std::mem::take(&mut entry.pair_gap), &delta.pair_gap);
                 entry.click_grid =
                     merge_counts(std::mem::take(&mut entry.click_grid), &delta.click_grid);
+                entry.click_button_grid = merge_button_grids(
+                    std::mem::take(&mut entry.click_button_grid),
+                    &delta.click_button_grid,
+                );
                 entry.move_grid =
                     merge_counts(std::mem::take(&mut entry.move_grid), &delta.move_grid);
             }

@@ -1,5 +1,37 @@
 # HandPulse 更新日志
 
+## 未发布（Phase 2 游戏键位配置解析）
+
+- **新增独立解析引擎 `handpulse-game-profile`**：纯普通权限主进程只读扫描本地配置文件，
+  不进入 `capture-helper`，不读取进程内存/命令行，不注入、不写回游戏文件。
+- **首批解析器**：Apex Legends（`settings.cfg` + 可选 `autoexec.cfg` 叠加）、英雄联盟国服/国际服
+  （`PersistedSettings.json` + `input.ini`，按 Quickbinds 合并 `evtCast*`/`evtSmartCast*`）、
+  Minecraft（自定义根目录 4 层内多整合包 `options.txt`，保留全部 Mod 键位并按 mtime 选最新）、
+  CS2（Steam 库默认绑定 + `slot0` 稀疏覆写 + `<unbound>`）、Valorant（`BackupKeybinds.json` 稀疏覆写 +
+  `characterName` 作用域）；其余游戏使用基础预设/手动覆写兜底。
+- **键码归一与模型**：统一键盘 0..=103 / 鼠标 104..=108 / 滚轮 109..=110 / 手柄 128..=144 Token，
+  `ActionCategory` 语义分类、`GameProfile` / `ActionBinding` 数据结构与基线合并器；
+  不持久化 SteamID/PUUID/Riot ID/LastKnownUser 等账号字段。
+- **SQLite schema v4**：新增 `game_profile_snapshot`，为 `app_registry` 增加 `game_id`/`active_profile_id`、
+  为 `app_session` 增加 `profile_id`（幂等迁移与补列）；`meta.game_scan_dirs` 保存用户自定义扫描目录。
+- **主进程后台联动**：Writer 收到 `AppsDiscovered` 后把应用交给低优先级后台线程，在后台解析配置；
+  `config_hash` 变化时生成新快照并切换 active profile；已自动解析的配置每 60 秒复查；
+  不阻塞采集和写桶热路径。
+- **新增 Tauri 命令**：`get_app_game_profile`、`refresh_app_game_profile`、
+  `select_game_profile_instance`、`save_manual_keybinds`、`get_game_scan_dirs`、`set_game_scan_dirs`、`list_game_profiles`。
+- **前端语义视图**：设置页可配置 Minecraft 扫描目录；应用详情新增游戏键位配置条（来源徽章、
+  warnings、实例切换、重新读取、手动编辑）、「物理键帽 / 游戏动作」双层切换与动作标签/tooltip、
+  冷键提示与疑似误触热点诊断卡片，以及手动键位编辑弹窗。
+- **独立游戏列表与完整语义排名**：AppsPage 左侧新增「游戏」分区；诊断卡片新增可滚动的完整
+  键位语义排名（包含 WASD 等全部已绑定动作，按按压次数排序并显示占比/平均按住时长）。
+- **鼠标单格分键计数**：`AppUsage` / `LiveAppUsage` 新增 `click_button_grid`，记录每个窗口客户区
+  网格内的左/右/中/侧键点击次数；`AppDetail` 返回 `click_button_grid`，热力图格子悬停/选中时
+  显示该格五键分项。旧历史数据保持可读（分项从升级后新点击开始累计）。
+- **协议 v6**：`LiveAppUsage` 增加 `click_button_grid`，管道前缀改为 `handpulse-capture-v4-`；
+  主程序与 helper 必须同版本安装。
+- **补强握手快照**：helper 在每次 ClientHello 握手后立即发送当前全部已登记应用元信息，
+  修复断线重连或管道瞬时满队后主程序丢失 `exe_path` 的问题。
+
 ## 未发布（Phase 1 前台应用采集重构）
 
 - **事件到达瞬间标注前台应用**：进程内 `AppRegistry` 以完整 `exe_path` 为键生成 `app_id`，
@@ -195,8 +227,6 @@
 
 - 增加低级键盘钩子，改善全屏游戏键盘采集。
 - 增加以管理员身份重启入口。
-
-
 
 
 

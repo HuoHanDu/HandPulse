@@ -32,6 +32,7 @@ function baseDetail() {
     adFast: 1,
     adTotal: 1,
     clickGrid: [{ x: 1, y: 2, v: 1 }],
+    clickButtonGrid: [{ x: 1, y: 2, counts: [1, 0, 0, 0, 0] }],
     moveGrid: [{ x: 1, y: 2, v: 1 }],
     sessions: []
   };
@@ -44,7 +45,9 @@ function liveUsage() {
     buttons: [0, 1, 0, 0, 0],
     holdSum: [[30, 500]], holdMax: [[30, 400]],
     keyCounts: [[30, 2]], padButtons: [[1, 2]],
-    pair: [], pairGap: [], clickGrid: [], moveGrid: []
+    pair: [], pairGap: [], clickGrid: [],
+    clickButtonGrid: [[2 * 32 + 1, [0, 2, 0, 0, 1]]],
+    moveGrid: []
   };
 }
 
@@ -58,6 +61,7 @@ test('mergeDetail merges hold duration, wheel directions, peak speed and pad but
   assert.equal(merged.keyStats[0].holdAvgMs, 200);
   assert.equal(merged.keyStats[0].holdMaxMs, 400);
   assert.deepEqual(merged.padButtons, [[0, 1], [1, 2]]);
+  assert.deepEqual(merged.clickButtonGrid, [{ x: 1, y: 2, counts: [1, 2, 0, 0, 1] }]);
 });
 
 test('buildAppMouseExtra uses real directional wheel counts and peak speed', () => {

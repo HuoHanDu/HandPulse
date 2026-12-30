@@ -724,6 +724,8 @@ impl Aggregator {
             if let Some((gx, gy)) = grid {
                 let cell = gy as u16 * 32 + gx as u16;
                 *usage.click_grid.entry(cell).or_default() += 1;
+                let counts = usage.click_button_grid.entry(cell).or_default();
+                counts[button] = counts[button].saturating_add(1);
             }
             let live = self.frame.apps.entry(app).or_default();
             live.clicks += 1;
@@ -731,6 +733,8 @@ impl Aggregator {
             if let Some((gx, gy)) = grid {
                 let cell = gy as u16 * 32 + gx as u16;
                 *live.click_grid.entry(cell).or_default() += 1;
+                let counts = live.click_button_grid.entry(cell).or_default();
+                counts[button] = counts[button].saturating_add(1);
             }
         }
     }
@@ -1395,6 +1399,7 @@ impl Aggregator {
                                     pair: u.pair.into_iter().collect(),
                                     pair_gap: u.pair_gap.into_iter().collect(),
                                     click_grid: u.click_grid.into_iter().collect(),
+                                    click_button_grid: u.click_button_grid.into_iter().collect(),
                                     move_grid: u.move_grid.into_iter().collect(),
                                 },
                             )
@@ -2484,5 +2489,12 @@ mod tests {
         assert_eq!(b.pad_buttons.get(&1), Some(&1));
         assert!(b.px >= 120.0);
         assert!(b.peak_speed > 0.0);
+        agg.record_app_click(1, Some((4, 5)), beta);
+        assert_eq!(
+            agg.bucket.apps["beta.exe"]
+                .click_button_grid
+                .get(&(5 * 32 + 4)),
+            Some(&[0, 1, 0, 0, 0])
+        );
     }
 }

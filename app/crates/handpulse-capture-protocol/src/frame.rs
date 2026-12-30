@@ -9,7 +9,8 @@ pub const MAGIC: [u8; 4] = *b"HPCP";
 /// 0.9.30：新增 `Trace` / `SetTraceEnabled`（鼠标轨迹 POC），升到 3。
 /// 0.9.33：`LiveFrame` 末尾新增 `trace` 字段（线格式变化），升到 4。
 /// Phase 1：新增 `AppsDiscovered` 并扩展 `LiveAppUsage`，升到 5。
-pub const PROTOCOL_VERSION: u16 = 5;
+/// Phase 2：`LiveAppUsage` 新增单格鼠标分键计数，升到 6。
+pub const PROTOCOL_VERSION: u16 = 6;
 pub const HEADER_LEN: usize = 12;
 /// 单帧 payload 上限（4 MB）。
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
@@ -290,12 +291,12 @@ mod tests {
     #[test]
     fn rejects_previous_protocol_version_explicitly() {
         // 旧 helper 必须被明确拒绝，而不是握手通过后在 LiveFrame 解码失败。
-        assert_eq!(PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 6);
         assert!(matches!(
-            check_protocol(4),
+            check_protocol(5),
             Err(ProtocolError::VersionMismatch {
-                local: 5,
-                remote: 4
+                local: 6,
+                remote: 5
             })
         ));
     }

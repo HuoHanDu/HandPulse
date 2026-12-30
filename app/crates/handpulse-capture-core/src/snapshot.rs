@@ -30,6 +30,9 @@ pub struct LiveAppUsage {
     pub pair: Vec<(u32, u32)>,
     pub pair_gap: Vec<(u64, u32)>,
     pub click_grid: Vec<(u16, u32)>,
+    /// 单格按鼠标键拆分：[cell, [左键, 右键, 中键, 侧1, 侧2]]。
+    #[serde(default)]
+    pub click_button_grid: Vec<(u16, [u32; 5])>,
     pub move_grid: Vec<(u16, u32)>,
 }
 

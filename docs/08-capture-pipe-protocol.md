@@ -1,6 +1,6 @@
-# HandPulse 采集组件命名管道协议（HPCP，当前协议 v5）
+# HandPulse 采集组件命名管道协议（HPCP，当前协议 v6）
 
-- 状态：Phase 6 已完成（2026-12-05）；Phase 1 前台应用重构后当前协议 **v5**（未发布），helper 与主程序已接入。当前进程模型、权限模式与打包流程以第 17 节和 `CHANGELOG.md` 为准。
+- 状态：Phase 6 已完成（2026-12-05）；Phase 2 游戏键位配置/鼠标单格分键后当前协议 **v6**（未发布），helper 与主程序已接入。当前进程模型、权限模式与打包流程以第 17 节和 `CHANGELOG.md` 为准。
 - 相关：`docs/07-capture-helper-refactor-plan.md` §6（协议）、§8.4（helper）、§9 Phase 2
 - 代码：`app/crates/handpulse-capture-protocol`（帧/消息）、`app/crates/handpulse-capture-ipc`（命名管道）、`app/crates/handpulse-capture-helper`（进程）
 - 序列化：**postcard 1.x**（serde derive，固定大版本；协议只依赖类型布局，不依赖 JSON）
@@ -23,7 +23,7 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
 ## 2. endpoint 与单实例
 
 ```text
-\\.\pipe\handpulse-capture-v3-{sessionId}
+\\.\pipe\handpulse-capture-v4-{sessionId}
 ```
 
 - `sessionId` = 当前进程的 Windows Terminal Services 会话 id（`ProcessIdToSessionId`）；
@@ -31,7 +31,7 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
 - 管道以 `nMaxInstances = 1` 创建；同名实例已存在时 `CreateNamedPipeW` 失败，
   helper 据此直接退出（`IpcError::AlreadyRunning`）。helper 另外还持有
   `Local\HandPulse-Capture-Helper-{sessionId}` 互斥量做第二道保险。
-- 协议版本变化时同步改前缀（v5 起为 `-v3-`），避免新旧进程误连。
+- 协议版本变化时同步改前缀（v6 起为 `-v4-`），避免新旧进程误连。
   旧前缀的 helper 与新主程序不会连到同一条管道，主程序会重新拉起同版本 helper。
 
 ## 3. 安全属性
@@ -55,7 +55,7 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
 | 字段 | 长度 | 说明 |
 |---|---|---|
 | magic | 4 B | `"HPCP"` |
-| version | u16 | 帧协议版本，当前 `5`（Phase 1 前台应用重构；0.9.30–0.9.32 为 `3`，0.9.29 为 `2`） |
+| version | u16 | 帧协议版本，当前 `6`（Phase 2；Phase 1 为 `5`，0.9.33 为 `4`，0.9.30–0.9.32 为 `3`，0.9.29 为 `2`） |
 | kind | u16 | 消息类型，见 §5 |
 | length | u32 | payload 字节数，≤ 4 MB |
 | payload | length B | postcard 序列化的消息体 |
@@ -81,7 +81,7 @@ handpulse-capture-helper.exe（Phase 4 起以管理员权限运行）
 | 18 | `CurrentBucket` | `CurrentBucket` | 当前未关闭桶，约 1Hz；主程序 `today` 查询依赖它（Phase 3） |
 | 19 | `SessionSummary` | `SessionSummary` | 会话摘要，约 1Hz（Phase 3） |
 | 21 | `Trace` | `TraceChunk {start_ts, points:[{ts,x,y}]}` | 鼠标轨迹冷分片：攒满 256 点或 1.5s 发一块；仅用户开启「记录鼠标轨迹」时发送（0.9.30） |
-| 23 | `AppsDiscovered` | `Vec<AppMeta {app_id, exe_name, exe_path}>` | 新发现的前台应用元信息；只在统计开启且非敏感/忽略进程时产生，用于写 `app_registry` |
+| 23 | `AppsDiscovered` | `Vec<AppMeta {app_id, exe_name, exe_path}>` | 新发现的前台应用元信息；只在统计开启且非敏感/忽略进程时产生，用于写 `app_registry`。`ClientHello` 握手完成后还会立即补发一次当前全部已登记应用的幂等快照，修复重连或管道满队后的路径丢失 |
 
 ### 5.2 Main → Helper
 
@@ -153,17 +153,18 @@ helper                                   main
 
 ## 9. 版本与兼容
 
-- `PROTOCOL_VERSION = 5`（Phase 1 前台应用重构；0.9.33 为 `4`，0.9.30–0.9.32 为 `3`，0.9.29 及更早为 `2`），同时出现在帧头和两个 Hello 里；
-- 0.9.30 追加 `Trace`(21) / `SetTraceEnabled`(22) 并升到 3；Phase 1 追加 `AppsDiscovered`(23) 并扩展 `LiveAppUsage`（滚轮上下、按住时长、手柄按键、峰值速度）升到 5：
+- `PROTOCOL_VERSION = 6`（Phase 2；Phase 1 为 `5`，0.9.33 为 `4`，0.9.30–0.9.32 为 `3`，0.9.29 及更早为 `2`），同时出现在帧头和两个 Hello 里；
+- 0.9.30 追加 `Trace`(21) / `SetTraceEnabled`(22) 并升到 3；Phase 1 追加 `AppsDiscovered`(23) 并扩展 `LiveAppUsage`（滚轮上下、按住时长、手柄按键、峰值速度）升到 5；Phase 2 为 `LiveAppUsage` 追加单格鼠标分键 `click_button_grid` 升到 6：
   主程序与 helper 必须同版本；
 - `kind` 数值只会追加，不改号、不复用；
 - 结构体字段只增不减（serde 带 `default` 的字段才是可选的；postcard 按序编码，
   因此**新增字段必须追加在末尾并双方同时升级**）；
-- 协议不兼容时升 `PROTOCOL_VERSION` 并改管道名前缀（当前 `handpulse-capture-v3-`），
+- 协议不兼容时升 `PROTOCOL_VERSION` 并改管道名前缀（当前 `handpulse-capture-v4-`），
   旧主程序会连不上而不是连错。
 - `LiveFrame` 线格式：0.9.30 追加 `move_grid`、`pairs`、`pair_gap`、`apps`、`current_app`；
   0.9.33 追加 `trace: Vec<(i64,i32,i32)>`（仅实时轨迹点，帧内无增量时为空）；
-  Phase 1 的 `LiveAppUsage` 追加 `wheel_up/wheel_down/peak_speed/hold_sum/hold_max/pad_buttons`。
+  Phase 1 的 `LiveAppUsage` 追加 `wheel_up/wheel_down/peak_speed/hold_sum/hold_max/pad_buttons`；
+  Phase 2 再追加 `click_button_grid: Vec<(u16,[u32;5])>`（每格左/右/中/侧1/侧2点击增量）。
   空闲心跳帧同样递增 `seq`，`liveStore` 对无增量帧不通知 React 订阅者。
 
 ## 10. helper CLI 与退出码

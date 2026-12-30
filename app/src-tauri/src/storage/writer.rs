@@ -120,6 +120,10 @@ pub fn spawn(
     pending_trace: Arc<Mutex<PendingTrace>>,
 ) -> (Sender<WriteMsg>, std::thread::JoinHandle<()>) {
     let (tx, rx) = crossbeam_channel::bounded(1024);
+    // 游戏配置自动解析在独立低优线程运行，AppsDiscovered 只入队，不阻塞写桶/purge。
+    let (profile_tx, profile_rx) = crossbeam_channel::unbounded();
+    let profile_worker =
+        super::game_profile::spawn_profile_worker(path.clone(), data_version.clone(), profile_rx);
     let handle = std::thread::Builder::new()
         .name("hp-writer".into())
         .spawn(move || {
@@ -139,7 +143,15 @@ pub fn spawn(
             if let Ok(ret) = read_meta_u64(&conn, "retention_days") {
                 let _ = purge_all(&conn, ret.unwrap_or(30) as u32);
             }
-            run(conn, rx, storage_error, data_version, pending_trace);
+            run(
+                conn,
+                rx,
+                storage_error,
+                data_version,
+                pending_trace,
+                profile_tx,
+            );
+            let _ = profile_worker.join();
         })
         .expect("spawn hp-writer");
     (tx, handle)
@@ -219,6 +231,7 @@ fn run(
     storage_error: Arc<Mutex<Option<String>>>,
     data_version: Arc<AtomicU64>,
     pending_trace: Arc<Mutex<PendingTrace>>,
+    profile_tx: Sender<Vec<AppMeta>>,
 ) {
     let mut last_purge = Instant::now();
     // 整个 writer 线程生命周期复用同一个 zstd level-1 Compressor，避免每次落盘分配 ~1 MiB CCtx。
@@ -238,7 +251,10 @@ fn run(
             },
             Ok(WriteMsg::AppsDiscovered(apps)) => {
                 match apply_discovered_apps(&mut conn, &apps) {
-                    Ok(()) => *storage_error.lock() = None,
+                    Ok(()) => {
+                        *storage_error.lock() = None;
+                        let _ = profile_tx.try_send(apps);
+                    }
                     Err(err) => {
                         *storage_error.lock() = Some(format!("写入应用元信息失败：{err}"));
                     }
@@ -421,7 +437,8 @@ fn clear_conn_versioned(conn: &mut Connection) -> Result<u64> {
          DELETE FROM pad_bucket;
          DELETE FROM app_registry;
          DELETE FROM app_day;
-         DELETE FROM app_session;",
+         DELETE FROM app_session;
+         DELETE FROM game_profile_snapshot;",
     )?;
     // 轨迹与其它统计一起清空（用户可在「轨迹」页单独清除，见 clear_trace_conn）。
     trace::clear(&tx)?;
@@ -704,6 +721,14 @@ fn apply_app_rollups(conn: &Connection, ts: i64, granularity: u32, p: &KbPayload
             continue;
         }
         touch_app_registry(conn, &key, ts)?;
+        let active_profile_id: Option<i64> = conn
+            .query_row(
+                "SELECT active_profile_id FROM app_registry WHERE app_key=?1",
+                rusqlite::params![key],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
 
         // buttons_json 保存分项累计；先读旧值累加，再整体写回，避免依赖 SQLite JSON 扩展。
         let existing_buttons: Option<String> = conn
@@ -778,8 +803,9 @@ fn apply_app_rollups(conn: &Connection, ts: i64, granularity: u32, p: &KbPayload
                    keys=keys+?3,
                    clicks=clicks+?4,
                    move_px=move_px+?5,
-                   peak_speed=MAX(peak_speed,?6)
-                 WHERE id=?7",
+                   peak_speed=MAX(peak_speed,?6),
+                   profile_id=?7
+                 WHERE id=?8",
                 rusqlite::params![
                     end_ts,
                     usage.ms as i64,
@@ -787,13 +813,14 @@ fn apply_app_rollups(conn: &Connection, ts: i64, granularity: u32, p: &KbPayload
                     usage.clicks as i64,
                     usage.px,
                     usage.peak_speed,
+                    active_profile_id,
                     id,
                 ],
             )?;
         } else {
             conn.execute(
-                "INSERT INTO app_session(app_key,start_ts,end_ts,active_ms,keys,clicks,move_px,peak_speed)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO app_session(app_key,start_ts,end_ts,active_ms,keys,clicks,move_px,peak_speed,profile_id)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 rusqlite::params![
                     key,
                     ts,
@@ -803,6 +830,7 @@ fn apply_app_rollups(conn: &Connection, ts: i64, granularity: u32, p: &KbPayload
                     usage.clicks as i64,
                     usage.px,
                     usage.peak_speed,
+                    active_profile_id,
                 ],
             )?;
         }

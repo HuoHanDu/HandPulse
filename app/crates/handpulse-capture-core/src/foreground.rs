@@ -114,6 +114,10 @@ impl AppRegistry {
     fn drain_discovered(&mut self) -> Vec<AppMeta> {
         std::mem::take(&mut self.discovered)
     }
+
+    fn snapshot(&self) -> Vec<AppMeta> {
+        self.by_id.values().cloned().collect()
+    }
 }
 
 fn registry() -> &'static Mutex<AppRegistry> {
@@ -134,6 +138,13 @@ pub fn drain_discovered_apps() -> Vec<AppMeta> {
         .lock()
         .map(|mut r| r.drain_discovered())
         .unwrap_or_default()
+}
+
+/// 返回当前已登记的全部应用（不断清空发现队列），供握手/重连时做幂等快照同步。
+pub fn snapshot_discovered_apps() -> Vec<AppMeta> {
+    let mut apps: Vec<AppMeta> = registry().lock().map(|r| r.snapshot()).unwrap_or_default();
+    apps.sort_by_key(|meta| meta.app_id);
+    apps
 }
 
 #[cfg(test)]
@@ -460,5 +471,21 @@ mod tests {
         assert_eq!(reg.discovered.len(), 2);
         assert_eq!(reg.drain_discovered().len(), 2);
         assert!(reg.drain_discovered().is_empty());
+    }
+
+    #[test]
+    fn app_registry_snapshot_keeps_discovery_queue() {
+        let mut reg = AppRegistry::new();
+        let first = reg.register("alpha.exe", r"C:\Apps\Alpha.exe");
+        let second = reg.register("beta.exe", r"D:\Games\Beta.exe");
+        let mut snapshot = reg.snapshot();
+        snapshot.sort_by_key(|meta| meta.app_id);
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].app_id, first);
+        assert_eq!(snapshot[1].app_id, second);
+        assert_eq!(snapshot[1].exe_path, reg.resolve(second).unwrap().exe_path);
+        assert_eq!(reg.discovered.len(), 2);
+        assert_eq!(reg.drain_discovered().len(), 2);
+        assert!(reg.snapshot().len() == 2);
     }
 }

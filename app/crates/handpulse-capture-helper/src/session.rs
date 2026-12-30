@@ -28,7 +28,7 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub struct HelperOptions {
-    /// 默认 `\\.\pipe\handpulse-capture-v3-{WTS session}`；测试/多实例时覆盖。
+    /// 默认 `\\.\pipe\handpulse-capture-v4-{WTS session}`；测试/多实例时覆盖。
     pub pipe_name: Option<String>,
     pub client_timeout: Duration,
     pub hello_timeout: Duration,
@@ -182,6 +182,12 @@ pub fn run_helper(options: &HelperOptions) -> Result<HelperOutcome, HelperError>
         "client hello ok pid={} app_version={} protocol={}",
         client_pid, client.app_version, client.protocol
     ));
+    // 重连或管道曾满队时补发完整注册表快照；幂等，不影响正在进行的发现队列。
+    #[cfg(windows)]
+    let known_apps = handpulse_capture_core::foreground::snapshot_discovered_apps();
+    #[cfg(not(windows))]
+    let known_apps: Vec<handpulse_capture_core::AppMeta> = Vec::new();
+    outbound.send(HelperMessage::AppsDiscovered(known_apps))?;
 
     // 3) 协议对齐后才启动采集：helper 先启动、主程序后连上时不会白采。
     let shared = Shared::new(options.bucket_seconds);

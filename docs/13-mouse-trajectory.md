@@ -199,7 +199,7 @@ interface TrajectoryView {
 | 层 | 文件 | 内容 |
 |---|---|---|
 | core | `crates/handpulse-capture-core/src/{trace.rs,aggregator.rs,state.rs,windows_raw.rs,lib.rs}` | `TracePoint/TraceChunk/TraceSink`、`trace_should_sample`、`grid_line`；`Shared` 轨迹开关/缓冲；50ms 采样点之间线段补格；`cursor_pos()` |
-| protocol | `crates/handpulse-capture-protocol/src/{frame.rs,messages.rs,lib.rs}` | `PROTOCOL_VERSION=5`（0.9.30 为 3；0.9.33 为 4；Phase 1 起为 5）；`Kind::Trace(21)` / `Kind::SetTraceEnabled(22)`；`HelperMessage::Trace`、`ClientMessage::SetTraceEnabled` |
+| protocol | `crates/handpulse-capture-protocol/src/{frame.rs,messages.rs,lib.rs}` | `PROTOCOL_VERSION=6`（0.9.30 为 3；0.9.33 为 4；Phase 1 为 5；Phase 2 起为 6）；`Kind::Trace(21)` / `Kind::SetTraceEnabled(22)`；`HelperMessage::Trace`、`ClientMessage::SetTraceEnabled` |
 | helper | `crates/handpulse-capture-helper/src/{session.rs,outbound.rs,echo_client.rs,main.rs}` | 控制循环处理开关并 Ack；StateTicker 冷分片（0.9.30 为每 500ms，0.9.33 起为 1.5s/256 点，背压回放）；退出前 flush；echo 统计轨迹点 |
 | client | `src-tauri/src/capture_client.rs` | 轨迹 sink 转发、握手同步开关、`set_trace_enabled` 控制命令 |
 | capture | `src-tauri/src/capture/mod.rs` | `WriterTraceSink`、启动时读持久化开关、`sync_trace_enabled` |

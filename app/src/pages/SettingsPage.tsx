@@ -6,12 +6,14 @@ import { useForegroundEnabled, writeForegroundEnabled } from '../app/foregroundS
 import {
   clearTrajectory,
   getAutostartStatus,
+  getGameScanDirs,
   getSettings,
   getTraceEnabled,
   isTauri,
   openDataDir,
   setAutostart,
   setCaptureMode,
+  setGameScanDirs,
   setSettings,
   setTraceEnabled
 } from '../ipc/client';
@@ -82,6 +84,9 @@ export function SettingsPage({ active }: Props) {
   const [appVersion, setAppVersion] = useState('0.9.32');
   const [diagCapture, setDiagCapture] = useState<CaptureStats | null>(null);
   const [liveFps, setLiveFps] = useState<number | null>(null);
+  const [scanDirs, setScanDirs] = useState<string[]>([]);
+  const [scanDirInput, setScanDirInput] = useState('');
+  const [scanDirsBusy, setScanDirsBusy] = useState(false);
 
   useEffect(() => {
     if (!isTauri) return;
@@ -91,6 +96,51 @@ export function SettingsPage({ active }: Props) {
       .catch(() => {});
     return () => { alive = false; };
   }, []);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    let alive = true;
+    getGameScanDirs()
+      .then(dirs => { if (alive) setScanDirs(dirs); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
+  const addScanDir = async () => {
+    const value = scanDirInput.trim();
+    if (!value) {
+      toast('请输入游戏配置扫描目录，例如 D:\\mc');
+      return;
+    }
+    if (scanDirs.some(d => d.toLowerCase() === value.toLowerCase())) {
+      toast('该扫描目录已经存在。');
+      return;
+    }
+    setScanDirsBusy(true);
+    try {
+      const actual = await setGameScanDirs([...scanDirs, value]);
+      setScanDirs(actual);
+      setScanDirInput('');
+      toast('游戏配置扫描目录已更新。');
+    } catch (err) {
+      toast('保存扫描目录失败：' + String(err));
+    } finally {
+      setScanDirsBusy(false);
+    }
+  };
+
+  const removeScanDir = async (dir: string) => {
+    setScanDirsBusy(true);
+    try {
+      const actual = await setGameScanDirs(scanDirs.filter(d => d !== dir));
+      setScanDirs(actual);
+      toast('已移除游戏配置扫描目录。');
+    } catch (err) {
+      toast('移除扫描目录失败：' + String(err));
+    } finally {
+      setScanDirsBusy(false);
+    }
+  };
 
   // 轨迹记录开关：默认关闭，状态以后端持久化为准。
   useEffect(() => {
@@ -527,6 +577,61 @@ export function SettingsPage({ active }: Props) {
                       ))}
                     </div>
                   </div>
+                </div>
+              </div>
+
+              <div className="settings-card">
+                <div className="settings-card-head">游戏键位配置</div>
+                <div className="pref-row pref-row-stack">
+                  <div className="pref-row-main">
+                    <div className="pref-label">
+                      <div className="pref-name">游戏配置扫描目录</div>
+                      <div className="pref-hint">
+                        仅以普通权限只读本地游戏配置文件，绝不注入进程或读取内存。
+                        Minecraft 可添加 <span className="mono">D:\mc</span>；留空时也会检查默认的 <span className="mono">%APPDATA%\.minecraft</span>。
+                      </div>
+                    </div>
+                    <div className="pref-ctl game-scan-add">
+                      <input
+                        type="text"
+                        className="game-scan-input mono"
+                        placeholder="例如 D:\mc"
+                        value={scanDirInput}
+                        disabled={!isTauri || scanDirsBusy}
+                        onChange={(e) => setScanDirInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void addScanDir();
+                        }}
+                      />
+                      <button
+                        className="tbtn"
+                        type="button"
+                        disabled={!isTauri || scanDirsBusy}
+                        onClick={() => void addScanDir()}
+                      >
+                        {scanDirsBusy ? '保存中…' : '添加目录'}
+                      </button>
+                    </div>
+                  </div>
+                  {scanDirs.length > 0 ? (
+                    <div className="game-scan-list" aria-label="已配置的游戏扫描目录">
+                      {scanDirs.map(dir => (
+                        <div className="game-scan-item" key={dir}>
+                          <span className="mono" title={dir}>{dir}</span>
+                          <button
+                            className="tbtn"
+                            type="button"
+                            disabled={!isTauri || scanDirsBusy}
+                            onClick={() => void removeScanDir(dir)}
+                          >
+                            移除
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="game-scan-empty">尚未添加自定义扫描目录。</div>
+                  )}
                 </div>
               </div>
 

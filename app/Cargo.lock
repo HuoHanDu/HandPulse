@@ -1314,12 +1314,14 @@ dependencies = [
  "handpulse-capture-helper",
  "handpulse-capture-ipc",
  "handpulse-capture-protocol",
+ "handpulse-game-profile",
  "parking_lot",
  "postcard",
  "rfd",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-process",
@@ -1374,6 +1376,15 @@ dependencies = [
  "postcard",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "handpulse-game-profile"
+version = "0.9.33"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

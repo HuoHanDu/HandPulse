@@ -2,8 +2,23 @@ import { useEffect, useMemo, useState } from 'react';
 import { useApp, type Cell, type Layer } from '../app/store';
 import { useReducedMotion } from '../app/useReducedMotion';
 import { useForegroundEnabled, writeForegroundEnabled } from '../app/foregroundSetting';
-import { loadAppDetail, loadAppStats } from '../ipc/client';
-import type { AppDetail, AppStat, MouseExtra } from '../ipc/types';
+import {
+  getAppGameProfile,
+  listGameProfiles,
+  loadAppDetail,
+  loadAppStats,
+  refreshAppGameProfile,
+  saveManualKeybinds,
+  selectGameProfileInstance
+} from '../ipc/client';
+import type {
+  ActionBinding,
+  AppDetail,
+  AppGameProfileView,
+  AppStat,
+  GameListItem,
+  MouseExtra
+} from '../ipc/types';
 import { useLiveOverlay } from '../state/useLiveOverlay';
 import { KeyboardCanvas } from '../keyboard/KeyboardCanvas';
 import { Top10List } from '../keyboard/Top10List';
@@ -13,9 +28,13 @@ import { ScreenGrid } from '../mouse/ScreenGrid';
 import { CollapsibleCard } from '../ui/CollapsibleCard';
 import { Segmented } from '../ui/Segmented';
 import { buildAppMouseExtra, isLockedMouseView, mergeDetail, moveKmFromPx } from './appMetrics';
+import { GameProfileBar, GameSemanticDiagnostics } from '../games/GameProfilePanel';
+import { ManualKeybindModal } from '../games/ManualKeybindModal';
+import { buildActionHints } from '../games/gameSemantics';
 
 const GAP_LABELS = ['0–40', '40–80', '80–120', '120–200', '200–350', '350–500', '500+'];
 const BUTTON_LABELS = ['左键', '右键', '中键', '侧键1', '侧键2'];
+const EMPTY_BINDINGS: ActionBinding[] = [];
 
 function duration(seconds: number): string {
   const h = Math.floor(seconds / 3600);
@@ -33,6 +52,16 @@ function formatDistance(px: number): string {
   const m = km * 1000;
   if (m >= 1) return `${Math.round(m)} m`;
   return `${Math.round(px)} px`;
+}
+
+function genreLabel(genre: string): string {
+  switch (genre) {
+    case 'fps': return 'FPS';
+    case 'moba': return 'MOBA';
+    case 'sandbox': return '沙盒';
+    case 'casual': return '休闲';
+    default: return '其他';
+  }
 }
 
 function MiniBars({ values, labels }: { values: number[]; labels: string[] }) {
@@ -116,11 +145,18 @@ export function AppsPage({ active }: { active: boolean }) {
   const enabled = useForegroundEnabled();
   const reduce = useReducedMotion();
   const [apps, setApps] = useState<AppStat[]>([]);
+  const [games, setGames] = useState<GameListItem[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [detail, setDetail] = useState<AppDetail | null>(null);
   const [followCurrent, setFollowCurrent] = useState(true);
   const [mouseLayer, setMouseLayer] = useState<Layer>('clicks');
   const [mouseCell, setMouseCell] = useState<Cell | null>(null);
+  const [gameProfile, setGameProfile] = useState<AppGameProfileView | null>(null);
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [keyMode, setKeyMode] = useState<'physical' | 'actions'>('physical');
+  const [manualOpen, setManualOpen] = useState(false);
+  const [manualBusy, setManualBusy] = useState(false);
 
   // 历史基准每次返回新对象时立即重置对应的实时增量基线，避免切回标签页或落桶后重复叠加。
   const appsLive = useLiveOverlay(apps, active);
@@ -171,6 +207,11 @@ export function AppsPage({ active }: { active: boolean }) {
     () => (viewDetail ? viewDetail.padButtons.reduce((sum, [, count]) => sum + count, 0) : 0),
     [viewDetail]
   );
+  const mouseCellButtons = useMemo<number[] | null>(() => {
+    if (!viewDetail || !mouseCell) return null;
+    return viewDetail.clickButtonGrid.find(c => c.x === mouseCell.x && c.y === mouseCell.y)?.counts
+      ?? [0, 0, 0, 0, 0];
+  }, [viewDetail, mouseCell]);
 
   useEffect(() => {
     if (!followCurrent || !enabled || !currentApp) return;
@@ -184,6 +225,7 @@ export function AppsPage({ active }: { active: boolean }) {
     if (!active || !enabled) return;
     if (state.empty) {
       setApps([]);
+      setGames([]);
       setSelected(null);
       setDetail(null);
       return;
@@ -193,11 +235,27 @@ export function AppsPage({ active }: { active: boolean }) {
       .then(list => {
         if (!alive) return;
         setApps(list);
-        setSelected(prev => (prev && list.some(a => a.name === prev)) ? prev : (list[0]?.name ?? null));
+        setSelected(prev => {
+          if (prev && (list.some(a => a.name === prev) || games.some(g => g.appKey === prev))) return prev;
+          return list[0]?.name ?? null;
+        });
       })
       .catch(() => {});
     return () => { alive = false; };
-  }, [active, enabled, range, state.dataVersion, state.empty, state.sessionVersion]);
+  }, [active, enabled, range, state.dataVersion, state.empty, state.sessionVersion, games]);
+
+  // 独立游戏列表：已保存配置或安装配置能匹配到已发现应用的游戏。
+  useEffect(() => {
+    if (!active || !enabled || state.empty) {
+      setGames([]);
+      return;
+    }
+    let alive = true;
+    listGameProfiles()
+      .then(list => { if (alive) setGames(list); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [active, enabled, state.empty, state.dataVersion]);
 
   useEffect(() => {
     if (!active || !enabled || !selected || state.empty) {
@@ -211,6 +269,77 @@ export function AppsPage({ active }: { active: boolean }) {
     return () => { alive = false; };
   }, [active, enabled, range, selected, state.dataVersion, state.empty, state.sessionVersion]);
 
+  // 游戏键位配置：选中应用时读取当前快照与候选实例；未知应用由后端兜底为预设模板。
+  useEffect(() => {
+    if (!active || !enabled || !selected || state.empty) {
+      setGameProfile(null);
+      setProfileError(null);
+      setManualOpen(false);
+      return;
+    }
+    let alive = true;
+    setProfileBusy(true);
+    getAppGameProfile(selected)
+      .then(view => {
+        if (!alive) return;
+        setGameProfile(view);
+        setProfileError(null);
+        if (!view.profile || view.profile.bindings.length === 0) setKeyMode('physical');
+      })
+      .catch(err => {
+        if (!alive) return;
+        setGameProfile(null);
+        setProfileError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => { if (alive) setProfileBusy(false); });
+    return () => { alive = false; };
+  }, [active, enabled, selected, state.empty, state.dataVersion]);
+
+  const reloadGameProfile = () => {
+    if (!selected || profileBusy) return;
+    setProfileBusy(true);
+    refreshAppGameProfile(selected)
+      .then(view => {
+        setGameProfile(view);
+        setProfileError(null);
+      })
+      .catch(err => setProfileError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setProfileBusy(false));
+  };
+
+  const changeGameInstance = (label: string) => {
+    if (!selected || profileBusy) return;
+    setProfileBusy(true);
+    selectGameProfileInstance(selected, label)
+      .then(view => {
+        setGameProfile(view);
+        setProfileError(null);
+      })
+      .catch(err => setProfileError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setProfileBusy(false));
+  };
+
+  const saveManualBinds = (
+    displayName: string,
+    genre: string,
+    bindings: ActionBinding[]
+  ) => {
+    if (!selected || manualBusy) return;
+    setManualBusy(true);
+    saveManualKeybinds(selected, displayName, genre, bindings)
+      .then(snapshot => {
+        setGameProfile(prev => ({
+          appKey: selected,
+          profile: snapshot,
+          candidates: prev?.candidates ?? []
+        }));
+        setManualOpen(false);
+        setProfileError(null);
+      })
+      .catch(err => setProfileError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setManualBusy(false));
+  };
+
   const keyStats = viewDetail?.keyStats ?? [];
   const counts = useMemo(() => {
     const m = new Map<string, number>();
@@ -219,6 +348,12 @@ export function AppsPage({ active }: { active: boolean }) {
   }, [keyStats]);
   const maxCount = keyStats[0]?.count ?? 0;
   const total = viewDetail?.keys ?? 0;
+  const profile = gameProfile?.profile ?? null;
+  const profileCandidates = gameProfile?.candidates ?? [];
+  const actionHints = useMemo(
+    () => buildActionHints(profile?.bindings ?? [], keyStats),
+    [profile, keyStats]
+  );
 
   const appMouseExtra = useMemo<MouseExtra | null>(
     () => (viewDetail ? buildAppMouseExtra(viewDetail) : null),
@@ -283,6 +418,39 @@ export function AppsPage({ active }: { active: boolean }) {
               {currentApp ?? '等待检测…'}
             </div>
           </div>
+
+          {games.length > 0 && (
+            <div className="apps-games-block">
+              <div className="apps-nav-head">
+                <span className="apps-nav-title">游戏</span>
+                <span className="apps-nav-count mono">{games.length} 个</span>
+              </div>
+              <div className="apps-games-list">
+                {games.map(g => (
+                  <button
+                    key={g.appKey}
+                    type="button"
+                    className={'apps-game-item' + (selected === g.appKey ? ' is-sel' : '')}
+                    onClick={() => {
+                      setFollowCurrent(false);
+                      setDetail(null);
+                      setSelected(g.appKey);
+                      setMouseCell(null);
+                    }}
+                    title={`${g.displayName} · ${g.exeName}`}
+                  >
+                    <span className="apps-game-name">{g.displayName}</span>
+                    <span className="apps-game-tags">
+                      <span>{genreLabel(g.genre)}</span>
+                      <span className={`game-source-dot is-${g.sourceType}`}>
+                        {g.sourceType === 'auto_parsed' ? '自动' : g.sourceType === 'manual_override' ? '手动' : g.sourceType === 'unparsed' ? '未解析' : '预设'}
+                      </span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="apps-nav-head">
             <span className="apps-nav-title">应用排行</span>
@@ -361,10 +529,34 @@ export function AppsPage({ active }: { active: boolean }) {
                 </div>
               </div>
 
+              <GameProfileBar
+                profile={profile}
+                candidates={profileCandidates}
+                busy={profileBusy}
+                error={profileError}
+                onRefresh={reloadGameProfile}
+                onSelectInstance={changeGameInstance}
+                onEdit={() => setManualOpen(true)}
+              />
+
               <div className="apps-primary-row">
                 <section className="app-card app-kb-card" aria-label="该应用键盘实时热力图">
                   <div className="app-card-head">
                     <span className="app-card-title">键盘实时热力图</span>
+                    <div className="game-kb-mode">
+                      <Segmented<'physical' | 'actions'>
+                        label="键盘显示模式"
+                        value={keyMode}
+                        onChange={(mode) => {
+                          if (mode === 'actions' && (!profile || profile.bindings.length === 0)) return;
+                          setKeyMode(mode);
+                        }}
+                        options={[
+                          { value: 'physical', label: '物理键帽' },
+                          { value: 'actions', label: '游戏动作', disabled: !profile || profile.bindings.length === 0 }
+                        ]}
+                      />
+                    </div>
                     <span className="app-card-meta mono">
                       {state.layout} 键 · {viewDetail.keys.toLocaleString('en-US')} 次
                     </span>
@@ -383,6 +575,8 @@ export function AppsPage({ active }: { active: boolean }) {
                       minU={15}
                       maxU={26}
                       interactive={false}
+                      actionMode={keyMode === 'actions' && !!profile && profile.bindings.length > 0}
+                      actionHints={actionHints}
                     />
                   </div>
                 </section>
@@ -434,6 +628,10 @@ export function AppsPage({ active }: { active: boolean }) {
                   </div>
                 </section>
               </div>
+
+              {profile && profile.bindings.length > 0 && (
+                <GameSemanticDiagnostics profile={profile} keyStats={keyStats} totalKeys={total} />
+              )}
 
               <div className="apps-collapsible-stack">
                 <CollapsibleCard
@@ -526,6 +724,17 @@ export function AppsPage({ active }: { active: boolean }) {
                           ? `格 (${mouseCell.x}, ${mouseCell.y}) · ${mouseCell.v.toLocaleString('en-US')} 次`
                           : '悬停或点击格子查看明细'}
                       </div>
+                      {!mouseLocked && mouseCell && mouseCellButtons && (
+                        <div className="app-cell-buttons" aria-label="该格鼠标键位分布">
+                          <div className="app-kicker">该格鼠标键位</div>
+                          {BUTTON_LABELS.map((label, i) => (
+                            <div className="app-cell-button-row" key={label}>
+                              <span>{label}</span>
+                              <b className="mono">{(mouseCellButtons[i] ?? 0).toLocaleString('en-US')}</b>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   </div>
                 </CollapsibleCard>
@@ -533,11 +742,21 @@ export function AppsPage({ active }: { active: boolean }) {
             </>
           ) : (
             <div className="app-card apps-detail-empty">
-              {liveApps.length ? '在左侧选择一个应用查看实时热力与统计' : '还没有可展示的应用数据'}
+              {liveApps.length || games.length ? '在左侧选择一个应用或游戏查看实时热力与统计' : '还没有可展示的应用数据'}
             </div>
           )}
         </div>
       </div>
+      {manualOpen && selected && (
+        <ManualKeybindModal
+          initialDisplayName={profile?.displayName ?? selected}
+          initialGenre={profile?.genre ?? 'other'}
+          initialBindings={profile?.bindings ?? EMPTY_BINDINGS}
+          busy={manualBusy}
+          onCancel={() => { if (!manualBusy) setManualOpen(false); }}
+          onSave={saveManualBinds}
+        />
+      )}
     </section>
   );
 }

@@ -5,8 +5,8 @@ use rusqlite::Connection;
 
 use super::set_meta;
 
-/// 3 = Phase 1 前台应用路径注册表、日预聚合与会话表。
-pub const SCHEMA_VERSION: u32 = 3;
+/// 4 = Phase 2 游戏键位配置快照与应用绑定。
+pub const SCHEMA_VERSION: u32 = 4;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE bucket (
@@ -155,6 +155,27 @@ CREATE TABLE IF NOT EXISTS app_session (
 CREATE INDEX IF NOT EXISTS idx_app_session_app_ts ON app_session(app_key, start_ts);
 "#;
 
+/// v4：游戏键位配置快照；app_registry/app_session 的关联列通过幂等 ensure_column 补齐。
+const MIGRATION_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS game_profile_snapshot (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  app_key TEXT NOT NULL,
+  game_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  genre TEXT NOT NULL DEFAULT 'other',
+  source_type TEXT NOT NULL,
+  instance_label TEXT NOT NULL DEFAULT '',
+  config_hash TEXT NOT NULL,
+  config_path TEXT NOT NULL DEFAULT '',
+  file_mtime_ts INTEGER,
+  bindings_json TEXT NOT NULL,
+  warnings_json TEXT NOT NULL DEFAULT '[]',
+  captured_at INTEGER NOT NULL,
+  UNIQUE(app_key, config_hash, source_type, instance_label)
+);
+CREATE INDEX IF NOT EXISTS idx_game_profile_app ON game_profile_snapshot(app_key, captured_at DESC);
+"#;
+
 /// 老库补表（幂等）：v1 早期版本缺 `agg_mouse_day` / `move_grid_day`。
 const MIGRATION_REPAIR: &str = r#"
 CREATE TABLE IF NOT EXISTS agg_mouse_day (
@@ -192,6 +213,10 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     tx.execute_batch(MIGRATION_REPAIR)?;
     tx.execute_batch(MIGRATION_V2)?;
     tx.execute_batch(MIGRATION_V3)?;
+    tx.execute_batch(MIGRATION_V4)?;
+    ensure_column(&tx, "app_registry", "game_id", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(&tx, "app_registry", "active_profile_id", "INTEGER")?;
+    ensure_column(&tx, "app_session", "profile_id", "INTEGER")?;
     seed_key_def(&tx)?;
     seed_meta(&tx)?;
     // 老库的 meta.schema_version 是 1，跟随实际版本更新（read_settings 用 user_version，
@@ -220,11 +245,25 @@ fn seed_meta(conn: &Connection) -> Result<()> {
         ("retention_days", "30".to_string()),
         ("bucket_seconds", "60".to_string()),
         ("data_version", "1".to_string()),
+        ("game_scan_dirs", "[]".to_string()),
     ] {
         conn.execute(
             "INSERT OR IGNORE INTO meta(key,value) VALUES(?1,?2)",
             [k, &v],
         )?;
+    }
+    Ok(())
+}
+
+/// 幂等补列：旧库升级/重复执行不报 duplicate column。
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql)?;
+    let names: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !names.iter().any(|n| n.eq_ignore_ascii_case(column)) {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
     }
     Ok(())
 }
@@ -267,12 +306,19 @@ mod tests {
             .unwrap()
     }
 
+    fn has_column(c: &Connection, table: &str, column: &str) -> bool {
+        let mut stmt = c.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1)).unwrap();
+        rows.filter_map(Result::ok)
+            .any(|name| name.eq_ignore_ascii_case(column))
+    }
+
     #[test]
     fn migrate_empty_v0_and_reopen() {
         let mut c = mem();
         migrate(&mut c).unwrap();
         assert_eq!(user_version(&c), SCHEMA_VERSION);
-        assert_eq!(user_version(&c), 3);
+        assert_eq!(user_version(&c), 4);
         let keys: u32 = c
             .query_row("SELECT COUNT(*) FROM key_def", [], |r| r.get(0))
             .unwrap();
@@ -290,10 +336,15 @@ mod tests {
         assert!(has_table(&c, "app_session"));
         assert!(has_index(&c, "idx_app_day_app"));
         assert!(has_index(&c, "idx_app_session_app_ts"));
-        assert_eq!(meta_value(&c, "schema_version"), "3");
+        assert!(has_table(&c, "game_profile_snapshot"));
+        assert!(has_index(&c, "idx_game_profile_app"));
+        assert!(has_column(&c, "app_registry", "game_id"));
+        assert!(has_column(&c, "app_registry", "active_profile_id"));
+        assert!(has_column(&c, "app_session", "profile_id"));
+        assert_eq!(meta_value(&c, "schema_version"), "4");
         // 再次迁移 no-op
         migrate(&mut c).unwrap();
-        assert_eq!(user_version(&c), 3);
+        assert_eq!(user_version(&c), 4);
         assert!(has_table(&c, "trace_chunk"));
         assert!(has_table(&c, "app_day"));
     }
@@ -316,14 +367,14 @@ mod tests {
         assert!(!has_table(&c, "trace_chunk"));
 
         migrate(&mut c).unwrap();
-        assert_eq!(user_version(&c), 3);
+        assert_eq!(user_version(&c), 4);
         assert!(has_table(&c, "trace_chunk"));
         assert!(has_table(&c, "app_registry"));
         assert!(has_table(&c, "app_day"));
         assert!(has_table(&c, "app_session"));
         assert!(!has_index(&c, "idx_trace_chunk_ts"));
         assert!(has_index(&c, "idx_trace_chunk_end_ts"));
-        assert_eq!(meta_value(&c, "schema_version"), "3");
+        assert_eq!(meta_value(&c, "schema_version"), "4");
         // 现有数据不丢
         let (actions, payload): (i64, Vec<u8>) = c
             .query_row("SELECT actions,payload FROM bucket WHERE ts=123", [], |r| {
@@ -344,7 +395,7 @@ mod tests {
 
         // 重复迁移幂等：版本、数据、轨迹行都不变
         migrate(&mut c).unwrap();
-        assert_eq!(user_version(&c), 3);
+        assert_eq!(user_version(&c), 4);
         let trace_rows: u32 = c
             .query_row("SELECT COUNT(*) FROM trace_chunk", [], |r| r.get(0))
             .unwrap();
@@ -364,7 +415,7 @@ mod tests {
         migrate(&mut c).unwrap();
         assert!(has_table(&c, "agg_mouse_day"));
         assert!(has_table(&c, "move_grid_day"));
-        assert_eq!(user_version(&c), 3);
+        assert_eq!(user_version(&c), 4);
     }
 
     #[test]
@@ -386,8 +437,8 @@ mod tests {
         assert!(!has_table(&c, "app_day"));
 
         migrate(&mut c).unwrap();
-        assert_eq!(user_version(&c), 3);
-        assert_eq!(meta_value(&c, "schema_version"), "3");
+        assert_eq!(user_version(&c), 4);
+        assert_eq!(meta_value(&c, "schema_version"), "4");
         assert!(has_table(&c, "app_registry"));
         assert!(has_table(&c, "app_day"));
         assert!(has_table(&c, "app_session"));
@@ -411,6 +462,62 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM bucket", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn migrate_v3_to_v4_adds_profile_schema_and_columns_idempotently() {
+        let mut c = mem();
+        c.execute_batch(MIGRATION_V1).unwrap();
+        c.execute_batch(MIGRATION_REPAIR).unwrap();
+        c.execute_batch(MIGRATION_V2).unwrap();
+        c.execute_batch(MIGRATION_V3).unwrap();
+        seed_key_def(&c).unwrap();
+        seed_meta(&c).unwrap();
+        set_meta(&c, "schema_version", "3").unwrap();
+        c.execute_batch(
+            "INSERT INTO app_registry(app_key,exe_name,exe_path,first_seen_ts,last_seen_ts)
+               VALUES('game.exe','game.exe','C:\\Games\\game.exe',100,100);
+             INSERT INTO app_session(app_key,start_ts,end_ts,active_ms,keys,clicks,move_px,peak_speed)
+               VALUES('game.exe',100,120,1000,2,1,10.0,100.0);",
+        )
+        .unwrap();
+        c.pragma_update(None, "user_version", 3).unwrap();
+        assert!(!has_table(&c, "game_profile_snapshot"));
+        assert!(!has_column(&c, "app_registry", "game_id"));
+
+        migrate(&mut c).unwrap();
+        assert_eq!(user_version(&c), 4);
+        assert_eq!(meta_value(&c, "schema_version"), "4");
+        assert!(has_table(&c, "game_profile_snapshot"));
+        assert!(has_index(&c, "idx_game_profile_app"));
+        assert!(has_column(&c, "app_registry", "game_id"));
+        assert!(has_column(&c, "app_registry", "active_profile_id"));
+        assert!(has_column(&c, "app_session", "profile_id"));
+        assert_eq!(meta_value(&c, "game_scan_dirs"), "[]");
+        let reg_path: String = c
+            .query_row(
+                "SELECT exe_path FROM app_registry WHERE app_key='game.exe'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reg_path, r"C:\Games\game.exe");
+        let session_ms: i64 = c
+            .query_row(
+                "SELECT active_ms FROM app_session WHERE app_key='game.exe'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(session_ms, 1000);
+
+        // 重复迁移不因 ALTER TABLE 已补列而报错，数据不动。
+        migrate(&mut c).unwrap();
+        assert_eq!(user_version(&c), 4);
+        let rows: i64 = c
+            .query_row("SELECT COUNT(*) FROM app_session", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[test]

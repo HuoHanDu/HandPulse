@@ -1,6 +1,6 @@
 //! Windows 本机命名管道传输层。
 //!
-//! - endpoint：`\\.\pipe\handpulse-capture-v3-{WTS session id}`（多用户/多会话互不干扰）；
+//! - endpoint：`\\.\pipe\handpulse-capture-v4-{WTS session id}`（多用户/多会话互不干扰）；
 //! - 管道 ACL：当前用户 + Administrators + SYSTEM，`PIPE_REJECT_REMOTE_CLIENTS`；
 //! - 全部 I/O 使用 overlapped，读写都带超时，超时会 `CancelIoEx` 收尾；
 //! - 拆帧在 `handpulse-capture-protocol::FrameDecoder`，这里只负责字节搬运。

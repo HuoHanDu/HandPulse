@@ -36,6 +36,8 @@ rfd = "0.17"
 handpulse-capture-core = { path = "../crates/handpulse-capture-core" }
 handpulse-capture-protocol = { path = "../crates/handpulse-capture-protocol" }
 handpulse-capture-ipc = { path = "../crates/handpulse-capture-ipc" }
+handpulse-game-profile = { path = "../crates/handpulse-game-profile" }
+sha2 = "0.10"
 
 [dev-dependencies]
 # 仅测试用：CaptureClient 的集成测试会在进程内起一个 simulated helper。
@@ -61,7 +63,6 @@ windows = { version = "0.62", features = [
 
 
 # release profile 放在 workspace 根（app/Cargo.toml）：member 里的 [profile.*] 会被忽略。
-
 
 
 

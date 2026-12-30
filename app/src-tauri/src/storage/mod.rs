@@ -1,5 +1,6 @@
 //! SQLite 存储层：schema 迁移、桶 payload、写入线程。
 
+pub mod game_profile;
 pub mod payload;
 pub mod query;
 pub mod schema;
@@ -133,6 +134,11 @@ impl Db {
     /// 供 `hp-writer` 共享的 `data_version` 原子句柄，落盘成功后同步推进。
     pub fn data_version_handle(&self) -> Arc<AtomicU64> {
         self.data_version.clone()
+    }
+
+    /// 由解析/手动覆写等非 writer 线程更新内存 data_version 缓存。
+    pub fn store_data_version(&self, version: u64) {
+        self.data_version.store(version, Ordering::Release);
     }
 
     /// 内存原子读取当前 `data_version`（~1ns，零 SQLite 连接/文件句柄开销）。
@@ -290,6 +296,11 @@ pub fn purge_tx(conn: &Connection, retention_days: u32) -> Result<()> {
         "DELETE FROM app_registry WHERE last_seen_ts < ?1
            AND NOT EXISTS (SELECT 1 FROM app_day d WHERE d.app_key=app_registry.app_key)",
         [cutoff_ts],
+    )?;
+    conn.execute(
+        "DELETE FROM game_profile_snapshot
+           WHERE app_key NOT IN (SELECT app_key FROM app_registry)",
+        [],
     )?;
     Ok(())
 }

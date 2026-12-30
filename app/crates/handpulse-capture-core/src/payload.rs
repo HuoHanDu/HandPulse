@@ -61,6 +61,9 @@ pub struct AppUsage {
     /// 窗口客户区归一化到 32×18 的点击格；index = y*32+x。
     #[serde(default)]
     pub click_grid: BTreeMap<u16, u32>,
+    /// 单格按鼠标键拆分的点击次数：index = y*32+x → [左键, 右键, 中键, 侧1, 侧2]。
+    #[serde(default)]
+    pub click_button_grid: BTreeMap<u16, [u32; 5]>,
     /// 窗口客户区归一化到 32×18 的移动采样格；index = y*32+x。
     #[serde(default)]
     pub move_grid: BTreeMap<u16, u32>,
@@ -111,6 +114,12 @@ impl AppUsage {
         for (cell, count) in &other.click_grid {
             let entry = self.click_grid.entry(*cell).or_default();
             *entry = entry.saturating_add(*count);
+        }
+        for (cell, counts) in &other.click_button_grid {
+            let entry = self.click_button_grid.entry(*cell).or_default();
+            for (i, count) in counts.iter().enumerate() {
+                entry[i] = entry[i].saturating_add(*count);
+            }
         }
         for (cell, count) in &other.move_grid {
             let entry = self.move_grid.entry(*cell).or_default();
@@ -384,6 +393,7 @@ mod tests {
         left.hold_max.insert(30, 150);
         left.pad_buttons.insert(0, 1);
         left.directed_pair.insert((1 << 16) | 2, 1);
+        left.click_button_grid.insert(42, [2, 0, 1, 0, 0]);
 
         let blob = encode(&left).unwrap();
         let decoded: AppUsage = decode(&blob).unwrap();
@@ -400,6 +410,7 @@ mod tests {
         right.hold_max.insert(30, 70);
         right.pad_buttons.insert(0, 2);
         right.directed_pair.insert((1 << 16) | 2, 2);
+        right.click_button_grid.insert(42, [0, 3, 0, 1, 0]);
         left.merge(&right);
         assert_eq!(left.wheel, 7);
         assert_eq!(left.wheel_up, 3);
@@ -409,5 +420,6 @@ mod tests {
         assert_eq!(left.hold_max[&30], 150);
         assert_eq!(left.pad_buttons[&0], 3);
         assert_eq!(left.directed_pair[&((1 << 16) | 2)], 3);
+        assert_eq!(left.click_button_grid[&42], [2, 3, 1, 1, 0]);
     }
 }

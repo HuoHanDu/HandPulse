@@ -13,6 +13,7 @@ members = [
   "crates/handpulse-capture-protocol",
   "crates/handpulse-capture-ipc",
   "crates/handpulse-capture-helper",
+  "crates/handpulse-game-profile",
 ]
 
 # 原 src-tauri/Cargo.toml 里的 release profile 必须放在 workspace 根：

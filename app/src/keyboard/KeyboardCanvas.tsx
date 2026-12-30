@@ -3,6 +3,7 @@ import { useApp, type Disp, type Layout } from '../app/store';
 import { KEYS, displayKey } from './layout';
 import { LEVELS } from '../mock/mock';
 import { liveStore } from '../state/liveStore';
+import type { KeyActionHint } from '../games/gameSemantics';
 
 export interface KeyboardHandle {
   pulse(label: string): void;
@@ -24,6 +25,9 @@ interface Props {
   interactive?: boolean;
   onSelect?: (label: string | null) => void;
   onHover?: (label: string | null) => void;
+  /** 游戏动作语义模式：在键帽右下角叠加动作短标签与详细 tooltip。 */
+  actionMode?: boolean;
+  actionHints?: Map<string, KeyActionHint>;
 }
 
 function levelOf(count: number, max: number): number {
@@ -82,6 +86,10 @@ export const KeyboardCanvas = forwardRef<KeyboardHandle, Props>(function Keyboar
       el.dataset.k = k.label;
       el.setAttribute('aria-label', k.label + ' 键');
       el.textContent = displayKey(k.label);
+      const badge = document.createElement('span');
+      badge.className = 'key-action';
+      badge.hidden = true;
+      el.appendChild(badge);
       frag.appendChild(el);
       map.set(k.label, el);
     }
@@ -132,6 +140,32 @@ export const KeyboardCanvas = forwardRef<KeyboardHandle, Props>(function Keyboar
       el.dataset.lv = lvText;
     }
   }, [layout, disp, counts, maxCount, sel, empty]);
+
+  // 游戏动作语义模式：只更新动作短标签和 tooltip，不重建键帽 DOM。
+  useEffect(() => {
+    for (const k of KEYS) {
+      if (layout === 87 && k.x >= 20) continue;
+      const el = elsRef.current.get(k.label);
+      if (!el) continue;
+      const badge = el.querySelector('.key-action') as HTMLSpanElement | null;
+      const hint = props.actionMode ? props.actionHints?.get(k.label) : undefined;
+      if (hint) {
+        if (badge) {
+          badge.hidden = false;
+          badge.textContent = hint.short;
+        }
+        el.title = hint.title;
+        el.classList.add('has-action');
+      } else {
+        if (badge) {
+          badge.hidden = true;
+          badge.textContent = '';
+        }
+        el.classList.remove('has-action');
+        el.title = props.actionMode ? '未绑定游戏动作' : `${k.label} 键`;
+      }
+    }
+  }, [layout, props.actionMode, props.actionHints]);
 
   // 尺寸：u 由 stage 宽度决定（与原型 layoutKeyboard 同公式）
   useEffect(() => {

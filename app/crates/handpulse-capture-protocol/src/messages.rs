@@ -369,6 +369,7 @@ mod tests {
                     pair: vec![(7, 1)],
                     pair_gap: vec![(9, 1)],
                     click_grid: vec![(3, 1)],
+                    click_button_grid: vec![(3, [1, 0, 0, 0, 0])],
                     move_grid: vec![(4, 1)],
                 },
             )],

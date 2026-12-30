@@ -44,7 +44,7 @@ function emptyApp(): LiveAppUsage {
   return {
     ms: 0, keys: 0, clicks: 0, wheel: 0, wheelUp: 0, wheelDown: 0, px: 0, peakSpeed: 0,
     buttons: [0, 0, 0, 0, 0], holdSum: [], holdMax: [], keyCounts: [], padButtons: [],
-    pair: [], pairGap: [], clickGrid: [], moveGrid: []
+    pair: [], pairGap: [], clickGrid: [], clickButtonGrid: [], moveGrid: []
   };
 }
 
@@ -59,6 +59,20 @@ function mergeMaxPairs(a: Array<[number, number]>, b: Array<[number, number]>): 
   if (!b.length) return a;
   const m = new Map(a);
   for (const [k, v] of b) m.set(k, Math.max(m.get(k) || 0, v));
+  return Array.from(m.entries());
+}
+
+function mergeButtonGrids(
+  a: Array<[number, number[]]>,
+  b: Array<[number, number[]]>
+): Array<[number, number[]]> {
+  if (!b.length) return a;
+  const m = new Map(a.map(([cell, counts]) => [cell, [...counts]]));
+  for (const [cell, counts] of b) {
+    const cur = m.get(cell);
+    if (!cur) m.set(cell, [...counts]);
+    else m.set(cell, cur.map((n, i) => n + (counts[i] || 0)));
+  }
   return Array.from(m.entries());
 }
 
@@ -82,6 +96,7 @@ function mergeApp(a: LiveAppUsage, b: LiveAppUsage): LiveAppUsage {
     pair: mergePairs(a.pair, b.pair),
     pairGap: mergePairs(a.pairGap, b.pairGap),
     clickGrid: mergePairs(a.clickGrid, b.clickGrid),
+    clickButtonGrid: mergeButtonGrids(a.clickButtonGrid, b.clickButtonGrid),
     moveGrid: mergePairs(a.moveGrid, b.moveGrid)
   };
 }

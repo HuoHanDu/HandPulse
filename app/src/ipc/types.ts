@@ -74,6 +74,8 @@ export interface LiveAppUsage {
   pair: Array<[number, number]>;
   pairGap: Array<[number, number]>;
   clickGrid: Array<[number, number]>;
+  /** 单格鼠标分键增量：[cell, [左键, 右键, 中键, 侧1, 侧2]]。 */
+  clickButtonGrid: Array<[number, number[]]>;
   moveGrid: Array<[number, number]>;
 }
 
@@ -178,6 +180,13 @@ export interface GridCell {
   x: number;
   y: number;
   v: number;
+}
+
+export interface GridButtonCell {
+  x: number;
+  y: number;
+  /** [左键, 右键, 中键, 侧键1, 侧键2] */
+  counts: number[];
 }
 
 export interface MouseExtra {
@@ -309,6 +318,7 @@ export interface AppDetail {
   adFast: number;
   adTotal: number;
   clickGrid: GridCell[];
+  clickButtonGrid: GridButtonCell[];
   moveGrid: GridCell[];
   sessions: AppSession[];
 }
@@ -388,4 +398,89 @@ export interface MonitorLayout {
   virtualWidth: number;
   virtualHeight: number;
   monitors: MonitorRect[];
+}
+
+/* ------------------------------------------------------------------ */
+/* Phase 2：游戏键位配置                                                */
+/* ------------------------------------------------------------------ */
+
+export type ActionCategory =
+  | 'move_forward'
+  | 'move_back'
+  | 'move_left'
+  | 'move_right'
+  | 'jump'
+  | 'crouch'
+  | 'sprint'
+  | 'primary_fire'
+  | 'secondary_aim'
+  | 'reload'
+  | 'weapon_switch'
+  | 'skill1'
+  | 'skill2'
+  | 'skill3'
+  | 'ultimate'
+  | 'item'
+  | 'interact'
+  | 'inventory'
+  | 'comms'
+  | 'camera'
+  | 'system'
+  | 'other';
+
+/** 与 handpulse-game-profile 的 ActionBinding 对齐（camelCase）。 */
+export interface ActionBinding {
+  actionId: string;
+  label: string;
+  category: ActionCategory;
+  tokens: number[];
+  modifiers: number[];
+  scope: string | null;
+  isDefault: boolean;
+}
+
+export type ProfileSourceType = 'auto_parsed' | 'preset' | 'manual_override' | 'unparsed';
+
+export interface GameProfileSnapshot {
+  id: number;
+  appKey: string;
+  gameId: string;
+  displayName: string;
+  genre: string;
+  sourceType: ProfileSourceType;
+  instanceLabel: string;
+  configHash: string;
+  configPath: string;
+  fileMtimeTs: number | null;
+  bindings: ActionBinding[];
+  warnings: string[];
+  capturedAt: number;
+}
+
+export interface GameProfileCandidate {
+  instanceLabel: string;
+  gameId: string;
+  displayName: string;
+  genre: string;
+  sourceType: ProfileSourceType;
+  configPath: string;
+  configHash: string;
+  fileMtimeTs: number | null;
+  warnings: string[];
+}
+
+export interface AppGameProfileView {
+  appKey: string;
+  profile: GameProfileSnapshot | null;
+  candidates: GameProfileCandidate[];
+}
+
+export interface GameListItem {
+  appKey: string;
+  exeName: string;
+  displayName: string;
+  gameId: string;
+  genre: string;
+  sourceType: ProfileSourceType;
+  warningCount: number;
 }

@@ -4,7 +4,8 @@ import type {
   Bucket, CaptureMode, CaptureModeStatus, CapturePrefsView, DetailPage, DetailRowView,
   GridCell, Heatmap, HeatmapChart, HeatType, Histogram, HistogramChart, HistDim, KeyStat,
   KeyboardData, LineSeries, MouseData, MouseStats, PadStats, PatternStats, RangeKey, Settings,
-  StatsData, Summary, AppStat, AppDetail, TrajectoryView, MonitorLayout
+  StatsData, Summary, AppStat, AppDetail, TrajectoryView, MonitorLayout,
+  ActionBinding, AppGameProfileView, GameProfileSnapshot, GameListItem
 } from './types';
 
 /**
@@ -305,7 +306,7 @@ export async function loadAppDetail(app: string, range: RangeKey): Promise<AppDe
     buttons: [0, 0, 0, 0, 0],
     keyStats: [], pairs: [], directedPairs: [], padButtons: [],
     gapHist: [0, 0, 0, 0, 0, 0, 0], adFast: 0, adTotal: 0,
-    clickGrid: [], moveGrid: [], sessions: []
+    clickGrid: [], clickButtonGrid: [], moveGrid: [], sessions: []
   };
 }
 
@@ -900,4 +901,68 @@ export function getMonitorLayout(): Promise<MonitorLayout> {
 /** 清除全部轨迹数据（不影响其它统计）。 */
 export function clearTrajectory(): Promise<void> {
   return call('clear_trajectory', undefined, () => undefined);
+}
+
+/* ---------------- Phase 2：游戏键位配置 ---------------- */
+
+function emptyGameProfileView(appKey: string): AppGameProfileView {
+  return { appKey, profile: null, candidates: [] };
+}
+
+export function getAppGameProfile(appKey: string): Promise<AppGameProfileView> {
+  return call('get_app_game_profile', { appKey }, () => emptyGameProfileView(appKey));
+}
+
+export function refreshAppGameProfile(appKey: string): Promise<AppGameProfileView> {
+  return call('refresh_app_game_profile', { appKey }, () => emptyGameProfileView(appKey));
+}
+
+export function selectGameProfileInstance(
+  appKey: string,
+  instanceLabel: string
+): Promise<AppGameProfileView> {
+  return call(
+    'select_game_profile_instance',
+    { appKey, instanceLabel },
+    () => emptyGameProfileView(appKey)
+  );
+}
+
+export function saveManualKeybinds(
+  appKey: string,
+  displayName: string,
+  genre: string,
+  bindings: ActionBinding[]
+): Promise<GameProfileSnapshot> {
+  return call(
+    'save_manual_keybinds',
+    { appKey, displayName, genre, bindings },
+    () => ({
+      id: 0,
+      appKey,
+      gameId: 'manual',
+      displayName,
+      genre,
+      sourceType: 'manual_override',
+      instanceLabel: '',
+      configHash: 'preview',
+      configPath: '',
+      fileMtimeTs: null,
+      bindings,
+      warnings: [],
+      capturedAt: Math.floor(Date.now() / 1000)
+    })
+  );
+}
+
+export function getGameScanDirs(): Promise<string[]> {
+  return call('get_game_scan_dirs', undefined, () => []);
+}
+
+export function setGameScanDirs(dirs: string[]): Promise<string[]> {
+  return call('set_game_scan_dirs', { dirs }, () => dirs);
+}
+
+export function listGameProfiles(): Promise<GameListItem[]> {
+  return call('list_game_profiles', undefined, () => []);
 }

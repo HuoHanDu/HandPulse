@@ -152,6 +152,7 @@ pub struct AppDetail {
     pub ad_fast: u32,
     pub ad_total: u32,
     pub click_grid: Vec<GridCell>,
+    pub click_button_grid: Vec<GridButtonCell>,
     pub move_grid: Vec<GridCell>,
     pub sessions: Vec<AppSessionStat>,
 }
@@ -221,6 +222,15 @@ pub struct GridCell {
     pub x: i64,
     pub y: i64,
     pub v: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GridButtonCell {
+    pub x: i64,
+    pub y: i64,
+    /// [左键, 右键, 中键, 侧键1, 侧键2]
+    pub counts: [u64; 5],
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1851,6 +1861,22 @@ pub fn app_detail(db: &Db, range: Range, app_name: &str, live: &LiveSnapshot) ->
             .collect()
     };
 
+    let click_button_grid: Vec<GridButtonCell> = agg
+        .click_button_grid
+        .iter()
+        .map(|(cell, counts)| GridButtonCell {
+            x: (cell % 32) as i64,
+            y: (cell / 32) as i64,
+            counts: [
+                counts[0] as u64,
+                counts[1] as u64,
+                counts[2] as u64,
+                counts[3] as u64,
+                counts[4] as u64,
+            ],
+        })
+        .collect();
+
     let hold_total_sum: u64 = agg.hold_sum.values().sum();
     let hold_total_n: u64 = agg
         .hold_sum
@@ -1906,6 +1932,7 @@ pub fn app_detail(db: &Db, range: Range, app_name: &str, live: &LiveSnapshot) ->
         ad_fast,
         ad_total,
         click_grid: to_grid(&agg.click_grid),
+        click_button_grid,
         move_grid: to_grid(&agg.move_grid),
         sessions,
     })
@@ -2321,6 +2348,7 @@ mod tests {
         usage.pair_gap.insert(((pair as u64) << 3) | 1, 2);
         usage.pair_gap.insert(((pair as u64) << 3) | 3, 1);
         usage.click_grid.insert(16 * 32 + 9, 4);
+        usage.click_button_grid.insert(16 * 32 + 9, [3, 0, 1, 0, 0]);
         usage.move_grid.insert(4 * 32 + 4, 2);
         let mut kb = KbPayload {
             v: 2,
@@ -2372,6 +2400,10 @@ mod tests {
         assert_eq!(detail.click_grid[0].x, 9);
         assert_eq!(detail.click_grid[0].y, 16);
         assert_eq!(detail.click_grid[0].v, 4);
+        assert_eq!(detail.click_button_grid.len(), 1);
+        assert_eq!(detail.click_button_grid[0].x, 9);
+        assert_eq!(detail.click_button_grid[0].y, 16);
+        assert_eq!(detail.click_button_grid[0].counts, [3, 0, 1, 0, 0]);
         assert_eq!(detail.move_grid[0].v, 2);
         cleanup(&p);
     }
