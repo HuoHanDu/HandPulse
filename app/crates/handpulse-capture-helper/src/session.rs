@@ -28,7 +28,7 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub struct HelperOptions {
-    /// 默认 `\\.\pipe\handpulse-capture-v2-{WTS session}`；测试/多实例时覆盖。
+    /// 默认 `\\.\pipe\handpulse-capture-v3-{WTS session}`；测试/多实例时覆盖。
     pub pipe_name: Option<String>,
     pub client_timeout: Duration,
     pub hello_timeout: Duration,
@@ -489,6 +489,17 @@ impl StateTicker {
                 let mut last_pad_sent = Instant::now();
                 while !thread_stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(100));
+
+                    // 前台应用元信息：只上报新发现项；主程序负责写 app_registry。
+                    #[cfg(windows)]
+                    let discovered = handpulse_capture_core::foreground::drain_discovered_apps();
+                    #[cfg(not(windows))]
+                    let discovered: Vec<handpulse_capture_core::AppMeta> = Vec::new();
+                    if !discovered.is_empty()
+                        && let Ok(frame) = HelperMessage::AppsDiscovered(discovered).encode()
+                    {
+                        let _ = tx.try_send(frame);
+                    }
 
                     // 冷鼠标轨迹分片：攒满 256 点或满 1.5s 打包发送；关闭时清空并确认停止屏障。
                     if shared.trace_enabled.load(Ordering::Relaxed) {

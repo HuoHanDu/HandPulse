@@ -61,6 +61,7 @@ const MOVE_LINE_IDLE_RESET: Duration = Duration::from_millis(500);
 struct RecentInput {
     token: u16,
     at: Instant,
+    app_id: u32,
 }
 
 #[derive(Clone, Default)]
@@ -86,6 +87,19 @@ fn foreground_current() -> Option<String> {
 }
 
 #[cfg(windows)]
+fn foreground_app_id() -> u32 {
+    foreground::current_app_id()
+}
+
+#[cfg(windows)]
+fn foreground_app_name_for_id(app_id: u32) -> Option<String> {
+    (app_id != 0)
+        .then(|| foreground::resolve_app_meta(app_id))
+        .flatten()
+        .map(|meta| meta.exe_name)
+}
+
+#[cfg(windows)]
 fn foreground_client_grid() -> Option<(u8, u8)> {
     if !foreground::enabled() {
         return None;
@@ -95,6 +109,16 @@ fn foreground_client_grid() -> Option<(u8, u8)> {
 
 #[cfg(not(windows))]
 fn foreground_current() -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+fn foreground_app_id() -> u32 {
+    0
+}
+
+#[cfg(not(windows))]
+fn foreground_app_name_for_id(_app_id: u32) -> Option<String> {
     None
 }
 
@@ -295,7 +319,8 @@ pub struct Aggregator {
     keymap: Arc<Keymap>,
     sink: Option<Arc<dyn BucketSink>>,
     granularity: u32,
-    pressed: HashMap<u16, Instant>,
+    /// key_id -> (按下时 Instant, 按下瞬间的 app_id)；抬起时按该 app_id 回写按住时长。
+    pressed: HashMap<u16, (Instant, u32)>,
     pub counts: [u64; KEY_COUNT],
     pub hold_sum: [u64; KEY_COUNT],
     pub hold_max: [u64; KEY_COUNT],
@@ -354,6 +379,8 @@ pub struct Aggregator {
     last_sent_app: Option<String>,
     speed_window_start: Instant,
     speed_window_px: f64,
+    /// 当前 100ms 窗口内各 app_id 的移动像素；窗口关闭时分别结算峰值速度。
+    speed_window_by_app: HashMap<u32, f64>,
     streak_start: Option<Instant>,
     longest_streak_ms: u64,
     seq: u64,
@@ -523,6 +550,7 @@ impl Aggregator {
             last_sent_app: None,
             speed_window_start: now,
             speed_window_px: 0.0,
+            speed_window_by_app: HashMap::new(),
             streak_start: None,
             longest_streak_ms: 0,
             seq: 0,
@@ -558,6 +586,9 @@ impl Aggregator {
         if paused && !self.paused {
             self.pressed.clear();
             self.recent.clear();
+            self.speed_window_px = 0.0;
+            self.speed_window_by_app.clear();
+            self.speed_window_start = Instant::now();
             // 暂停会跨过一段未知轨迹：恢复后不要用旧格子连线，并清空待发轨迹。
             self.last_move_cell = None;
             self.last_app_move_cell = None;
@@ -625,17 +656,21 @@ impl Aggregator {
         #[cfg(windows)]
         super::gamepad::reset_counts();
         self.speed_window_px = 0.0;
+        self.speed_window_by_app.clear();
         self.speed_window_start = now;
         self.streak_start = None;
         self.longest_streak_ms = 0;
         self.bucket.reset(self.granularity);
     }
 
-    fn record_pair(&mut self, token: u16, at: Instant) {
-        #[cfg(windows)]
-        let app = foreground::current_app();
+    fn record_pair(&mut self, token: u16, at: Instant, app_id: u32) {
+        // 切到另一个应用时丢弃上一应用的相邻输入，避免跨窗瞬间拼出伪组合。
+        if self.recent.back().is_some_and(|prev| prev.app_id != app_id) {
+            self.recent.clear();
+        }
+        let app = foreground_app_name_for_id(app_id);
         for prev in self.recent.iter().rev().take(3) {
-            if prev.token == token {
+            if prev.app_id != app_id || prev.token == token {
                 continue;
             }
             let gap = at.saturating_duration_since(prev.at).as_millis() as u64;
@@ -653,25 +688,25 @@ impl Aggregator {
             let key = ((pair as u64) << 3) | pair_gap_bin(gap) as u64;
             *self.bucket.pair_gap.entry(key).or_insert(0) += 1;
             *self.frame.pair_gap.entry(key).or_insert(0) += 1;
-            #[cfg(windows)]
             if let Some(app) = &app {
+                let directed = ((prev.token as u32) << 16) | token as u32;
                 let usage = self.bucket.apps.entry(app.clone()).or_default();
                 *usage.pair.entry(pair).or_insert(0) += 1;
                 *usage.pair_gap.entry(key).or_insert(0) += 1;
+                *usage.directed_pair.entry(directed).or_insert(0) += 1;
                 let live = self.frame.apps.entry(app.clone()).or_default();
                 *live.pair.entry(pair).or_insert(0) += 1;
                 *live.pair_gap.entry(key).or_insert(0) += 1;
             }
         }
-        self.recent.push_back(RecentInput { token, at });
+        self.recent.push_back(RecentInput { token, at, app_id });
         if self.recent.len() > RECENT_CAP {
             self.recent.pop_front();
         }
     }
 
-    fn record_app_key(&mut self, key_id: u16) {
-        #[cfg(windows)]
-        if let Some(app) = foreground::current_app() {
+    fn record_app_key(&mut self, key_id: u16, app_id: u32) {
+        if let Some(app) = foreground_app_name_for_id(app_id) {
             let usage = self.bucket.apps.entry(app.clone()).or_default();
             usage.keys += 1;
             *usage.key_counts.entry(key_id).or_default() += 1;
@@ -681,9 +716,8 @@ impl Aggregator {
         }
     }
 
-    fn record_app_click(&mut self, button: usize, grid: Option<(u8, u8)>) {
-        #[cfg(windows)]
-        if let Some(app) = foreground::current_app() {
+    fn record_app_click(&mut self, button: usize, grid: Option<(u8, u8)>, app_id: u32) {
+        if let Some(app) = foreground_app_name_for_id(app_id) {
             let usage = self.bucket.apps.entry(app.clone()).or_default();
             usage.clicks += 1;
             usage.buttons[button] += 1;
@@ -701,21 +735,52 @@ impl Aggregator {
         }
     }
 
-    fn record_app_wheel(&mut self) {
-        #[cfg(windows)]
-        if let Some(app) = foreground::current_app() {
+    fn record_app_wheel(&mut self, up: bool, app_id: u32) {
+        if let Some(app) = foreground_app_name_for_id(app_id) {
             let usage = self.bucket.apps.entry(app.clone()).or_default();
             usage.wheel += 1;
-            self.frame.apps.entry(app).or_default().wheel += 1;
+            let live = self.frame.apps.entry(app).or_default();
+            live.wheel += 1;
+            if up {
+                usage.wheel_up += 1;
+                live.wheel_up += 1;
+            } else {
+                usage.wheel_down += 1;
+                live.wheel_down += 1;
+            }
         }
     }
 
-    fn record_app_move(&mut self, dist: f64) {
-        #[cfg(windows)]
-        if let Some(app) = foreground::current_app() {
+    fn record_app_move(&mut self, dist: f64, app_id: u32) {
+        if let Some(app) = foreground_app_name_for_id(app_id) {
             let usage = self.bucket.apps.entry(app.clone()).or_default();
             usage.px += dist;
             self.frame.apps.entry(app).or_default().px += dist;
+        }
+    }
+
+    fn record_app_peak(&mut self, speed: f64, app_id: u32) {
+        if let Some(app) = foreground_app_name_for_id(app_id) {
+            let usage = self.bucket.apps.entry(app.clone()).or_default();
+            usage.peak_speed = usage.peak_speed.max(speed);
+            let live = self.frame.apps.entry(app).or_default();
+            live.peak_speed = live.peak_speed.max(speed);
+        }
+    }
+
+    fn record_app_hold(&mut self, key_id: u16, hold: u64, app_id: u32) {
+        if let Some(app) = foreground_app_name_for_id(app_id) {
+            let usage = self.bucket.apps.entry(app.clone()).or_default();
+            let sum = usage.hold_sum.entry(key_id).or_default();
+            *sum = sum.saturating_add(hold);
+            let max = usage.hold_max.entry(key_id).or_default();
+            *max = (*max).max(hold);
+
+            let live = self.frame.apps.entry(app).or_default();
+            let sum = live.hold_sum.entry(key_id).or_default();
+            *sum = sum.saturating_add(hold);
+            let max = live.hold_max.entry(key_id).or_default();
+            *max = (*max).max(hold);
         }
     }
 
@@ -799,7 +864,7 @@ impl Aggregator {
             }
             let elapsed = now.saturating_duration_since(self.last_flush).as_millis() as u64;
             if elapsed > 0
-                && let Some(app) = foreground::current_app()
+                && let Some(app) = foreground_app_name_for_id(foreground_app_id())
             {
                 let usage = self.bucket.apps.entry(app.clone()).or_default();
                 usage.ms += elapsed;
@@ -836,7 +901,11 @@ impl Aggregator {
     /// 这里不能再次查询当前前台：低优线程延迟处理时窗口可能已经切走，
     /// 事后判定会把敏感窗口期间的事件误算进统计/轨迹。
     pub fn handle_captured(&mut self, captured: CapturedEvent) {
-        let CapturedEvent { event: ev, blocked } = captured;
+        let CapturedEvent {
+            event: ev,
+            blocked,
+            app_id,
+        } = captured;
         if blocked {
             if let RawEvent::Key {
                 key_id: Some(id),
@@ -901,7 +970,7 @@ impl Aggregator {
                         self.first_min[id] = minute;
                     }
                     self.last_min[id] = minute;
-                    self.pressed.insert(id as u16, at);
+                    self.pressed.insert(id as u16, (at, app_id));
                     *self.frame.keys.entry(id as u16).or_insert(0) += 1;
 
                     let bucket = &mut self.bucket;
@@ -918,10 +987,10 @@ impl Aggregator {
                         bucket.gap[gap_bin(gap)] += 1;
                     }
                     self.last_key_at = Some(at);
-                    self.record_pair(id as u16, at);
-                    self.record_app_key(id as u16);
+                    self.record_pair(id as u16, at, app_id);
+                    self.record_app_key(id as u16, app_id);
                     self.touch_input(at);
-                } else if let Some(start) = self.pressed.remove(&(id as u16)) {
+                } else if let Some((start, press_app_id)) = self.pressed.remove(&(id as u16)) {
                     let hold =
                         (at.saturating_duration_since(start).as_millis() as u64).min(MAX_HOLD_MS);
                     self.hold_sum[id] += hold;
@@ -933,6 +1002,7 @@ impl Aggregator {
                     *bucket.hold_sum.entry(id as u16).or_insert(0) += hold;
                     let e = bucket.hold_max.entry(id as u16).or_insert(0);
                     *e = (*e).max(hold);
+                    self.record_app_hold(id as u16, hold, press_app_id);
                 }
             }
             RawEvent::Button { btn, down, at } => {
@@ -957,8 +1027,8 @@ impl Aggregator {
                     self.frame.grid.push((gx, gy));
                 }
                 let app_grid = foreground_client_grid();
-                self.record_pair(MOUSE_TOKEN_BASE + idx as u16, at);
-                self.record_app_click(idx, app_grid);
+                self.record_pair(MOUSE_TOKEN_BASE + idx as u16, at, app_id);
+                self.record_app_click(idx, app_grid, app_id);
                 self.touch_input(at);
             }
             RawEvent::Wheel { delta, at } => {
@@ -969,14 +1039,14 @@ impl Aggregator {
                     self.wheel[0] += 1;
                     self.bucket.wheel[0] += 1;
                     self.frame.wheel[0] += 1;
-                    self.record_app_wheel();
+                    self.record_app_wheel(true, app_id);
                 }
                 while self.wheel_accum <= -120 {
                     self.wheel_accum += 120;
                     self.wheel[1] += 1;
                     self.bucket.wheel[1] += 1;
                     self.frame.wheel[1] += 1;
-                    self.record_app_wheel();
+                    self.record_app_wheel(false, app_id);
                 }
                 self.touch_input(at);
             }
@@ -988,7 +1058,10 @@ impl Aggregator {
                 self.move_px += dist;
                 self.bucket.move_px += dist;
                 self.frame.move_px += dist;
-                self.record_app_move(dist);
+                self.record_app_move(dist, app_id);
+                if app_id != 0 {
+                    *self.speed_window_by_app.entry(app_id).or_default() += dist;
+                }
                 // 移动热力采样：50ms 一次，避免高频鼠标事件里频繁 GetCursorPos。
                 // 0.9.30 起相邻采样点之间补线（线段栅格化），快速移动不再断点；
                 // 空闲超过 500ms 重置起点，且跳过已计过的起点格 prev 避免重复计数。
@@ -1026,8 +1099,10 @@ impl Aggregator {
 
                     // 前台应用网格同样补线（仅在前台统计开启时由 foreground_client_grid 返回 Some），
                     // 在同一个应用内连线，且一次哈希查找复用所有路径格子（零 Vec 分配、零重复查前台）。
-                    if let Some((agx, agy)) = foreground_client_grid() {
-                        let app = foreground_app_name();
+                    if app_id != 0
+                        && let Some((agx, agy)) = foreground_client_grid()
+                    {
+                        let app = foreground_app_name_for_id(app_id);
                         let same_app = app.is_some() && app == self.last_app_move_app;
                         if let Some(ref app_name) = app {
                             let bucket_grid = &mut self
@@ -1072,6 +1147,12 @@ impl Aggregator {
             RawEvent::PadButton { index, at } => {
                 if let Some(slot) = self.bucket.pad.get_mut(index as usize) {
                     *slot = slot.saturating_add(1);
+                    if let Some(app) = foreground_app_name_for_id(app_id) {
+                        let usage = self.bucket.apps.entry(app.clone()).or_default();
+                        *usage.pad_buttons.entry(index).or_default() += 1;
+                        let live = self.frame.apps.entry(app).or_default();
+                        *live.pad_buttons.entry(index).or_default() += 1;
+                    }
                     self.touch_input(at);
                 }
             }
@@ -1165,7 +1246,7 @@ impl Aggregator {
         // 清理超过 60s 未抬起的残留按键（例如 UAC/窗口切换丢失 key-up），防止永久卡键。
         if !self.pressed.is_empty() {
             self.pressed
-                .retain(|_, start| now.saturating_duration_since(*start) <= STUCK_KEY_TTL);
+                .retain(|_, (start, _)| now.saturating_duration_since(*start) <= STUCK_KEY_TTL);
         }
 
         self.record_app_duration(now);
@@ -1174,11 +1255,16 @@ impl Aggregator {
         self.speed_window_px += self.frame.move_px;
         let win = now.saturating_duration_since(self.speed_window_start);
         if win >= Duration::from_millis(100) {
-            let speed = self.speed_window_px / win.as_secs_f64();
+            let win_secs = win.as_secs_f64();
+            let speed = self.speed_window_px / win_secs;
             self.peak_speed = self.peak_speed.max(speed);
             self.bucket.peak_speed = self.bucket.peak_speed.max(speed);
             if speed >= 2000.0 {
                 self.bucket.fast += 1;
+            }
+            let app_px: Vec<(u32, f64)> = self.speed_window_by_app.drain().collect();
+            for (id, px) in app_px {
+                self.record_app_peak(px / win_secs, id);
             }
             self.speed_window_px = 0.0;
             self.speed_window_start = now;
@@ -1291,7 +1377,10 @@ impl Aggregator {
                                     keys: u.keys,
                                     clicks: u.clicks,
                                     wheel: u.wheel,
+                                    wheel_up: u.wheel_up,
+                                    wheel_down: u.wheel_down,
                                     px: u.px,
+                                    peak_speed: u.peak_speed,
                                     buttons: [
                                         u.buttons[0] as u32,
                                         u.buttons[1] as u32,
@@ -1299,7 +1388,10 @@ impl Aggregator {
                                         u.buttons[3] as u32,
                                         u.buttons[4] as u32,
                                     ],
+                                    hold_sum: u.hold_sum.into_iter().collect(),
+                                    hold_max: u.hold_max.into_iter().collect(),
                                     key_counts: u.key_counts.into_iter().collect(),
+                                    pad_buttons: u.pad_buttons.into_iter().collect(),
                                     pair: u.pair.into_iter().collect(),
                                     pair_gap: u.pair_gap.into_iter().collect(),
                                     click_grid: u.click_grid.into_iter().collect(),
@@ -1546,16 +1638,6 @@ fn mouse_cursor_pos() -> Option<(i32, i32)> {
 
 #[cfg(not(windows))]
 fn mouse_cursor_pos() -> Option<(i32, i32)> {
-    None
-}
-
-#[cfg(windows)]
-fn foreground_app_name() -> Option<String> {
-    foreground::current_app()
-}
-
-#[cfg(not(windows))]
-fn foreground_app_name() -> Option<String> {
     None
 }
 
@@ -2266,5 +2348,141 @@ mod tests {
         assert_eq!(agg.events, 1);
         assert_eq!(agg.trace_batch.len(), 1);
         assert_eq!(agg.move_px, (10.0f64).hypot(5.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn app_id_tagging_prevents_cross_window_hold_and_pair_attribution() {
+        let (mut agg, km) = new_agg();
+        let alpha = foreground::register_test_app("alpha.exe", r"C:\Test\Alpha.exe");
+        let beta = foreground::register_test_app("beta.exe", r"C:\Test\Beta.exe");
+        assert_ne!(alpha, 0);
+        assert_ne!(beta, 0);
+        let x = key_id(&km, 0x2d, false); // X
+        let y = key_id(&km, 0x15, false); // Y
+        let z = key_id(&km, 0x2c, false); // Z
+        let t0 = Instant::now();
+
+        // alpha 按下 X，随后 Y 形成同应用有向对；X 在 beta 窗口内抬起，按住时长仍归 alpha。
+        agg.handle_captured(CapturedEvent::with_app(
+            RawEvent::Key {
+                key_id: Some(x),
+                down: true,
+                at: t0,
+                unmapped: None,
+            },
+            false,
+            alpha,
+        ));
+        agg.handle_captured(CapturedEvent::with_app(
+            RawEvent::Key {
+                key_id: Some(y),
+                down: true,
+                at: t0 + Duration::from_millis(20),
+                unmapped: None,
+            },
+            false,
+            alpha,
+        ));
+        agg.handle_captured(CapturedEvent::with_app(
+            RawEvent::Key {
+                key_id: Some(x),
+                down: false,
+                at: t0 + Duration::from_millis(120),
+                unmapped: None,
+            },
+            false,
+            beta,
+        ));
+        // beta 的输入只能归 beta，且不继承 alpha 的相邻输入。
+        agg.handle_captured(CapturedEvent::with_app(
+            RawEvent::Key {
+                key_id: Some(z),
+                down: true,
+                at: t0 + Duration::from_millis(130),
+                unmapped: None,
+            },
+            false,
+            beta,
+        ));
+        agg.handle_captured(CapturedEvent::with_app(
+            RawEvent::Button {
+                btn: MouseBtn::Left,
+                down: true,
+                at: t0 + Duration::from_millis(140),
+            },
+            false,
+            beta,
+        ));
+        agg.handle_captured(CapturedEvent::with_app(
+            RawEvent::Wheel {
+                delta: 120,
+                at: t0 + Duration::from_millis(150),
+            },
+            false,
+            beta,
+        ));
+        agg.handle_captured(CapturedEvent::with_app(
+            RawEvent::Wheel {
+                delta: -120,
+                at: t0 + Duration::from_millis(160),
+            },
+            false,
+            beta,
+        ));
+        agg.handle_captured(CapturedEvent::with_app(
+            RawEvent::PadButton {
+                index: 1,
+                at: t0 + Duration::from_millis(170),
+            },
+            false,
+            beta,
+        ));
+        // 移动只计入 beta；把速度窗口起始点拨早，flush 应结算 beta 的峰值。
+        agg.handle_captured(CapturedEvent::with_app(
+            RawEvent::Move {
+                dx: 120,
+                dy: 0,
+                at: t0 + Duration::from_millis(180),
+                cursor: None,
+            },
+            false,
+            beta,
+        ));
+        agg.speed_window_start = Instant::now() - Duration::from_millis(200);
+        agg.flush(&Shared::new(60));
+
+        let a = agg.bucket.apps.get("alpha.exe").expect("alpha usage");
+        let b = agg.bucket.apps.get("beta.exe").expect("beta usage");
+        assert_eq!(a.keys, 2);
+        assert_eq!(a.key_counts.get(&x), Some(&1));
+        assert_eq!(a.key_counts.get(&y), Some(&1));
+        assert_eq!(a.hold_sum.get(&x), Some(&120));
+        assert_eq!(a.hold_max.get(&x), Some(&120));
+        assert!(!a.hold_sum.contains_key(&z));
+        let directed = ((x as u32) << 16) | y as u32;
+        assert_eq!(a.directed_pair.get(&directed), Some(&1));
+        assert_eq!(a.peak_speed, 0.0);
+
+        assert_eq!(b.keys, 1);
+        assert!(b.key_counts.get(&z) == Some(&1));
+        assert!(b.hold_sum.is_empty(), "beta 不应拿到 alpha 的按住时长");
+        assert!(
+            !b.directed_pair.contains_key(&directed),
+            "beta 不应与 alpha 的输入成对"
+        );
+        assert_eq!(
+            b.directed_pair
+                .get(&(((z as u32) << 16) | MOUSE_TOKEN_BASE as u32)),
+            Some(&1),
+            "beta 自己的相邻输入仍应有向成对"
+        );
+        assert_eq!(b.clicks, 1);
+        assert_eq!(b.wheel, 2);
+        assert_eq!(b.wheel_up, 1);
+        assert_eq!(b.wheel_down, 1);
+        assert_eq!(b.pad_buttons.get(&1), Some(&1));
+        assert!(b.px >= 120.0);
+        assert!(b.peak_speed > 0.0);
     }
 }

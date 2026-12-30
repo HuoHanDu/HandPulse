@@ -300,9 +300,12 @@ export async function loadAppStats(range: RangeKey): Promise<AppStat[]> {
 export async function loadAppDetail(app: string, range: RangeKey): Promise<AppDetail> {
   if (isTauri) return invoke<AppDetail>('get_app_detail', { app, range });
   return {
-    name: app, seconds: 0, keys: 0, clicks: 0, wheel: 0, movePx: 0, buttons: [0, 0, 0, 0, 0],
-    keyStats: [], pairs: [], gapHist: [0, 0, 0, 0, 0, 0, 0], adFast: 0, adTotal: 0,
-    clickGrid: [], moveGrid: []
+    name: app, exePath: null, seconds: 0, keys: 0, clicks: 0, wheel: 0,
+    wheelUp: 0, wheelDown: 0, movePx: 0, peakSpeed: 0, holdAvgMs: 0, holdMaxMs: 0,
+    buttons: [0, 0, 0, 0, 0],
+    keyStats: [], pairs: [], directedPairs: [], padButtons: [],
+    gapHist: [0, 0, 0, 0, 0, 0, 0], adFast: 0, adTotal: 0,
+    clickGrid: [], moveGrid: [], sessions: []
   };
 }
 
@@ -898,4 +901,3 @@ export function getMonitorLayout(): Promise<MonitorLayout> {
 export function clearTrajectory(): Promise<void> {
   return call('clear_trajectory', undefined, () => undefined);
 }
-

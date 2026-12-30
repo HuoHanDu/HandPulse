@@ -1,5 +1,28 @@
 # HandPulse 更新日志
 
+## 未发布（Phase 1 前台应用采集重构）
+
+- **事件到达瞬间标注前台应用**：进程内 `AppRegistry` 以完整 `exe_path` 为键生成 `app_id`，
+  事件线程只携带 `u32 app_id`（`CapturedEvent` 保持 `Copy`、零堆分配）；聚合器不再在低优
+  线程事后查询当前前台，避免快速切窗/背压时把按键、滚轮、点击记到错误应用。
+- **隐私边界保持**：完整路径仅在前台统计开启且进程非敏感/忽略时登记；敏感进程只判定、
+  不缓存不登记；不读取窗口标题，不改变 opt-in 默认关闭。
+- **应用级指标补齐**：`AppUsage` 新增滚轮上/下分项、100ms 窗口峰值速度、单键按住时长
+  `hold_sum`/`hold_max`、手柄 17 键 `pad_buttons`、有向连键 `directed_pair`；新字段全部
+  `serde(default)`，兼容旧 bucket payload。
+- **协议 v5**：新增 `AppsDiscovered`（helper → main 上报 `AppMeta{app_id, exe_name, exe_path}`），
+  `LiveAppUsage` 同步新字段，管道前缀改为 `handpulse-capture-v3-`；两端必须同版本。
+- **SQLite schema v3**：新增 `app_registry`、`app_day`（应用级日预聚合）与 `app_session`
+  （空闲 >300s 切新会话）；v2→v3 幂等迁移，首次启动从已有 KB 桶重建 app_day/session。
+  `app_stats` 的 7d/30d 优先读 app_day 并合并当前未落盘桶，移除前 12 条硬截断。
+- **AppDetail 补全**：返回真实 `hold_avg_ms`/`hold_max_ms`、`wheel_up`/`wheel_down`、
+  `peak_speed`、`pad_buttons`、`directed_pairs`、来自注册表的 `exe_path` 与最近 `sessions`。
+- **AppsPage 修正**：使用真实滚轮上下/峰值速度，实时合并按住时长与手柄计数；Top10 键位
+  展示平均/最长按住；移除 A/D 硬编码，主视图展示 Top 有向连键与高频交替组合；
+  单格/中心占比 >70% 且移动 >50000px 时提示“检测到锁鼠视角应用，空间热力图已折叠”。
+- **测试**：补充 app_id 跨窗归因、新字段编解码/合并、v2→v3 迁移、app_day/app_session
+  聚合与切段、app_day 查询不截断、AppsDiscovered IPC 转发等回归用例。
+
 ## v0.9.33
 
 - **修复采集组件空载常驻 CPU**：Raw Input 设备变更通知不再同步重注册设备（会自激成无限消息循环），
@@ -172,7 +195,6 @@
 
 - 增加低级键盘钩子，改善全屏游戏键盘采集。
 - 增加以管理员身份重启入口。
-
 
 
 

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Sender, bounded};
 use parking_lot::Mutex;
 
-use handpulse_capture_core::{BucketSink, Device, GamepadState, Shared, TraceSink};
+use handpulse_capture_core::{AppMeta, BucketSink, Device, GamepadState, Shared, TraceSink};
 use handpulse_capture_ipc::{IpcError, PipeConnection, connect, default_endpoint};
 use handpulse_capture_protocol::{
     Ack, ClientHello, ClientMessage, Frame, HelperMessage, PROTOCOL_VERSION, RequestSnapshot,
@@ -49,6 +49,11 @@ const DEDUPE_CAP: usize = 4096;
 /// 因此**不能**阻塞 UI / IPC 命令线程；策略内部自带节流。
 pub type LaunchHook = Arc<dyn Fn(crate::capture_mode::LaunchEvent) + Send + Sync>;
 
+/// 应用元信息出口：写入 `app_registry`（主程序侧，不进入桶 payload）。
+pub trait AppMetaSink: Send + Sync {
+    fn send(&self, apps: Vec<AppMeta>) -> bool;
+}
+
 /// 主程序侧客户端；`CaptureHandle` 在 helper 模式下持有它。
 pub struct CaptureClient {
     inner: Arc<Inner>,
@@ -64,6 +69,8 @@ struct Inner {
     launch_hook: Option<LaunchHook>,
     /// 轨迹块出口；未启用轨迹记录时为 None。
     trace_sink: Option<Arc<dyn TraceSink>>,
+    /// 前台应用元信息出口；无数据库时为空。
+    app_sink: Mutex<Option<Arc<dyn AppMetaSink>>>,
     /// 是否在握手完成前校验服务端进程镜像为同目录 `handpulse-capture-helper.exe`；
     /// 生产环境恒为 true，进程内 mock 测试为 false。
     verify_server: bool,
@@ -179,6 +186,7 @@ impl CaptureClient {
                 endpoint,
                 launch_hook,
                 trace_sink,
+                app_sink: Mutex::new(None),
                 verify_server,
                 paused: AtomicBool::new(false),
                 foreground_enabled: AtomicBool::new(false),
@@ -217,6 +225,10 @@ impl CaptureClient {
 
     pub fn gamepad_state(&self) -> GamepadState {
         self.inner.gamepad.lock().clone()
+    }
+
+    pub fn set_app_sink(&self, sink: Option<Arc<dyn AppMetaSink>>) {
+        *self.inner.app_sink.lock() = sink;
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<(), String> {
@@ -505,6 +517,12 @@ impl Inner {
                     && let Some(sink) = &self.trace_sink
                 {
                     let _ = sink.send(chunk);
+                }
+            }
+            Ok(HelperMessage::AppsDiscovered(apps)) => {
+                let sink = self.app_sink.lock().clone();
+                if let Some(sink) = sink {
+                    let _ = sink.send(apps);
                 }
             }
             Err(error) => {
@@ -1396,6 +1414,40 @@ mod tests {
         .unwrap();
         assert!(client.inner.dispatch(frame));
         assert!(got.lock().is_empty(), "默认关闭时必须丢弃 Trace");
+    }
+
+    #[test]
+    fn app_discovery_messages_are_forwarded_to_registry_sink() {
+        use handpulse_capture_core::AppMeta;
+
+        struct CollectApps(Arc<Mutex<Vec<AppMeta>>>);
+        impl AppMetaSink for CollectApps {
+            fn send(&self, apps: Vec<AppMeta>) -> bool {
+                self.0.lock().extend(apps);
+                true
+            }
+        }
+
+        let shared = Shared::new(60);
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let client =
+            CaptureClient::with_endpoint(shared, None, unique_endpoint("appsdiscovered-sink"));
+        client.set_app_sink(Some(Arc::new(CollectApps(got.clone()))));
+        let meta = AppMeta {
+            app_id: 4,
+            exe_name: "code.exe".into(),
+            exe_path: r"C:\Apps\Code.exe".into(),
+        };
+        let frame = HelperMessage::AppsDiscovered(vec![meta.clone()])
+            .encode()
+            .unwrap();
+        assert!(
+            client.inner.dispatch(frame),
+            "AppsDiscovered 帧应被正常处理"
+        );
+        let got = got.lock();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0], meta);
     }
 
     /// 收到闭桶消息时必须立即清空 live_bucket 对应设备的同时间戳缓存，避免落库瞬间双重计数。

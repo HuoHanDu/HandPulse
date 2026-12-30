@@ -18,6 +18,7 @@
 //! - Channel 发送失败时清空订阅，采集线程继续跑；
 //! - 暂停时丢弃事件并清空 pressed，恢复后不会出现“卡住的键”。
 
+use handpulse_capture_core::AppMeta;
 pub use handpulse_capture_core::CaptureStats;
 pub use handpulse_capture_core::LiveFrame;
 pub use handpulse_capture_core::SessionKey;
@@ -36,7 +37,7 @@ use crossbeam_channel::{Sender, bounded};
 use parking_lot::Mutex;
 use tauri::ipc::Channel;
 
-use crate::capture_client::CaptureClient;
+use crate::capture_client::{AppMetaSink, CaptureClient};
 use crate::capture_mode::LaunchPolicy;
 use crate::capture_prefs::{CaptureMode, CapturePrefs, CapturePrefsState, PrefsLoad};
 use crate::storage::Db;
@@ -70,6 +71,17 @@ struct WriterTraceSink {
 impl TraceSink for WriterTraceSink {
     fn send(&self, chunk: TraceChunk) -> bool {
         self.tx.try_send(WriteMsg::Trace(chunk)).is_ok()
+    }
+}
+
+/// 前台应用元信息出口：交给 Writer 串行更新 `app_registry`。
+struct WriterAppMetaSink {
+    tx: Sender<WriteMsg>,
+}
+
+impl AppMetaSink for WriterAppMetaSink {
+    fn send(&self, apps: Vec<AppMeta>) -> bool {
+        self.tx.try_send(WriteMsg::AppsDiscovered(apps)).is_ok()
     }
 }
 
@@ -161,6 +173,11 @@ impl CaptureHandle {
 
         let bucket_sink: Option<Arc<dyn BucketSink>> =
             writer_tx.map(|tx| Arc::new(WriterBucketSink { tx }) as Arc<dyn BucketSink>);
+        let app_sink: Option<Arc<dyn AppMetaSink>> = self
+            .writer_tx
+            .lock()
+            .as_ref()
+            .map(|tx| Arc::new(WriterAppMetaSink { tx: tx.clone() }) as Arc<dyn AppMetaSink>);
         // 轨迹出口复用 Writer 通道；未开启轨迹时 helper 不会发 Trace 帧。
         let trace_sink: Option<Arc<dyn TraceSink>> = self
             .writer_tx
@@ -229,6 +246,7 @@ impl CaptureHandle {
         ) {
             Ok(client) => {
                 let client = Arc::new(client);
+                client.set_app_sink(app_sink);
                 // 轨迹开关在握手时同步给 helper；先记录本地期望状态。
                 client.set_trace_enabled_state(trace_enabled);
                 client.start();

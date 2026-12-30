@@ -4,7 +4,7 @@
 //! 帧头里的 `Kind`，两端都只通过这两个枚举收发，避免出现「kind 与 payload 对不上」。
 
 use handpulse_capture_core::{
-    CaptureStats, CurrentBucket, GamepadState, LiveFrame, PersistBucket, SessionSnapshot,
+    AppMeta, CaptureStats, CurrentBucket, GamepadState, LiveFrame, PersistBucket, SessionSnapshot,
     SessionSummary, TraceChunk,
 };
 use serde::de::DeserializeOwned;
@@ -151,6 +151,8 @@ pub enum HelperMessage {
     Summary(SessionSummary),
     /// 0.9.30：鼠标轨迹块（只在用户开启轨迹记录时发送）。
     Trace(TraceChunk),
+    /// Phase 1：新发现的前台应用元信息（首次发现时发送，路径只落 app_registry）。
+    AppsDiscovered(Vec<AppMeta>),
 }
 
 impl HelperMessage {
@@ -168,6 +170,7 @@ impl HelperMessage {
             Self::CurrentBucket(_) => Kind::CurrentBucket,
             Self::Summary(_) => Kind::SessionSummary,
             Self::Trace(_) => Kind::Trace,
+            Self::AppsDiscovered(_) => Kind::AppsDiscovered,
         }
     }
 
@@ -185,6 +188,7 @@ impl HelperMessage {
             Self::CurrentBucket(m) => encode_payload(Kind::CurrentBucket, m),
             Self::Summary(m) => encode_payload(Kind::SessionSummary, m),
             Self::Trace(m) => encode_payload(Kind::Trace, m),
+            Self::AppsDiscovered(m) => encode_payload(Kind::AppsDiscovered, m),
         }
     }
 
@@ -211,6 +215,7 @@ impl HelperMessage {
             Kind::CurrentBucket => Ok(Self::CurrentBucket(decode_payload(&frame)?)),
             Kind::SessionSummary => Ok(Self::Summary(decode_payload(&frame)?)),
             Kind::Trace => Ok(Self::Trace(decode_payload(&frame)?)),
+            Kind::AppsDiscovered => Ok(Self::AppsDiscovered(decode_payload(&frame)?)),
             other => Err(ProtocolError::UnexpectedKind(other)),
         }
     }
@@ -352,9 +357,15 @@ mod tests {
                     keys: 3,
                     clicks: 1,
                     wheel: 0,
+                    wheel_up: 0,
+                    wheel_down: 0,
                     px: 12.5,
+                    peak_speed: 640.0,
                     buttons: [1, 0, 0, 0, 0],
+                    hold_sum: vec![(5, 260)],
+                    hold_max: vec![(5, 140)],
                     key_counts: vec![(5, 2)],
+                    pad_buttons: vec![(1, 1)],
                     pair: vec![(7, 1)],
                     pair_gap: vec![(9, 1)],
                     click_grid: vec![(3, 1)],
@@ -491,6 +502,11 @@ mod tests {
         assert_roundtrip(HelperMessage::CurrentBucket(Box::new(current_bucket())));
         assert_roundtrip(HelperMessage::Summary(summary()));
         assert_roundtrip(HelperMessage::Trace(trace_chunk()));
+        assert_roundtrip(HelperMessage::AppsDiscovered(vec![AppMeta {
+            app_id: 3,
+            exe_name: "notepad.exe".into(),
+            exe_path: r"C:\Windows\System32\notepad.exe".into(),
+        }]));
     }
 
     #[test]

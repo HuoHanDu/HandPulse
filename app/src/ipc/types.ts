@@ -62,9 +62,15 @@ export interface LiveAppUsage {
   keys: number;
   clicks: number;
   wheel: number;
+  wheelUp: number;
+  wheelDown: number;
   px: number;
+  peakSpeed: number;
   buttons: number[];
+  holdSum: Array<[number, number]>;
+  holdMax: Array<[number, number]>;
   keyCounts: Array<[number, number]>;
+  padButtons: Array<[number, number]>;
   pair: Array<[number, number]>;
   pairGap: Array<[number, number]>;
   clickGrid: Array<[number, number]>;
@@ -259,28 +265,52 @@ export interface StatsData {
 
 export interface AppStat {
   name: string;
+  exePath: string | null;
   seconds: number;
   keys: number;
   clicks: number;
   wheel: number;
+  wheelUp: number;
+  wheelDown: number;
+  peakSpeed: number;
   movePx: number;
+}
+
+export interface AppSession {
+  id: number;
+  startTs: number;
+  endTs: number;
+  activeMs: number;
+  keys: number;
+  clicks: number;
+  movePx: number;
+  peakSpeed: number;
 }
 
 export interface AppDetail {
   name: string;
+  exePath: string | null;
   seconds: number;
   keys: number;
   clicks: number;
   wheel: number;
+  wheelUp: number;
+  wheelDown: number;
   movePx: number;
+  peakSpeed: number;
+  holdAvgMs: number;
+  holdMaxMs: number;
   buttons: number[];
   keyStats: KeyStat[];
   pairs: PairStat[];
+  directedPairs: PairStat[];
+  padButtons: Array<[number, number]>;
   gapHist: number[];
   adFast: number;
   adTotal: number;
   clickGrid: GridCell[];
   moveGrid: GridCell[];
+  sessions: AppSession[];
 }
 
 export interface PairStat {
@@ -359,4 +389,3 @@ export interface MonitorLayout {
   virtualHeight: number;
   monitors: MonitorRect[];
 }
-

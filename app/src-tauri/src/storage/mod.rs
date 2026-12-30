@@ -120,6 +120,7 @@ impl Db {
         };
         let mut conn = db.open_write()?;
         schema::migrate(&mut conn)?;
+        writer::ensure_app_rollups(&mut conn)?;
         let version = read_meta_u64(&conn, "data_version")?.unwrap_or(1);
         db.data_version.store(version, Ordering::Release);
         Ok(db)
@@ -283,5 +284,12 @@ pub fn purge_tx(conn: &Connection, retention_days: u32) -> Result<()> {
     conn.execute("DELETE FROM move_grid_day WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM gap_day WHERE day < ?1", [&cutoff_day])?;
     conn.execute("DELETE FROM agg_mouse_day WHERE day < ?1", [&cutoff_day])?;
+    conn.execute("DELETE FROM app_day WHERE day < ?1", [&cutoff_day])?;
+    conn.execute("DELETE FROM app_session WHERE end_ts < ?1", [cutoff_ts])?;
+    conn.execute(
+        "DELETE FROM app_registry WHERE last_seen_ts < ?1
+           AND NOT EXISTS (SELECT 1 FROM app_day d WHERE d.app_key=app_registry.app_key)",
+        [cutoff_ts],
+    )?;
     Ok(())
 }

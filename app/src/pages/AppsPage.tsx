@@ -3,141 +3,19 @@ import { useApp, type Cell, type Layer } from '../app/store';
 import { useReducedMotion } from '../app/useReducedMotion';
 import { useForegroundEnabled, writeForegroundEnabled } from '../app/foregroundSetting';
 import { loadAppDetail, loadAppStats } from '../ipc/client';
-import type { AppDetail, AppStat, LiveAppUsage, MouseExtra } from '../ipc/types';
+import type { AppDetail, AppStat, MouseExtra } from '../ipc/types';
 import { useLiveOverlay } from '../state/useLiveOverlay';
 import { KeyboardCanvas } from '../keyboard/KeyboardCanvas';
 import { Top10List } from '../keyboard/Top10List';
-import { KEYS, displayKey } from '../keyboard/layout';
+import { displayKey } from '../keyboard/layout';
 import { MouseSvg } from '../mouse/MouseSvg';
 import { ScreenGrid } from '../mouse/ScreenGrid';
 import { CollapsibleCard } from '../ui/CollapsibleCard';
 import { Segmented } from '../ui/Segmented';
+import { buildAppMouseExtra, isLockedMouseView, mergeDetail, moveKmFromPx } from './appMetrics';
 
 const GAP_LABELS = ['0–40', '40–80', '80–120', '120–200', '200–350', '350–500', '500+'];
 const BUTTON_LABELS = ['左键', '右键', '中键', '侧键1', '侧键2'];
-const PAIR_SEP = '\u0000';
-
-function mouseLabel(token: number): string {
-  return token === 104 ? '左键'
-    : token === 105 ? '右键'
-      : token === 106 ? '中键'
-        : token === 107 ? '侧键1'
-          : token === 108 ? '侧键2'
-            : `#${token}`;
-}
-
-function rawKeyLabel(id: number): string {
-  return KEYS[id]?.label ?? `#${id}`;
-}
-
-function keyLabel(id: number): string {
-  if (id >= 104) return mouseLabel(id);
-  const raw = KEYS[id]?.label;
-  return raw ? displayKey(raw) : `#${id}`;
-}
-
-function mergeDetail(base: AppDetail, live: LiveAppUsage | undefined): AppDetail {
-  if (!live) return base;
-  const seconds = base.seconds + Math.floor(live.ms / 1000);
-  const keys = base.keys + live.keys;
-  const clicks = base.clicks + live.clicks;
-  const wheel = base.wheel + live.wheel;
-  const movePx = base.movePx + live.px;
-  const buttons = base.buttons.map((n, i) => n + (live.buttons[i] || 0));
-
-  const keyCounts = new Map<number, number>();
-  const rawLabels = new Map<number, string>();
-  for (const k of base.keyStats) {
-    keyCounts.set(k.keyId, k.count);
-    rawLabels.set(k.keyId, k.label);
-  }
-  for (const [id, count] of live.keyCounts) keyCounts.set(id, (keyCounts.get(id) || 0) + count);
-  const keyStats = Array.from(keyCounts.entries())
-    .map(([keyId, count]) => ({
-      keyId,
-      label: rawLabels.get(keyId) ?? rawKeyLabel(keyId),
-      count,
-      ratio: keys ? count / keys : 0,
-      holdAvgMs: 0,
-      holdMaxMs: 0,
-      firstTs: 0,
-      lastTs: 0
-    }))
-    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
-
-  const pairMap = new Map<string, { a: string; b: string; count: number; fast: number }>();
-  for (const p of base.pairs) {
-    const a = displayKey(p.a);
-    const b = displayKey(p.b);
-    const k = `${a}${PAIR_SEP}${b}`;
-    const cur = pairMap.get(k) || { a, b, count: 0, fast: 0 };
-    cur.count += p.count;
-    cur.fast += p.fastCount;
-    pairMap.set(k, cur);
-  }
-  const liveFast = new Map<number, number>();
-  for (const [rawKey, count] of live.pairGap) {
-    const pair = Math.floor(rawKey / 8);
-    const bin = rawKey % 8;
-    if (bin <= 2) liveFast.set(pair, (liveFast.get(pair) || 0) + count);
-  }
-  for (const [pair, count] of live.pair) {
-    const a = keyLabel((pair >>> 16) & 0xffff);
-    const b = keyLabel(pair & 0xffff);
-    const k = `${a}${PAIR_SEP}${b}`;
-    const cur = pairMap.get(k) || { a, b, count: 0, fast: 0 };
-    cur.count += count;
-    cur.fast += liveFast.get(pair) || 0;
-    pairMap.set(k, cur);
-  }
-  const pairs = Array.from(pairMap.values())
-    .sort((a, b) => b.count - a.count)
-    .map(p => ({ a: p.a, b: p.b, count: p.count, fastCount: p.fast }));
-
-  const gapHist = [...base.gapHist];
-  for (const [rawKey, count] of live.pairGap) {
-    const bin = rawKey % 8;
-    if (bin < gapHist.length) gapHist[bin] += count;
-  }
-  let adFast = 0;
-  let adTotal = 0;
-  for (const p of pairs) {
-    if ((p.a === 'A' && p.b === 'D') || (p.a === 'D' && p.b === 'A')) {
-      adTotal += p.count;
-      adFast += p.fastCount;
-    }
-  }
-  const mergeGrid = (baseCells: AppDetail['clickGrid'], liveCells: Array<[number, number]>) => {
-    const m = new Map<string, number>();
-    for (const c of baseCells) m.set(`${c.x},${c.y}`, c.v);
-    for (const [cell, count] of liveCells) {
-      const x = cell % 32;
-      const y = Math.floor(cell / 32);
-      const k = `${x},${y}`;
-      m.set(k, (m.get(k) || 0) + count);
-    }
-    return Array.from(m.entries()).map(([k, v]) => {
-      const [x, y] = k.split(',').map(Number);
-      return { x, y, v };
-    });
-  };
-  return {
-    ...base,
-    seconds,
-    keys,
-    clicks,
-    wheel,
-    movePx,
-    buttons,
-    keyStats,
-    pairs,
-    gapHist,
-    adFast,
-    adTotal,
-    clickGrid: mergeGrid(base.clickGrid, live.clickGrid),
-    moveGrid: mergeGrid(base.moveGrid, live.moveGrid)
-  };
-}
 
 function duration(seconds: number): string {
   const h = Math.floor(seconds / 3600);
@@ -148,11 +26,6 @@ function duration(seconds: number): string {
   return `${s}s`;
 }
 
-function moveKmFromPx(px: number): number {
-  const km = (px * 2.54) / 96 / 100000;
-  return Number.isFinite(km) && km > 0 ? km : 0;
-}
-
 function formatDistance(px: number): string {
   const km = moveKmFromPx(px);
   if (km <= 0) return '0 m';
@@ -160,17 +33,6 @@ function formatDistance(px: number): string {
   const m = km * 1000;
   if (m >= 1) return `${Math.round(m)} m`;
   return `${Math.round(px)} px`;
-}
-
-function buildAppMouseExtra(detail: AppDetail): MouseExtra {
-  const [left = 0, right = 0, middle = 0, side1 = 0, side2 = 0] = detail.buttons;
-  const total = Math.max(detail.clicks, left + right + middle + side1 + side2);
-  return {
-    clicks: { left, right, middle, side1, side2, total },
-    wheel: [detail.wheel, 0],
-    peakSpeed: 0,
-    moveKm: moveKmFromPx(detail.movePx)
-  };
 }
 
 function MiniBars({ values, labels }: { values: number[]; labels: string[] }) {
@@ -190,30 +52,43 @@ function MiniBars({ values, labels }: { values: number[]; labels: string[] }) {
 
 function AppHabits({ detail }: { detail: AppDetail }) {
   const gapMax = Math.max(1, ...detail.gapHist);
-  const adRate = detail.adTotal > 0 ? Math.round((detail.adFast / detail.adTotal) * 100) : 0;
   const pairs = detail.pairs.slice(0, 6);
+  const topDirected = detail.directedPairs[0];
+  const topAlternating = detail.pairs[0];
+  const top = topDirected ?? topAlternating;
+  const hasDirection = Boolean(topDirected);
+  const topRate = top && top.count > 0 ? Math.round((top.fastCount / top.count) * 100) : 0;
   return (
     <div className="app-habits">
       <div className="app-habit-col">
-        <div className="app-kicker">快速交替 A / D</div>
-        <div className="app-habit-big mono">{detail.adFast.toLocaleString('en-US')}<span>次</span></div>
-        <div className="app-habit-hint">
-          {detail.adTotal > 0
-            ? `120ms 内 · 共 ${detail.adTotal.toLocaleString('en-US')} 次 · 占比 ${adRate}%`
-            : '该应用暂无 A/D 交替记录'}
-        </div>
-        <div className="app-meter"><i style={{ width: `${adRate}%` }} /></div>
+        <div className="app-kicker">{hasDirection ? 'Top 有向连键' : '高频交替组合'}</div>
+        {top ? (
+          <>
+            <div className="app-habit-big mono">
+              {displayKey(top.a)} <span>{hasDirection ? '→' : '↔'}</span> {displayKey(top.b)}
+            </div>
+            <div className="app-habit-hint">
+              {top.count.toLocaleString('en-US')} 次 · 120ms 内 {top.fastCount.toLocaleString('en-US')} 次 · 快速占比 {topRate}%
+            </div>
+            <div className="app-meter"><i style={{ width: `${topRate}%` }} /></div>
+            <div className="app-habit-hint">
+              {hasDirection ? '方向按实际按下顺序统计' : '历史数据未保存方向，当前显示无向组合'}
+            </div>
+          </>
+        ) : (
+          <div className="app-empty-line">该应用暂无连键记录</div>
+        )}
       </div>
 
       <div className="app-habit-col app-habit-pairs">
-        <div className="app-kicker">高频组合</div>
+        <div className="app-kicker">高频交替组合</div>
         {pairs.length ? pairs.map(p => (
           <div className="app-habit-row" key={`${p.a}:${p.b}`}>
-            <span title={`${p.a} + ${p.b}`}>{p.a} + {p.b}</span>
-            <i><b style={{ width: `${Math.max(4, Math.round((p.count / pairs[0].count) * 100))}%` }} /></i>
+            <span title={`${p.a} ↔ ${p.b}`}>{displayKey(p.a)} ↔ {displayKey(p.b)}</span>
+            <i><b style={{ width: `${Math.max(4, Math.round((p.count / Math.max(1, pairs[0].count)) * 100))}%` }} /></i>
             <em className="mono">{p.count.toLocaleString('en-US')}</em>
           </div>
-        )) : <div className="app-empty-line">暂无组合数据</div>}
+        )) : <div className="app-empty-line">暂无交替组合数据</div>}
       </div>
 
       <div className="app-habit-col">
@@ -262,14 +137,21 @@ export function AppsPage({ active }: { active: boolean }) {
         cur.keys += d.keys;
         cur.clicks += d.clicks;
         cur.wheel += d.wheel;
+        cur.wheelUp += d.wheelUp;
+        cur.wheelDown += d.wheelDown;
+        cur.peakSpeed = Math.max(cur.peakSpeed, d.peakSpeed);
         cur.movePx += d.px;
       } else if (d.ms > 0 || d.keys > 0 || d.clicks > 0 || d.wheel > 0 || d.px > 0) {
         map.set(name, {
           name,
+          exePath: null,
           seconds: Math.floor(d.ms / 1000),
           keys: d.keys,
           clicks: d.clicks,
           wheel: d.wheel,
+          wheelUp: d.wheelUp,
+          wheelDown: d.wheelDown,
+          peakSpeed: d.peakSpeed,
           movePx: d.px
         });
       }
@@ -280,6 +162,14 @@ export function AppsPage({ active }: { active: boolean }) {
   const viewDetail = useMemo(
     () => (detail ? mergeDetail(detail, live.apps.get(detail.name)) : null),
     [detail, live]
+  );
+  const mouseLocked = useMemo(
+    () => (viewDetail ? isLockedMouseView(viewDetail) : false),
+    [viewDetail]
+  );
+  const padTotal = useMemo(
+    () => (viewDetail ? viewDetail.padButtons.reduce((sum, [, count]) => sum + count, 0) : 0),
+    [viewDetail]
   );
 
   useEffect(() => {
@@ -440,9 +330,12 @@ export function AppsPage({ active }: { active: boolean }) {
             <>
               <div className="app-header-strip">
                 <div className="app-header-id">
-                  <h2 className="app-header-name mono" title={viewDetail.name}>{viewDetail.name}</h2>
+                  <h2 className="app-header-name mono" title={viewDetail.exePath ?? viewDetail.name}>{viewDetail.name}</h2>
                   <div className="app-header-tags">
                     <span className="app-tag mono">前台 {duration(viewDetail.seconds)}</span>
+                    {padTotal > 0 && (
+                      <span className="app-tag mono">手柄 {padTotal.toLocaleString('en-US')} 次</span>
+                    )}
                     {currentApp === viewDetail.name && (
                       <span className="app-tag is-live">当前活跃</span>
                     )}
@@ -513,12 +406,18 @@ export function AppsPage({ active }: { active: boolean }) {
                     </div>
                     <div className="app-mouse-readouts">
                       <div className="app-mouse-stat">
-                        <span>滚轮累计</span>
-                        <b className="mono">{viewDetail.wheel.toLocaleString('en-US')}</b>
+                        <span>滚轮上 / 下</span>
+                        <b className="mono">
+                          ↑{viewDetail.wheelUp.toLocaleString('en-US')} / ↓{viewDetail.wheelDown.toLocaleString('en-US')}
+                        </b>
                       </div>
                       <div className="app-mouse-stat">
                         <span>移动距离</span>
                         <b className="mono">{formatDistance(viewDetail.movePx)}</b>
+                      </div>
+                      <div className="app-mouse-stat">
+                        <span>峰值速度</span>
+                        <b className="mono">{Math.round(viewDetail.peakSpeed).toLocaleString('en-US')} px/s</b>
                       </div>
                       <div className="app-mouse-stat">
                         <span>双侧键</span>
@@ -526,6 +425,11 @@ export function AppsPage({ active }: { active: boolean }) {
                           {((viewDetail.buttons[3] || 0) + (viewDetail.buttons[4] || 0)).toLocaleString('en-US')}
                         </b>
                       </div>
+                      {mouseLocked && (
+                        <div className="app-lock-inline" role="status">
+                          检测到锁鼠视角应用，空间热力图已折叠
+                        </div>
+                      )}
                     </div>
                   </div>
                 </section>
@@ -548,6 +452,7 @@ export function AppsPage({ active }: { active: boolean }) {
                       empty={state.empty || !viewDetail.keys}
                       viewReset={false}
                       onPick={() => {}}
+                      showHolds
                     />
                   ) : (
                     <div className="app-empty-line">
@@ -560,7 +465,7 @@ export function AppsPage({ active }: { active: boolean }) {
 
                 <CollapsibleCard
                   title="操作习惯"
-                  subtitle="该应用下的高频键对"
+                  subtitle="该应用下的有向连键与高频交替组合"
                   badge={viewDetail.pairs.length ? `${viewDetail.pairs.length} 组` : undefined}
                   storageKey="hp.apps.patterns"
                   defaultOpen={false}
@@ -571,7 +476,7 @@ export function AppsPage({ active }: { active: boolean }) {
 
                 <CollapsibleCard
                   title="鼠标屏幕热力图"
-                  subtitle="窗口内相对位置"
+                  subtitle={mouseLocked ? '检测到锁鼠视角应用，空间热力图已折叠' : '窗口内相对位置'}
                   storageKey="hp.apps.mousegrid"
                   defaultOpen={false}
                   className="app-mousegrid-card"
@@ -591,22 +496,33 @@ export function AppsPage({ active }: { active: boolean }) {
                   )}
                 >
                   <div className="app-mouse-body">
-                    <div className="app-mouse-grid">
-                      <ScreenGrid
-                        cells={mouseLayer === 'clicks' ? viewDetail.clickGrid : viewDetail.moveGrid}
-                        factor={1}
-                        layer={mouseLayer}
-                        empty={state.empty}
-                        cell={mouseCell}
-                        onHover={setMouseCell}
-                        onSelect={setMouseCell}
-                      />
-                    </div>
+                    {mouseLocked ? (
+                      <div className="app-lock-hint" role="status">
+                        <b>检测到锁鼠视角应用，空间热力图已折叠</b>
+                        <span>
+                          优先关注按键构成与移动速度：峰值 {Math.round(viewDetail.peakSpeed).toLocaleString('en-US')} px/s · 移动 {formatDistance(viewDetail.movePx)}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="app-mouse-grid">
+                        <ScreenGrid
+                          cells={mouseLayer === 'clicks' ? viewDetail.clickGrid : viewDetail.moveGrid}
+                          factor={1}
+                          layer={mouseLayer}
+                          empty={state.empty}
+                          cell={mouseCell}
+                          onHover={setMouseCell}
+                          onSelect={setMouseCell}
+                        />
+                      </div>
+                    )}
                     <div className="app-mouse-side">
                       <div className="app-kicker">按键分布</div>
                       <MiniBars values={viewDetail.buttons} labels={BUTTON_LABELS} />
                       <div className="app-mouse-cell mono">
-                        {mouseCell
+                        {mouseLocked
+                          ? '已折叠空间热力图，继续显示按键分布'
+                          : mouseCell
                           ? `格 (${mouseCell.x}, ${mouseCell.y}) · ${mouseCell.v.toLocaleString('en-US')} 次`
                           : '悬停或点击格子查看明细'}
                       </div>

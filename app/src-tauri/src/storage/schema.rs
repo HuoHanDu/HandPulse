@@ -5,8 +5,8 @@ use rusqlite::Connection;
 
 use super::set_meta;
 
-/// 2 = 0.9.30 鼠标轨迹（`trace_chunk`）。
-pub const SCHEMA_VERSION: u32 = 2;
+/// 3 = Phase 1 前台应用路径注册表、日预聚合与会话表。
+pub const SCHEMA_VERSION: u32 = 3;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE bucket (
@@ -113,6 +113,48 @@ DROP INDEX IF EXISTS idx_trace_chunk_ts;
 CREATE INDEX IF NOT EXISTS idx_trace_chunk_end_ts ON trace_chunk(end_ts);
 "#;
 
+/// v3：应用路径元信息、应用级日预聚合（避免 7d/30d 全表解压）与连续活跃会话。
+const MIGRATION_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS app_registry (
+  app_key TEXT PRIMARY KEY,
+  exe_name TEXT NOT NULL,
+  exe_path TEXT NOT NULL DEFAULT '',
+  display_name TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT 'unknown',
+  first_seen_ts INTEGER NOT NULL,
+  last_seen_ts INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_day (
+  day TEXT NOT NULL,
+  app_key TEXT NOT NULL,
+  ms INTEGER NOT NULL,
+  keys INTEGER NOT NULL,
+  clicks INTEGER NOT NULL,
+  wheel_up INTEGER NOT NULL,
+  wheel_down INTEGER NOT NULL,
+  move_px REAL NOT NULL,
+  peak_speed REAL NOT NULL,
+  buttons_json TEXT NOT NULL,
+  pad_total INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, app_key)
+);
+CREATE INDEX IF NOT EXISTS idx_app_day_app ON app_day(app_key, day);
+
+CREATE TABLE IF NOT EXISTS app_session (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  app_key TEXT NOT NULL,
+  start_ts INTEGER NOT NULL,
+  end_ts INTEGER NOT NULL,
+  active_ms INTEGER NOT NULL,
+  keys INTEGER NOT NULL,
+  clicks INTEGER NOT NULL,
+  move_px REAL NOT NULL,
+  peak_speed REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_app_session_app_ts ON app_session(app_key, start_ts);
+"#;
+
 /// 老库补表（幂等）：v1 早期版本缺 `agg_mouse_day` / `move_grid_day`。
 const MIGRATION_REPAIR: &str = r#"
 CREATE TABLE IF NOT EXISTS agg_mouse_day (
@@ -141,7 +183,7 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             "数据库 schema 版本 {v} 高于当前程序支持的 {SCHEMA_VERSION}，请升级 HandPulse"
         ));
     }
-    // 0 → 1 建全表；1 / 2 只做幂等补齐。两条路径都落在同一个事务里，重复执行无副作用，
+    // 0 → 1 建全表；1 / 2 只做幂等补齐。所有路径都落在同一个事务里，重复执行无副作用，
     // 现有表与数据都不动（只 CREATE IF NOT EXISTS）。
     let tx = conn.transaction()?;
     if v == 0 {
@@ -149,6 +191,7 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     }
     tx.execute_batch(MIGRATION_REPAIR)?;
     tx.execute_batch(MIGRATION_V2)?;
+    tx.execute_batch(MIGRATION_V3)?;
     seed_key_def(&tx)?;
     seed_meta(&tx)?;
     // 老库的 meta.schema_version 是 1，跟随实际版本更新（read_settings 用 user_version，
@@ -229,7 +272,7 @@ mod tests {
         let mut c = mem();
         migrate(&mut c).unwrap();
         assert_eq!(user_version(&c), SCHEMA_VERSION);
-        assert_eq!(user_version(&c), 2);
+        assert_eq!(user_version(&c), 3);
         let keys: u32 = c
             .query_row("SELECT COUNT(*) FROM key_def", [], |r| r.get(0))
             .unwrap();
@@ -242,11 +285,17 @@ mod tests {
         assert!(has_table(&c, "trace_chunk"));
         assert!(!has_index(&c, "idx_trace_chunk_ts"));
         assert!(has_index(&c, "idx_trace_chunk_end_ts"));
-        assert_eq!(meta_value(&c, "schema_version"), "2");
+        assert!(has_table(&c, "app_registry"));
+        assert!(has_table(&c, "app_day"));
+        assert!(has_table(&c, "app_session"));
+        assert!(has_index(&c, "idx_app_day_app"));
+        assert!(has_index(&c, "idx_app_session_app_ts"));
+        assert_eq!(meta_value(&c, "schema_version"), "3");
         // 再次迁移 no-op
         migrate(&mut c).unwrap();
-        assert_eq!(user_version(&c), 2);
+        assert_eq!(user_version(&c), 3);
         assert!(has_table(&c, "trace_chunk"));
+        assert!(has_table(&c, "app_day"));
     }
 
     #[test]
@@ -267,11 +316,14 @@ mod tests {
         assert!(!has_table(&c, "trace_chunk"));
 
         migrate(&mut c).unwrap();
-        assert_eq!(user_version(&c), 2);
+        assert_eq!(user_version(&c), 3);
         assert!(has_table(&c, "trace_chunk"));
+        assert!(has_table(&c, "app_registry"));
+        assert!(has_table(&c, "app_day"));
+        assert!(has_table(&c, "app_session"));
         assert!(!has_index(&c, "idx_trace_chunk_ts"));
         assert!(has_index(&c, "idx_trace_chunk_end_ts"));
-        assert_eq!(meta_value(&c, "schema_version"), "2");
+        assert_eq!(meta_value(&c, "schema_version"), "3");
         // 现有数据不丢
         let (actions, payload): (i64, Vec<u8>) = c
             .query_row("SELECT actions,payload FROM bucket WHERE ts=123", [], |r| {
@@ -292,7 +344,7 @@ mod tests {
 
         // 重复迁移幂等：版本、数据、轨迹行都不变
         migrate(&mut c).unwrap();
-        assert_eq!(user_version(&c), 2);
+        assert_eq!(user_version(&c), 3);
         let trace_rows: u32 = c
             .query_row("SELECT COUNT(*) FROM trace_chunk", [], |r| r.get(0))
             .unwrap();
@@ -312,7 +364,53 @@ mod tests {
         migrate(&mut c).unwrap();
         assert!(has_table(&c, "agg_mouse_day"));
         assert!(has_table(&c, "move_grid_day"));
-        assert_eq!(user_version(&c), 2);
+        assert_eq!(user_version(&c), 3);
+    }
+
+    #[test]
+    fn migrate_v2_to_v3_keeps_history_and_is_idempotent() {
+        let mut c = mem();
+        c.execute_batch(MIGRATION_V1).unwrap();
+        c.execute_batch(MIGRATION_REPAIR).unwrap();
+        c.execute_batch(MIGRATION_V2).unwrap();
+        seed_key_def(&c).unwrap();
+        seed_meta(&c).unwrap();
+        set_meta(&c, "schema_version", "2").unwrap();
+        c.execute_batch(
+            "INSERT INTO bucket(ts,granularity,device,actions,payload)
+               VALUES(456,60,'kb',9,x'0102');
+             INSERT INTO trace_chunk(start_ts,end_ts,points) VALUES(10,20,x'03');",
+        )
+        .unwrap();
+        c.pragma_update(None, "user_version", 2).unwrap();
+        assert!(!has_table(&c, "app_day"));
+
+        migrate(&mut c).unwrap();
+        assert_eq!(user_version(&c), 3);
+        assert_eq!(meta_value(&c, "schema_version"), "3");
+        assert!(has_table(&c, "app_registry"));
+        assert!(has_table(&c, "app_day"));
+        assert!(has_table(&c, "app_session"));
+        let bucket: (i64, Vec<u8>) = c
+            .query_row("SELECT actions,payload FROM bucket WHERE ts=456", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let trace: Vec<u8> = c
+            .query_row(
+                "SELECT points FROM trace_chunk WHERE start_ts=10",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bucket, (9, vec![1, 2]));
+        assert_eq!(trace, vec![3]);
+
+        migrate(&mut c).unwrap();
+        let count: u32 = c
+            .query_row("SELECT COUNT(*) FROM bucket", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

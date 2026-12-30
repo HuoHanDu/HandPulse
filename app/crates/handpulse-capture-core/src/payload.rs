@@ -8,6 +8,21 @@ use serde::{Deserialize, Serialize};
 pub const KEY_COUNT: usize = 104;
 pub const GAP_BIN_COUNT: usize = 7;
 
+/// 采集进程发现的前台应用元信息；不包含窗口标题，也不含用户输入内容。
+///
+/// `app_id` 仅在采集 helper 进程内有效，用于把已打标的事件关联回完整路径；
+/// 主程序落库时按 `exe_name`（历史 bucket.apps 键）组织，完整路径只存在
+/// `app_registry` 表，避免每个桶 payload 重复保存路径。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppMeta {
+    pub app_id: u32,
+    /// 小写 exe basename（与历史 bucket.apps 键一致）。
+    pub exe_name: String,
+    /// 完整进程镜像路径；仅在前台统计开启且非敏感/忽略进程时登记。
+    pub exe_path: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppUsage {
@@ -15,13 +30,32 @@ pub struct AppUsage {
     pub keys: u64,
     pub clicks: u64,
     pub wheel: u64,
+    /// 滚轮上/下分项；旧数据只有 `wheel` 时为 0，读取侧用 `wheel - up - down` 兼容。
+    #[serde(default)]
+    pub wheel_up: u64,
+    #[serde(default)]
+    pub wheel_down: u64,
     pub px: f64,
+    /// 100ms 窗口峰值速度（px/s）。
+    #[serde(default)]
+    pub peak_speed: f64,
     #[serde(default)]
     pub buttons: [u64; 5],
+    /// 单键按住时长累计与最大值（毫秒）；键抬起时归因到按下时的应用。
+    #[serde(default)]
+    pub hold_sum: BTreeMap<u16, u64>,
+    #[serde(default)]
+    pub hold_max: BTreeMap<u16, u64>,
     #[serde(default)]
     pub key_counts: BTreeMap<u16, u32>,
+    /// 手柄标准 17 键按下次数。
+    #[serde(default)]
+    pub pad_buttons: BTreeMap<u8, u32>,
     #[serde(default)]
     pub pair: BTreeMap<u32, u32>,
+    /// 有向相邻输入对：`(prev_token << 16) | cur_token`。
+    #[serde(default)]
+    pub directed_pair: BTreeMap<u32, u32>,
     #[serde(default)]
     pub pair_gap: BTreeMap<u64, u32>,
     /// 窗口客户区归一化到 32×18 的点击格；index = y*32+x。
@@ -30,6 +64,59 @@ pub struct AppUsage {
     /// 窗口客户区归一化到 32×18 的移动采样格；index = y*32+x。
     #[serde(default)]
     pub move_grid: BTreeMap<u16, u32>,
+}
+
+impl AppUsage {
+    /// 合并另一段时间/另一个不完整桶的应用统计。
+    pub fn merge(&mut self, other: &Self) {
+        self.ms = self.ms.saturating_add(other.ms);
+        self.keys = self.keys.saturating_add(other.keys);
+        self.clicks = self.clicks.saturating_add(other.clicks);
+        self.wheel = self.wheel.saturating_add(other.wheel);
+        self.wheel_up = self.wheel_up.saturating_add(other.wheel_up);
+        self.wheel_down = self.wheel_down.saturating_add(other.wheel_down);
+        self.px += other.px;
+        self.peak_speed = self.peak_speed.max(other.peak_speed);
+        for (i, count) in other.buttons.iter().enumerate() {
+            self.buttons[i] = self.buttons[i].saturating_add(*count);
+        }
+        for (id, hold) in &other.hold_sum {
+            let entry = self.hold_sum.entry(*id).or_default();
+            *entry = entry.saturating_add(*hold);
+        }
+        for (id, hold) in &other.hold_max {
+            let entry = self.hold_max.entry(*id).or_default();
+            *entry = (*entry).max(*hold);
+        }
+        for (id, count) in &other.key_counts {
+            let entry = self.key_counts.entry(*id).or_default();
+            *entry = entry.saturating_add(*count);
+        }
+        for (id, count) in &other.pad_buttons {
+            let entry = self.pad_buttons.entry(*id).or_default();
+            *entry = entry.saturating_add(*count);
+        }
+        for (pair, count) in &other.pair {
+            let entry = self.pair.entry(*pair).or_default();
+            *entry = entry.saturating_add(*count);
+        }
+        for (pair, count) in &other.directed_pair {
+            let entry = self.directed_pair.entry(*pair).or_default();
+            *entry = entry.saturating_add(*count);
+        }
+        for (key, count) in &other.pair_gap {
+            let entry = self.pair_gap.entry(*key).or_default();
+            *entry = entry.saturating_add(*count);
+        }
+        for (cell, count) in &other.click_grid {
+            let entry = self.click_grid.entry(*cell).or_default();
+            *entry = entry.saturating_add(*count);
+        }
+        for (cell, count) in &other.move_grid {
+            let entry = self.move_grid.entry(*cell).or_default();
+            *entry = entry.saturating_add(*count);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -143,29 +230,7 @@ impl KbPayload {
         }
         for (name, usage) in &other.apps {
             let entry = self.apps.entry(name.clone()).or_default();
-            entry.ms = entry.ms.saturating_add(usage.ms);
-            entry.keys = entry.keys.saturating_add(usage.keys);
-            entry.clicks = entry.clicks.saturating_add(usage.clicks);
-            entry.wheel = entry.wheel.saturating_add(usage.wheel);
-            entry.px += usage.px;
-            for (i, count) in usage.buttons.iter().enumerate() {
-                entry.buttons[i] = entry.buttons[i].saturating_add(*count);
-            }
-            for (key, count) in &usage.key_counts {
-                *entry.key_counts.entry(*key).or_default() += *count;
-            }
-            for (pair, count) in &usage.pair {
-                *entry.pair.entry(*pair).or_default() += *count;
-            }
-            for (key, count) in &usage.pair_gap {
-                *entry.pair_gap.entry(*key).or_default() += *count;
-            }
-            for (cell, count) in &usage.click_grid {
-                *entry.click_grid.entry(*cell).or_default() += *count;
-            }
-            for (cell, count) in &usage.move_grid {
-                *entry.move_grid.entry(*cell).or_default() += *count;
-            }
+            entry.merge(usage);
         }
     }
 }
@@ -298,4 +363,51 @@ pub fn decode<T: for<'de> Deserialize<'de>>(blob: &[u8]) -> Result<T> {
         anyhow::bail!("payload zstd 解压体积超过上限（>{MAX_DECODED_PAYLOAD_BYTES} 字节）");
     }
     serde_json::from_slice(&json).context("payload JSON 反序列化失败")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_usage_new_fields_roundtrip_and_merge() {
+        let mut left = AppUsage {
+            ms: 1000,
+            keys: 2,
+            wheel: 3,
+            wheel_up: 2,
+            wheel_down: 1,
+            peak_speed: 120.5,
+            ..Default::default()
+        };
+        left.hold_sum.insert(30, 150);
+        left.hold_max.insert(30, 150);
+        left.pad_buttons.insert(0, 1);
+        left.directed_pair.insert((1 << 16) | 2, 1);
+
+        let blob = encode(&left).unwrap();
+        let decoded: AppUsage = decode(&blob).unwrap();
+        assert_eq!(decoded, left);
+
+        let mut right = AppUsage {
+            wheel: 4,
+            wheel_up: 1,
+            wheel_down: 3,
+            peak_speed: 300.0,
+            ..Default::default()
+        };
+        right.hold_sum.insert(30, 50);
+        right.hold_max.insert(30, 70);
+        right.pad_buttons.insert(0, 2);
+        right.directed_pair.insert((1 << 16) | 2, 2);
+        left.merge(&right);
+        assert_eq!(left.wheel, 7);
+        assert_eq!(left.wheel_up, 3);
+        assert_eq!(left.wheel_down, 4);
+        assert_eq!(left.peak_speed, 300.0);
+        assert_eq!(left.hold_sum[&30], 200);
+        assert_eq!(left.hold_max[&30], 150);
+        assert_eq!(left.pad_buttons[&0], 3);
+        assert_eq!(left.directed_pair[&((1 << 16) | 2)], 3);
+    }
 }

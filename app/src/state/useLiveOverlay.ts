@@ -42,13 +42,24 @@ export function emptyOverlay(): LiveOverlay {
 }
 
 function emptyApp(): LiveAppUsage {
-  return { ms: 0, keys: 0, clicks: 0, wheel: 0, px: 0, buttons: [0, 0, 0, 0, 0], keyCounts: [], pair: [], pairGap: [], clickGrid: [], moveGrid: [] };
+  return {
+    ms: 0, keys: 0, clicks: 0, wheel: 0, wheelUp: 0, wheelDown: 0, px: 0, peakSpeed: 0,
+    buttons: [0, 0, 0, 0, 0], holdSum: [], holdMax: [], keyCounts: [], padButtons: [],
+    pair: [], pairGap: [], clickGrid: [], moveGrid: []
+  };
 }
 
 function mergePairs(a: Array<[number, number]>, b: Array<[number, number]>): Array<[number, number]> {
   if (!b.length) return a;
   const m = new Map(a);
   for (const [k, v] of b) m.set(k, (m.get(k) || 0) + v);
+  return Array.from(m.entries());
+}
+
+function mergeMaxPairs(a: Array<[number, number]>, b: Array<[number, number]>): Array<[number, number]> {
+  if (!b.length) return a;
+  const m = new Map(a);
+  for (const [k, v] of b) m.set(k, Math.max(m.get(k) || 0, v));
   return Array.from(m.entries());
 }
 
@@ -60,9 +71,15 @@ function mergeApp(a: LiveAppUsage, b: LiveAppUsage): LiveAppUsage {
     keys: a.keys + b.keys,
     clicks: a.clicks + b.clicks,
     wheel: a.wheel + b.wheel,
+    wheelUp: a.wheelUp + b.wheelUp,
+    wheelDown: a.wheelDown + b.wheelDown,
     px: a.px + b.px,
+    peakSpeed: Math.max(a.peakSpeed, b.peakSpeed),
     buttons,
+    holdSum: mergePairs(a.holdSum, b.holdSum),
+    holdMax: mergeMaxPairs(a.holdMax, b.holdMax),
     keyCounts: mergePairs(a.keyCounts, b.keyCounts),
+    padButtons: mergePairs(a.padButtons, b.padButtons),
     pair: mergePairs(a.pair, b.pair),
     pairGap: mergePairs(a.pairGap, b.pairGap),
     clickGrid: mergePairs(a.clickGrid, b.clickGrid),

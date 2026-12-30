@@ -132,11 +132,7 @@ fn extend_capped(target: &mut Vec<(u8, u8)>, extra: Vec<(u8, u8)>, cap: usize) {
     target.extend(extra.into_iter().take(remaining));
 }
 
-fn extend_trace_capped(
-    target: &mut Vec<(i64, i32, i32)>,
-    extra: Vec<(i64, i32, i32)>,
-    cap: usize,
-) {
+fn extend_trace_capped(target: &mut Vec<(i64, i32, i32)>, extra: Vec<(i64, i32, i32)>, cap: usize) {
     if extra.is_empty() {
         return;
     }

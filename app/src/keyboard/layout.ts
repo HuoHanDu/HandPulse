@@ -1,4 +1,4 @@
-import { HP, KEY_LABEL } from '../mock/mock';
+import { HP, KEY_LABEL } from '../mock/mock.ts';
 
 export interface KeyDef {
   id: string;

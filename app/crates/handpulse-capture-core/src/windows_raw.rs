@@ -625,7 +625,12 @@ fn send(
     blocked: bool,
 ) {
     use crossbeam_channel::TrySendError;
-    match tx.try_send(CapturedEvent::new(ev, blocked)) {
+    let app_id = if blocked {
+        0
+    } else {
+        super::foreground::current_app_id()
+    };
+    match tx.try_send(CapturedEvent::with_app(ev, blocked, app_id)) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) => {
             shared.dropped.fetch_add(1, Ordering::Relaxed);

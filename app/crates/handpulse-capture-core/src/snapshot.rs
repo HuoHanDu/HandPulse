@@ -12,9 +12,21 @@ pub struct LiveAppUsage {
     pub keys: u64,
     pub clicks: u64,
     pub wheel: u64,
+    #[serde(default)]
+    pub wheel_up: u64,
+    #[serde(default)]
+    pub wheel_down: u64,
     pub px: f64,
+    #[serde(default)]
+    pub peak_speed: f64,
     pub buttons: [u32; 5],
+    #[serde(default)]
+    pub hold_sum: Vec<(u16, u64)>,
+    #[serde(default)]
+    pub hold_max: Vec<(u16, u64)>,
     pub key_counts: Vec<(u16, u32)>,
+    #[serde(default)]
+    pub pad_buttons: Vec<(u8, u32)>,
     pub pair: Vec<(u32, u32)>,
     pub pair_gap: Vec<(u64, u32)>,
     pub click_grid: Vec<(u16, u32)>,

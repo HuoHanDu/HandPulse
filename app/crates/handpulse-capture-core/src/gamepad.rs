@@ -183,12 +183,13 @@ pub fn run(shared: Arc<Shared>, tx: crossbeam_channel::Sender<CapturedEvent>) {
                         if let Ok(mut counts) = session_counts().lock() {
                             counts[i] = counts[i].saturating_add(1);
                         }
-                        let _ = tx.try_send(CapturedEvent::new(
+                        let _ = tx.try_send(CapturedEvent::with_app(
                             RawEvent::PadButton {
                                 index: i as u8,
                                 at: Instant::now(),
                             },
                             false,
+                            super::foreground::current_app_id(),
                         ));
                     }
                 }

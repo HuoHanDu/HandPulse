@@ -44,8 +44,13 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     let blocked = HOOK_SHARED
                         .get()
                         .is_some_and(|shared| shared.input_blocked());
+                    let app_id = if blocked {
+                        0
+                    } else {
+                        super::foreground::current_app_id()
+                    };
                     let send = |ev: RawEvent| {
-                        let _ = tx.try_send(CapturedEvent::new(ev, blocked));
+                        let _ = tx.try_send(CapturedEvent::with_app(ev, blocked, app_id));
                     };
                     match msg {
                         WM_LBUTTONDOWN => {

@@ -57,7 +57,12 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 let blocked = HOOK_SHARED
                     .get()
                     .is_some_and(|shared| shared.input_blocked());
-                let _ = tx.try_send(CapturedEvent::new(
+                let app_id = if blocked {
+                    0
+                } else {
+                    super::foreground::current_app_id()
+                };
+                let _ = tx.try_send(CapturedEvent::with_app(
                     RawEvent::Key {
                         key_id,
                         down,
@@ -65,6 +70,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                         unmapped: key_id.is_none().then_some(scan),
                     },
                     blocked,
+                    app_id,
                 ));
             }
         }

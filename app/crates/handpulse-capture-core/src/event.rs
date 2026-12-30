@@ -59,21 +59,33 @@ pub struct CapturedEvent {
     pub event: RawEvent,
     /// 事件到达瞬间是否处于暂停或敏感前台。
     pub blocked: bool,
+    /// 事件到达瞬间的前台应用注册表 id；`0` 表示统计关闭、敏感/暂停或未识别。
+    pub app_id: u32,
 }
 
 impl CapturedEvent {
     #[inline]
     pub fn new(event: RawEvent, blocked: bool) -> Self {
-        Self { event, blocked }
+        Self {
+            event,
+            blocked,
+            app_id: 0,
+        }
+    }
+
+    #[inline]
+    pub fn with_app(event: RawEvent, blocked: bool, app_id: u32) -> Self {
+        Self {
+            event,
+            blocked,
+            app_id: if blocked { 0 } else { app_id },
+        }
     }
 }
 
 impl From<RawEvent> for CapturedEvent {
     fn from(event: RawEvent) -> Self {
-        Self {
-            event,
-            blocked: false,
-        }
+        Self::new(event, false)
     }
 }
 
@@ -83,4 +95,19 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captured_event_carries_app_id_and_blocked_forces_zero() {
+        let ev = RawEvent::AbsoluteMove { at: Instant::now() };
+        assert_eq!(CapturedEvent::new(ev, false).app_id, 0);
+        assert_eq!(CapturedEvent::with_app(ev, false, 7).app_id, 7);
+        let blocked = CapturedEvent::with_app(ev, true, 7);
+        assert!(blocked.blocked);
+        assert_eq!(blocked.app_id, 0);
+    }
 }

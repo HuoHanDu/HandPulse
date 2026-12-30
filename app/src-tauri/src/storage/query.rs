@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Timelike};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
 use super::Db;
@@ -104,30 +104,56 @@ pub struct MouseStats {
 #[serde(rename_all = "camelCase")]
 pub struct AppStat {
     pub name: String,
+    pub exe_path: Option<String>,
     pub seconds: u64,
     pub keys: u64,
     pub clicks: u64,
     pub wheel: u64,
+    pub wheel_up: u64,
+    pub wheel_down: u64,
+    pub peak_speed: f64,
     pub move_px: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSessionStat {
+    pub id: i64,
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub active_ms: u64,
+    pub keys: u64,
+    pub clicks: u64,
+    pub move_px: f64,
+    pub peak_speed: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppDetail {
     pub name: String,
+    pub exe_path: Option<String>,
     pub seconds: u64,
     pub keys: u64,
     pub clicks: u64,
     pub wheel: u64,
+    pub wheel_up: u64,
+    pub wheel_down: u64,
     pub move_px: f64,
+    pub peak_speed: f64,
+    pub hold_avg_ms: u64,
+    pub hold_max_ms: u64,
     pub buttons: [u64; 5],
     pub key_stats: Vec<KeyStat>,
     pub pairs: Vec<PairStat>,
+    pub directed_pairs: Vec<PairStat>,
+    pub pad_buttons: Vec<(u8, u32)>,
     pub gap_hist: Vec<u32>,
     pub ad_fast: u32,
     pub ad_total: u32,
     pub click_grid: Vec<GridCell>,
     pub move_grid: Vec<GridCell>,
+    pub sessions: Vec<AppSessionStat>,
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -1684,33 +1710,12 @@ fn parse_day(day: &str) -> i64 {
 pub fn app_detail(db: &Db, range: Range, app_name: &str, live: &LiveSnapshot) -> Result<AppDetail> {
     let conn = db.open_read()?;
     let labels = key_labels(&conn)?;
+    let app_key = app_name.to_lowercase();
     let mut agg = AppUsage::default();
 
     let mut add_payload = |p: &KbPayload| {
-        if let Some(usage) = p.apps.get(app_name) {
-            agg.ms = agg.ms.saturating_add(usage.ms);
-            agg.keys = agg.keys.saturating_add(usage.keys);
-            agg.clicks = agg.clicks.saturating_add(usage.clicks);
-            agg.wheel = agg.wheel.saturating_add(usage.wheel);
-            agg.px += usage.px;
-            for (i, count) in usage.buttons.iter().enumerate() {
-                agg.buttons[i] = agg.buttons[i].saturating_add(*count);
-            }
-            for (key, count) in &usage.key_counts {
-                *agg.key_counts.entry(*key).or_default() += *count;
-            }
-            for (pair, count) in &usage.pair {
-                *agg.pair.entry(*pair).or_default() += *count;
-            }
-            for (key, count) in &usage.pair_gap {
-                *agg.pair_gap.entry(*key).or_default() += *count;
-            }
-            for (cell, count) in &usage.click_grid {
-                *agg.click_grid.entry(*cell).or_default() += *count;
-            }
-            for (cell, count) in &usage.move_grid {
-                *agg.move_grid.entry(*cell).or_default() += *count;
-            }
+        if let Some(usage) = p.apps.get(&app_key).or_else(|| p.apps.get(app_name)) {
+            agg.merge(usage);
         }
     };
 
@@ -1732,22 +1737,35 @@ pub fn app_detail(db: &Db, range: Range, app_name: &str, live: &LiveSnapshot) ->
         }
     }
 
+    let exe_path: Option<String> = conn
+        .query_row(
+            "SELECT exe_path FROM app_registry WHERE app_key=?1",
+            [&app_key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .filter(|p| !p.is_empty());
+
     let total_keys = agg.keys.max(1) as f64;
     let mut key_stats: Vec<KeyStat> = agg
         .key_counts
         .iter()
-        .map(|(key_id, count)| KeyStat {
-            key_id: *key_id,
-            label: labels
-                .get(key_id)
-                .cloned()
-                .unwrap_or_else(|| format!("#{key_id}")),
-            count: *count as u64,
-            ratio: *count as f64 / total_keys,
-            hold_avg_ms: 0,
-            hold_max_ms: 0,
-            first_ts: 0,
-            last_ts: 0,
+        .map(|(key_id, count)| {
+            let count_u64 = *count as u64;
+            let hold_sum = agg.hold_sum.get(key_id).copied().unwrap_or(0);
+            KeyStat {
+                key_id: *key_id,
+                label: labels
+                    .get(key_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("#{key_id}")),
+                count: count_u64,
+                ratio: *count as f64 / total_keys,
+                hold_avg_ms: hold_sum.checked_div(count_u64).unwrap_or(0),
+                hold_max_ms: agg.hold_max.get(key_id).copied().unwrap_or(0),
+                first_ts: 0,
+                last_ts: 0,
+            }
         })
         .collect();
     key_stats.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
@@ -1774,6 +1792,36 @@ pub fn app_detail(db: &Db, range: Range, app_name: &str, live: &LiveSnapshot) ->
         })
         .collect();
     pairs.sort_by_key(|p| std::cmp::Reverse(p.count));
+
+    let mut directed_pairs: Vec<PairStat> = agg
+        .directed_pair
+        .iter()
+        .map(|(pair, count)| {
+            let a = ((pair >> 16) & 0xffff) as u16;
+            let b = (pair & 0xffff) as u16;
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let unordered = ((lo as u32) << 16) | hi as u32;
+            let fast = (0..=2u64)
+                .map(|bin| {
+                    *agg.pair_gap
+                        .get(&((unordered as u64) << 3 | bin))
+                        .unwrap_or(&0) as u64
+                })
+                .sum();
+            PairStat {
+                a: token_label(a, &labels),
+                b: token_label(b, &labels),
+                count: *count as u64,
+                fast_count: fast,
+            }
+        })
+        .collect();
+    directed_pairs.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.a.cmp(&b.a))
+            .then_with(|| a.b.cmp(&b.b))
+    });
 
     let mut gap_hist = vec![0u32; GAP_BIN_COUNT];
     for (key, count) in &agg.pair_gap {
@@ -1803,50 +1851,147 @@ pub fn app_detail(db: &Db, range: Range, app_name: &str, live: &LiveSnapshot) ->
             .collect()
     };
 
+    let hold_total_sum: u64 = agg.hold_sum.values().sum();
+    let hold_total_n: u64 = agg
+        .hold_sum
+        .keys()
+        .map(|key| agg.key_counts.get(key).copied().unwrap_or(0) as u64)
+        .sum();
+    let hold_max_ms = agg.hold_max.values().copied().max().unwrap_or(0);
+    let pad_buttons: Vec<(u8, u32)> = agg.pad_buttons.into_iter().collect();
+
+    let mut sessions = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id,start_ts,end_ts,active_ms,keys,clicks,move_px,peak_speed
+             FROM app_session WHERE app_key=?1
+             ORDER BY start_ts DESC, id DESC LIMIT 20",
+        )?;
+        let rows = stmt.query_map([&app_key], |r| {
+            Ok(AppSessionStat {
+                id: r.get(0)?,
+                start_ts: r.get(1)?,
+                end_ts: r.get(2)?,
+                active_ms: r.get::<_, i64>(3)?.max(0) as u64,
+                keys: r.get::<_, i64>(4)?.max(0) as u64,
+                clicks: r.get::<_, i64>(5)?.max(0) as u64,
+                move_px: r.get(6)?,
+                peak_speed: r.get(7)?,
+            })
+        })?;
+        for row in rows {
+            sessions.push(row?);
+        }
+    }
+
     Ok(AppDetail {
         name: app_name.to_string(),
+        exe_path,
         seconds: agg.ms / 1000,
         keys: agg.keys,
         clicks: agg.clicks,
         wheel: agg.wheel,
+        wheel_up: agg.wheel_up,
+        wheel_down: agg.wheel_down,
         move_px: agg.px,
+        peak_speed: agg.peak_speed,
+        hold_avg_ms: hold_total_sum.checked_div(hold_total_n).unwrap_or(0),
+        hold_max_ms,
         buttons: agg.buttons,
         key_stats,
         pairs,
+        directed_pairs,
+        pad_buttons,
         gap_hist,
         ad_fast,
         ad_total,
         click_grid: to_grid(&agg.click_grid),
         move_grid: to_grid(&agg.move_grid),
+        sessions,
     })
 }
 
 pub fn app_stats(db: &Db, range: Range, live: &LiveSnapshot) -> Result<Vec<AppStat>> {
     let conn = db.open_read()?;
-    let mut agg: HashMap<String, (u64, AppStat)> = HashMap::new();
+    let mut registry: HashMap<String, (String, Option<String>)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT app_key,exe_name,exe_path FROM app_registry")?;
+        let rows = stmt.query_map([], |r| {
+            let key: String = r.get(0)?;
+            let name: String = r.get(1)?;
+            let path: String = r.get(2)?;
+            Ok((
+                key.to_lowercase(),
+                (name, (!path.is_empty()).then_some(path)),
+            ))
+        })?;
+        for row in rows {
+            let (key, meta) = row?;
+            registry.insert(key, meta);
+        }
+    }
+    let mut agg: HashMap<String, AppUsage> = HashMap::new();
 
-    let mut add = |p: &KbPayload| {
+    let add = |agg: &mut HashMap<String, AppUsage>, p: &KbPayload| {
         for (name, usage) in &p.apps {
-            let (ms, entry) = agg.entry(name.clone()).or_insert_with(|| {
-                (
-                    0,
-                    AppStat {
-                        name: name.clone(),
-                        ..AppStat::default()
-                    },
-                )
-            });
-            *ms = ms.saturating_add(usage.ms);
-            entry.keys += usage.keys;
-            entry.clicks += usage.clicks;
-            entry.wheel += usage.wheel;
-            entry.move_px += usage.px;
+            let key = name.to_lowercase();
+            agg.entry(key).or_default().merge(usage);
         }
     };
 
     if range == Range::Session {
         if let Some(cur) = current_bucket(live) {
-            add(&cur.kb);
+            add(&mut agg, &cur.kb);
+        }
+    } else if matches!(range, Range::Week | Range::Month) {
+        // 7d/30d 优先读 app_day，避免在全量 bucket payload 上做 zstd/JSON 解压。
+        let b = bounds(range)?;
+        let mut stmt = conn.prepare(
+            "SELECT app_key,
+                    COALESCE(SUM(ms),0),
+                    COALESCE(SUM(keys),0),
+                    COALESCE(SUM(clicks),0),
+                    COALESCE(SUM(wheel_up),0),
+                    COALESCE(SUM(wheel_down),0),
+                    COALESCE(SUM(move_px),0),
+                    COALESCE(MAX(peak_speed),0)
+             FROM app_day WHERE day>=?1 AND day<=?2
+             GROUP BY app_key",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![b.start_day, b.end_day], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, f64>(6)?,
+                r.get::<_, f64>(7)?,
+            ))
+        })?;
+        for row in rows {
+            let (key, ms, keys, clicks, wheel_up, wheel_down, move_px, peak_speed) = row?;
+            let up = wheel_up.max(0) as u64;
+            let down = wheel_down.max(0) as u64;
+            agg.insert(
+                key.to_lowercase(),
+                AppUsage {
+                    ms: ms.max(0) as u64,
+                    keys: keys.max(0) as u64,
+                    clicks: clicks.max(0) as u64,
+                    wheel: up.saturating_add(down),
+                    wheel_up: up,
+                    wheel_down: down,
+                    px: move_px,
+                    peak_speed,
+                    ..AppUsage::default()
+                },
+            );
+        }
+        // 当天尚未关闭的当前桶不在 app_day 中，补上这最后一段实时增量。
+        if let Some(cur) = current_bucket(live).filter(|c| in_range_current(c, &b)) {
+            add(&mut agg, &cur.kb);
         }
     } else {
         let b = bounds(range)?;
@@ -1855,22 +2000,35 @@ pub fn app_stats(db: &Db, range: Range, live: &LiveSnapshot) -> Result<Vec<AppSt
         let rows = stmt.query_map([b.start_ts, b.end_ts], |r| r.get::<_, Vec<u8>>(0))?;
         for row in rows {
             let p: KbPayload = decode(&row?)?;
-            add(&p);
+            add(&mut agg, &p);
         }
         if let Some(cur) = current_bucket(live).filter(|c| in_range_current(c, &b)) {
-            add(&cur.kb);
+            add(&mut agg, &cur.kb);
         }
     }
 
     let mut out: Vec<AppStat> = agg
-        .into_values()
-        .map(|(ms, mut stat)| {
-            stat.seconds = ms / 1000;
-            stat
+        .into_iter()
+        .map(|(key, usage)| {
+            let (name, exe_path) = registry
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| (key.clone(), None));
+            AppStat {
+                name,
+                exe_path,
+                seconds: usage.ms / 1000,
+                keys: usage.keys,
+                clicks: usage.clicks,
+                wheel: usage.wheel,
+                wheel_up: usage.wheel_up,
+                wheel_down: usage.wheel_down,
+                peak_speed: usage.peak_speed,
+                move_px: usage.px,
+            }
         })
         .collect();
     out.sort_by(|a, b| b.seconds.cmp(&a.seconds).then_with(|| a.name.cmp(&b.name)));
-    out.truncate(12);
     Ok(out)
 }
 
@@ -2143,12 +2301,22 @@ mod tests {
             keys: 3,
             clicks: 4,
             wheel: 2,
+            wheel_up: 1,
+            wheel_down: 1,
             px: 500.0,
+            peak_speed: 777.0,
             buttons: [3, 1, 0, 0, 0],
             ..Default::default()
         };
         usage.key_counts.insert(a, 2);
         usage.key_counts.insert(d, 1);
+        usage.hold_sum.insert(a, 300);
+        usage.hold_sum.insert(d, 100);
+        usage.hold_max.insert(a, 200);
+        usage.hold_max.insert(d, 100);
+        usage.pad_buttons.insert(2, 5);
+        let directed = ((d as u32) << 16) | a as u32;
+        usage.directed_pair.insert(directed, 1);
         usage.pair.insert(pair, 3);
         usage.pair_gap.insert(((pair as u64) << 3) | 1, 2);
         usage.pair_gap.insert(((pair as u64) << 3) | 3, 1);
@@ -2159,21 +2327,43 @@ mod tests {
             ..Default::default()
         };
         kb.apps.insert("game.exe".into(), usage);
+        let mut conn = db.open_write().unwrap();
         apply_bucket(
-            &mut db.open_write().unwrap(),
+            &mut conn,
             &PersistBucket::new(ts, 60, Device::Kb, 7, encode(&kb).unwrap()),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE app_registry SET exe_path=?1 WHERE app_key='game.exe'",
+            [r"C:\Games\Game.exe"],
         )
         .unwrap();
         let detail = app_detail(&db, Range::Today, "game.exe", &LiveSnapshot::default()).unwrap();
         assert_eq!(detail.seconds, 120);
+        assert_eq!(detail.exe_path.as_deref(), Some(r"C:\Games\Game.exe"));
         assert_eq!(detail.keys, 3);
         assert_eq!(detail.clicks, 4);
+        assert_eq!((detail.wheel_up, detail.wheel_down), (1, 1));
+        assert_eq!(detail.peak_speed, 777.0);
         assert_eq!(detail.buttons, [3, 1, 0, 0, 0]);
         assert_eq!(detail.key_stats.len(), 2);
         assert_eq!(detail.key_stats[0].count, 2);
+        assert_eq!(detail.key_stats[0].hold_avg_ms, 150);
+        assert_eq!(detail.key_stats[0].hold_max_ms, 200);
+        assert_eq!(detail.key_stats[1].hold_avg_ms, 100);
+        assert_eq!(detail.hold_avg_ms, 133);
+        assert_eq!(detail.hold_max_ms, 200);
+        assert_eq!(detail.pad_buttons, vec![(2, 5)]);
         assert_eq!(detail.pairs.len(), 1);
         assert_eq!(detail.pairs[0].count, 3);
         assert_eq!(detail.pairs[0].fast_count, 2);
+        assert_eq!(detail.directed_pairs.len(), 1);
+        assert_eq!(detail.directed_pairs[0].a, "D");
+        assert_eq!(detail.directed_pairs[0].b, "A");
+        assert_eq!(detail.directed_pairs[0].count, 1);
+        assert_eq!(detail.directed_pairs[0].fast_count, 2);
+        assert_eq!(detail.sessions.len(), 1);
+        assert_eq!(detail.sessions[0].active_ms, 120_000);
         assert_eq!(detail.ad_fast, 2);
         assert_eq!(detail.ad_total, 3);
         assert_eq!(detail.gap_hist[1], 2);
@@ -2356,7 +2546,11 @@ mod tests {
             .iter()
             .filter(|pt| pt.ts == (ts / 60) * 60 * 1000)
             .collect();
-        assert_eq!(matching.len(), 1, "Today 不应产生重复时间戳: {today_points:?}");
+        assert_eq!(
+            matching.len(),
+            1,
+            "Today 不应产生重复时间戳: {today_points:?}"
+        );
         assert_eq!(matching[0].keys, 5);
         assert_eq!(matching[0].clicks, 1);
         assert_eq!(matching[0].actions, 6);
@@ -2407,6 +2601,81 @@ mod tests {
         let stats = app_stats(&db, Range::Last24h, &LiveSnapshot::default()).unwrap();
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].seconds, 1);
+        cleanup(&p);
+    }
+
+    #[test]
+    fn app_stats_week_uses_app_day_without_truncating_to_twelve() {
+        let (db, p) = temp_db("app_day_week");
+        let now = Local::now().timestamp();
+        let ts = now - now.rem_euclid(60);
+        let mut kb = KbPayload {
+            v: 2,
+            ..Default::default()
+        };
+        for i in 0..14u32 {
+            kb.apps.insert(
+                format!("app{i:02}.exe"),
+                AppUsage {
+                    ms: (u64::from(i + 1)) * 1000,
+                    keys: u64::from(i + 1),
+                    clicks: u64::from(i),
+                    wheel_up: 1,
+                    wheel_down: 2,
+                    wheel: 3,
+                    px: 10.0,
+                    peak_speed: 50.0 + f64::from(i),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut conn = db.open_write().unwrap();
+        apply_bucket(
+            &mut conn,
+            &PersistBucket::new(ts, 60, Device::Kb, 14, encode(&kb).unwrap()),
+        )
+        .unwrap();
+        // 删除原始 bucket 以证明 Week/Month 的 app_stats 确实走 app_day 预聚合。
+        conn.execute("DELETE FROM bucket", []).unwrap();
+
+        let week = app_stats(&db, Range::Week, &LiveSnapshot::default()).unwrap();
+        assert_eq!(week.len(), 14, "不得再硬截断前 12 条");
+        let first = week.iter().find(|a| a.name == "app13.exe").unwrap();
+        assert_eq!(first.seconds, 14);
+        assert_eq!(first.keys, 14);
+        assert_eq!(first.clicks, 13);
+        assert_eq!(first.wheel, 3);
+        assert_eq!((first.wheel_up, first.wheel_down), (1, 2));
+        assert_eq!(first.peak_speed, 63.0);
+
+        // 当前未落盘桶应作为增量叠加在 app_day 上。
+        let mut cur = CurrentBucket {
+            ts,
+            granularity: 60,
+            ..Default::default()
+        };
+        cur.kb.apps.insert(
+            "app13.exe".into(),
+            AppUsage {
+                ms: 6000,
+                keys: 2,
+                ..Default::default()
+            },
+        );
+        let live = LiveSnapshot {
+            current: Some(cur),
+            ..Default::default()
+        };
+        let week_live = app_stats(&db, Range::Week, &live).unwrap();
+        let first_live = week_live.iter().find(|a| a.name == "app13.exe").unwrap();
+        assert_eq!(first_live.seconds, 20);
+        assert_eq!(first_live.keys, 16);
+        assert_eq!(
+            app_stats(&db, Range::Month, &LiveSnapshot::default())
+                .unwrap()
+                .len(),
+            14
+        );
         cleanup(&p);
     }
 

@@ -7,13 +7,15 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::{Local, TimeZone, Timelike};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use handpulse_capture_core::TraceChunk;
+use handpulse_capture_core::{AppMeta, TraceChunk};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use super::payload::{Device, KbPayload, MousePayload, PadPayload, PersistBucket, decode, encode};
 use super::trace;
-use super::{PendingTrace, bump_data_version, purge_tx, read_meta_u64, retention_cutoff_ts};
+use super::{
+    PendingTrace, bump_data_version, purge_tx, read_meta_u64, retention_cutoff_ts, set_meta,
+};
 
 /// 轨迹内存批处理上限：累计达到该点数立刻合块落库。
 const TRACE_BATCH_MAX_POINTS: usize = 1024;
@@ -86,6 +88,8 @@ impl TraceFlushState {
 
 pub enum WriteMsg {
     Bucket(Box<PersistBucket>),
+    /// 采集组件新发现的应用元信息（exe_name + exe_path），写入 app_registry。
+    AppsDiscovered(Vec<AppMeta>),
     /// 鼠标轨迹块（0.9.30 POC）；落库失败只记 storage_error，不影响采集。
     Trace(TraceChunk),
     Clear(Sender<Result<(), String>>),
@@ -232,6 +236,15 @@ fn run(
                 Ok(None) => *storage_error.lock() = None,
                 Err(err) => *storage_error.lock() = Some(format!("写入数据库失败：{err}")),
             },
+            Ok(WriteMsg::AppsDiscovered(apps)) => {
+                match apply_discovered_apps(&mut conn, &apps) {
+                    Ok(()) => *storage_error.lock() = None,
+                    Err(err) => {
+                        *storage_error.lock() = Some(format!("写入应用元信息失败：{err}"));
+                    }
+                }
+                continue;
+            }
             Ok(WriteMsg::Trace(chunk)) => {
                 if !chunk.points.is_empty() {
                     let total = {
@@ -405,7 +418,10 @@ fn clear_conn_versioned(conn: &mut Connection) -> Result<u64> {
          DELETE FROM move_grid_day;
          DELETE FROM gap_day;
          DELETE FROM agg_mouse_day;
-         DELETE FROM pad_bucket;",
+         DELETE FROM pad_bucket;
+         DELETE FROM app_registry;
+         DELETE FROM app_day;
+         DELETE FROM app_session;",
     )?;
     // 轨迹与其它统计一起清空（用户可在「轨迹」页单独清除，见 clear_trace_conn）。
     trace::clear(&tx)?;
@@ -479,6 +495,7 @@ fn apply_bucket_versioned(conn: &mut Connection, bucket: &PersistBucket) -> Resu
         Device::Kb => {
             let p: KbPayload = decode(&bucket.payload)?;
             apply_kb(&tx, bucket.ts, &p)?;
+            apply_app_rollups(&tx, bucket.ts, bucket.granularity, &p)?;
         }
         Device::Mouse => {
             let p: MousePayload = decode(&bucket.payload)?;
@@ -632,6 +649,194 @@ fn apply_kb(tx: &Transaction<'_>, ts: i64, p: &KbPayload) -> Result<()> {
             rusqlite::params![day, bin as i64, *count as i64],
         )?;
     }
+    Ok(())
+}
+
+fn app_key(name: &str) -> String {
+    name.to_lowercase()
+}
+
+fn touch_app_registry(conn: &Connection, key: &str, ts: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO app_registry(app_key,exe_name,exe_path,display_name,category,first_seen_ts,last_seen_ts)
+         VALUES(?1,?2,'','','unknown',?3,?3)
+         ON CONFLICT(app_key) DO UPDATE SET
+           exe_name=excluded.exe_name,
+           last_seen_ts=MAX(last_seen_ts,excluded.last_seen_ts)",
+        rusqlite::params![key, key, ts],
+    )?;
+    Ok(())
+}
+
+/// 接收 helper 新发现的应用元信息；只更新路径字段，不覆盖已有的首次发现时间。
+fn apply_discovered_apps(conn: &mut Connection, apps: &[AppMeta]) -> Result<()> {
+    let now = Local::now().timestamp();
+    let tx = conn.transaction()?;
+    for meta in apps {
+        let key = app_key(&meta.exe_name);
+        if key.is_empty() {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO app_registry(app_key,exe_name,exe_path,display_name,category,first_seen_ts,last_seen_ts)
+             VALUES(?1,?2,?3,'','unknown',?4,?4)
+             ON CONFLICT(app_key) DO UPDATE SET
+               exe_name=excluded.exe_name,
+               exe_path=CASE WHEN excluded.exe_path<>'' THEN excluded.exe_path ELSE app_registry.exe_path END,
+               last_seen_ts=MAX(last_seen_ts,excluded.last_seen_ts)",
+            rusqlite::params![key, meta.exe_name, meta.exe_path, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// 更新 app_day 与 app_session；`p.apps` 是本次增量 payload，重放桶不会到这里。
+fn apply_app_rollups(conn: &Connection, ts: i64, granularity: u32, p: &KbPayload) -> Result<()> {
+    if p.apps.is_empty() {
+        return Ok(());
+    }
+    let day = local_day(ts);
+    let max_span = u64::from(granularity.max(1));
+    for (raw_name, usage) in &p.apps {
+        let key = app_key(raw_name);
+        if key.is_empty() {
+            continue;
+        }
+        touch_app_registry(conn, &key, ts)?;
+
+        // buttons_json 保存分项累计；先读旧值累加，再整体写回，避免依赖 SQLite JSON 扩展。
+        let existing_buttons: Option<String> = conn
+            .query_row(
+                "SELECT buttons_json FROM app_day WHERE day=?1 AND app_key=?2",
+                rusqlite::params![day, key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut buttons: [u64; 5] = existing_buttons
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or([0; 5]);
+        for (i, count) in usage.buttons.iter().enumerate() {
+            buttons[i] = buttons[i].saturating_add(*count);
+        }
+        let buttons_json = serde_json::to_string(&buttons)?;
+
+        // 老数据只有 wheel 总数：把无法拆分的余量并入 wheel_up 以保住总数。
+        let legacy = usage
+            .wheel
+            .saturating_sub(usage.wheel_up.saturating_add(usage.wheel_down));
+        let wheel_up = usage.wheel_up.saturating_add(legacy);
+        let pad_total: u64 = usage.pad_buttons.values().map(|v| *v as u64).sum();
+        conn.execute(
+            "INSERT INTO app_day(day,app_key,ms,keys,clicks,wheel_up,wheel_down,move_px,peak_speed,buttons_json,pad_total)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(day,app_key) DO UPDATE SET
+               ms=ms+excluded.ms,
+               keys=keys+excluded.keys,
+               clicks=clicks+excluded.clicks,
+               wheel_up=wheel_up+excluded.wheel_up,
+               wheel_down=wheel_down+excluded.wheel_down,
+               move_px=move_px+excluded.move_px,
+               peak_speed=MAX(peak_speed,excluded.peak_speed),
+               buttons_json=excluded.buttons_json,
+               pad_total=pad_total+excluded.pad_total",
+            rusqlite::params![
+                day,
+                key,
+                usage.ms as i64,
+                usage.keys as i64,
+                usage.clicks as i64,
+                wheel_up as i64,
+                usage.wheel_down as i64,
+                usage.px,
+                usage.peak_speed,
+                buttons_json,
+                pad_total as i64,
+            ],
+        )?;
+
+        // 连续活跃 <=300s 延续当前会话；>300s 新建。
+        let span = usage.ms.saturating_add(999) / 1000;
+        let span = span.clamp(1, max_span) as i64;
+        let end_ts = ts.saturating_add(span);
+        let last: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT id,end_ts FROM app_session WHERE app_key=?1
+                 ORDER BY start_ts DESC, id DESC LIMIT 1",
+                rusqlite::params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, last_end)) = last
+            && ts.saturating_sub(last_end) <= 300
+        {
+            conn.execute(
+                "UPDATE app_session SET
+                   end_ts=MAX(end_ts,?1),
+                   active_ms=active_ms+?2,
+                   keys=keys+?3,
+                   clicks=clicks+?4,
+                   move_px=move_px+?5,
+                   peak_speed=MAX(peak_speed,?6)
+                 WHERE id=?7",
+                rusqlite::params![
+                    end_ts,
+                    usage.ms as i64,
+                    usage.keys as i64,
+                    usage.clicks as i64,
+                    usage.px,
+                    usage.peak_speed,
+                    id,
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO app_session(app_key,start_ts,end_ts,active_ms,keys,clicks,move_px,peak_speed)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                rusqlite::params![
+                    key,
+                    ts,
+                    end_ts,
+                    usage.ms as i64,
+                    usage.keys as i64,
+                    usage.clicks as i64,
+                    usage.px,
+                    usage.peak_speed,
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// 首次升级到 v3 时，从已有 KB 桶重建 app_day/app_session；事务内完成且只执行一次。
+pub fn ensure_app_rollups(conn: &mut Connection) -> Result<()> {
+    if read_meta_u64(conn, "app_rollups_v3")?.unwrap_or(0) >= 1 {
+        return Ok(());
+    }
+    let rows: Vec<(i64, u32, Vec<u8>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT ts,granularity,payload FROM bucket WHERE device='kb'
+             ORDER BY ts ASC, granularity ASC",
+        )?;
+        let mapped = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, u32>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let tx = conn.transaction()?;
+    tx.execute_batch("DELETE FROM app_day; DELETE FROM app_session;")?;
+    for (ts, granularity, blob) in rows {
+        let p: KbPayload = decode(&blob)?;
+        apply_app_rollups(&tx, ts, granularity, &p)?;
+    }
+    set_meta(&tx, "app_rollups_v3", "1")?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -816,6 +1021,204 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM bucket", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    fn app_bucket(ts: i64, app: &str, usage: handpulse_capture_core::AppUsage) -> PersistBucket {
+        let mut kb = KbPayload {
+            v: 2,
+            ..Default::default()
+        };
+        kb.apps.insert(app.to_string(), usage);
+        PersistBucket::new(ts, 60, Device::Kb, 1, encode(&kb).unwrap())
+    }
+
+    #[test]
+    fn app_rollups_accumulate_day_and_split_sessions_after_idle_gap() {
+        let mut c = test_conn();
+        let ts = 1_700_000_000i64;
+        let mut first = handpulse_capture_core::AppUsage {
+            ms: 60_000,
+            keys: 10,
+            clicks: 3,
+            wheel: 2,
+            wheel_up: 1,
+            wheel_down: 1,
+            px: 100.0,
+            peak_speed: 500.0,
+            buttons: [1, 2, 0, 0, 0],
+            ..Default::default()
+        };
+        first.pad_buttons.insert(0, 3);
+        let b1 = app_bucket(ts, "Code.exe", first.clone());
+        apply_bucket(&mut c, &b1).unwrap();
+        // 重放同一桶不得重复累计 app_day / app_session。
+        apply_bucket(&mut c, &b1).unwrap();
+        let day = local_day(ts);
+        let (ms, keys, buttons, pad): (i64, i64, String, i64) = c
+            .query_row(
+                "SELECT ms,keys,buttons_json,pad_total FROM app_day WHERE day=?1 AND app_key='code.exe'",
+                [&day],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((ms, keys, pad), (60_000, 10, 3));
+        assert_eq!(
+            serde_json::from_str::<[u64; 5]>(&buttons).unwrap(),
+            [1, 2, 0, 0, 0]
+        );
+
+        let second = handpulse_capture_core::AppUsage {
+            ms: 10_000,
+            keys: 2,
+            clicks: 1,
+            wheel: 2,
+            wheel_up: 2,
+            px: 40.0,
+            peak_speed: 800.0,
+            buttons: [1, 1, 0, 0, 0],
+            ..Default::default()
+        };
+        apply_bucket(&mut c, &app_bucket(ts + 60, "Code.exe", second)).unwrap();
+        let active: i64 = c
+            .query_row(
+                "SELECT SUM(active_ms) FROM app_session WHERE app_key='code.exe'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active, 70_000);
+        let sessions: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM app_session WHERE app_key='code.exe'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sessions, 1, "48 秒内应延续同一会话");
+
+        let third = handpulse_capture_core::AppUsage {
+            ms: 5_000,
+            keys: 1,
+            ..Default::default()
+        };
+        apply_bucket(&mut c, &app_bucket(ts + 460, "Code.exe", third)).unwrap();
+        let sessions: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM app_session WHERE app_key='code.exe'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sessions, 2, "空闲超过 300 秒应新建会话");
+        let (ms, keys, clicks, up, down, peak, buttons): (i64, i64, i64, i64, i64, f64, String) = c
+            .query_row(
+                "SELECT SUM(ms),SUM(keys),SUM(clicks),SUM(wheel_up),SUM(wheel_down),MAX(peak_speed),MAX(buttons_json)
+                 FROM app_day WHERE app_key='code.exe'",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!((ms, keys, clicks, up, down), (75_000, 13, 4, 3, 1));
+        assert_eq!(peak, 800.0);
+        assert_eq!(
+            serde_json::from_str::<[u64; 5]>(&buttons).unwrap(),
+            [2, 3, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn backfill_rebuilds_app_rollups_once_from_existing_buckets() {
+        let mut c = test_conn();
+        let ts = 1_700_000_000i64;
+        let usage = handpulse_capture_core::AppUsage {
+            ms: 12_000,
+            keys: 4,
+            clicks: 2,
+            wheel: 1,
+            wheel_up: 1,
+            px: 80.0,
+            peak_speed: 320.0,
+            buttons: [1, 1, 0, 0, 0],
+            ..Default::default()
+        };
+        let b = app_bucket(ts, "legacy.exe", usage);
+        c.execute(
+            "INSERT INTO bucket(ts,granularity,device,actions,payload) VALUES(?1,60,'kb',?2,?3)",
+            rusqlite::params![b.ts, b.actions as i64, b.payload],
+        )
+        .unwrap();
+        c.execute_batch(
+            "DELETE FROM app_day; DELETE FROM app_session; DELETE FROM app_registry;
+             DELETE FROM meta WHERE key='app_rollups_v3';",
+        )
+        .unwrap();
+
+        ensure_app_rollups(&mut c).unwrap();
+        assert_eq!(read_meta_u64(&c, "app_rollups_v3").unwrap(), Some(1));
+        let (ms, keys): (i64, i64) = c
+            .query_row(
+                "SELECT ms,keys FROM app_day WHERE app_key='legacy.exe'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((ms, keys), (12_000, 4));
+        let path: String = c
+            .query_row(
+                "SELECT exe_path FROM app_registry WHERE app_key='legacy.exe'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(path, "");
+        // 标记已写入，重复调用不再扫描/累加。
+        ensure_app_rollups(&mut c).unwrap();
+        let ms2: i64 = c
+            .query_row("SELECT SUM(ms) FROM app_day", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ms2, 12_000);
+    }
+
+    #[test]
+    fn discovered_apps_update_registry_path_without_losing_first_seen() {
+        let mut c = test_conn();
+        let app = handpulse_capture_core::AppMeta {
+            app_id: 1,
+            exe_name: "code.exe".into(),
+            exe_path: r"C:\Apps\Code.exe".into(),
+        };
+        apply_discovered_apps(&mut c, std::slice::from_ref(&app)).unwrap();
+        let (path, name): (String, String) = c
+            .query_row(
+                "SELECT exe_path,exe_name FROM app_registry WHERE app_key='code.exe'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(path, r"C:\Apps\Code.exe");
+        assert_eq!(name, "code.exe");
+        let mut moved = app;
+        moved.exe_path = r"D:\New\Code.exe".into();
+        apply_discovered_apps(&mut c, &[moved]).unwrap();
+        let (path2, first, last): (String, i64, i64) = c
+            .query_row(
+                "SELECT exe_path,first_seen_ts,last_seen_ts FROM app_registry WHERE app_key='code.exe'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(path2, r"D:\New\Code.exe");
+        assert!(last >= first);
     }
 
     #[test]

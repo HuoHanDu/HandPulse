@@ -285,6 +285,13 @@ fn observe(
                 ),
             );
         }
+        HelperMessage::AppsDiscovered(apps) => {
+            summary.count(kind);
+            log(
+                options,
+                &format!("AppsDiscovered count={} ({}B)", apps.len(), bytes),
+            );
+        }
         HelperMessage::Hello(_) | HelperMessage::Pong => {
             summary.count(kind);
         }
