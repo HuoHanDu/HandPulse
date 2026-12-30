@@ -1,0 +1,4 @@
+# 原型依赖：本机全局已有 opencv-python / numpy / scipy，venv 只需补 mediapipe
+# python -m venv --system-site-packages .venv
+# .venv\Scripts\python.exe -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+mediapipe>=1.2,<2
