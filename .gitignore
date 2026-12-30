@@ -2,6 +2,9 @@
 .huashu-design/
 .huishu-design/
 
+# 本地归档：调试截图、旧预览、设计过程临时文件（保留在磁盘，不入库）
+.local-artifacts/
+
 # 前端依赖与构建产物
 app/node_modules/
 app/dist/
